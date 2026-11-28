@@ -40,7 +40,32 @@ except ImportError:
     sys.modules.update({"serial": _serial, "serial.tools": _tools, "serial.tools.list_ports": _lp})
 
 from rig import base6, ble, bt, config, dock, flash, power, s3_config, s3_flash, s3r_usb, sdfile, throughput  # noqa: E402
+from rig import lock as bench_lock  # noqa: E402
 import run_rc  # noqa: E402
+
+_ISOLATED = []
+
+
+def setUpModule():
+    """run_rc.main() takes the PC's bench lock and opens the ports it will
+    use, to check that nobody holds them (rig/lock.py). Here it gets a lock
+    file of its own, so these tests neither wait for nor disturb a run on the
+    bench PC, and its port check opens nothing: a test's stand-in port name can
+    be a real port on the bench. Every port reads as free (test_hil_bench_lock.py
+    tests the check itself)."""
+    import tempfile
+    d = tempfile.TemporaryDirectory()
+    _ISOLATED.append(d)
+    for patch in (mock.patch.dict(os.environ, {bench_lock.LOCK_ENV: str(Path(d.name) / "bench.lock")}),
+                  mock.patch.object(bench_lock, "_try_open", lambda port: None)):
+        patch.start()
+        _ISOLATED.append(patch)
+
+
+def tearDownModule():
+    for item in reversed(_ISOLATED):
+        (item.stop if hasattr(item, "stop") else item.cleanup)()
+    _ISOLATED.clear()
 
 
 def load_rig(text):

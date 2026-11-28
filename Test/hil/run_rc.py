@@ -19,6 +19,13 @@
 
 Everything lands in Test/hil/out/<tag>/<time>/ (git-ignored), which is what
 to archive alongside the report.
+
+The run holds the PC's bench lock (rig/lock.py) from before the download to
+the end, flashing included, and its pytest inherits it. It refuses to start
+while another run holds the lock, whichever harness that run belongs to, or
+while another program holds a port it needs. pytest runs unbuffered and its
+output is passed on line by line as it comes, so a request to the operator
+shows as it is made even when this script's own output is a pipe.
 """
 
 from __future__ import annotations
@@ -38,6 +45,7 @@ sys.path.insert(0, str(HERE))
 from hil_gate import normalise_version  # noqa: E402
 from rig import config as rig_config  # noqa: E402
 from rig import flash as rig_flash  # noqa: E402
+from rig import lock as bench_lock  # noqa: E402
 from rig import s3r_usb  # noqa: E402
 
 REPOS = {"LogAndStream_Shimmer3R_v": ("shimmer3r", "ShimmerResearch/shimmer3r-firmware", "*.hex"),
@@ -146,6 +154,30 @@ def main(argv=None) -> int:
 
     rig = rig_config.load(a.rig)
     platform, repo, _, version = parse_tag(a.tag)
+    # One run on this PC at a time, from here to the end: flashing holds ports
+    # and the hub as much as the tests do.
+    try:
+        lock = bench_lock.BenchLock().acquire(f"run_rc.py {a.tag} ({rig.bench})")
+    except bench_lock.BenchBusy as e:
+        print(f"run_rc.py: {e}")
+        return 4
+    try:
+        return _run(a, rig, lock, platform, repo, version)
+    finally:
+        lock.release()
+
+
+def _run(a, rig, lock, platform: str, repo: str, version: str) -> int:
+    units = rig.units_for(platform)
+    if not units:
+        print(f"rig {rig.bench} has no {platform} unit - nothing to test")
+        return 1
+    held = bench_lock.held_ports(bench_lock.bench_ports(rig, units))
+    if held:
+        print("run_rc.py: another program holds a port this run needs: " + "; ".join(held)
+              + ". Close it (Consensys, a serial terminal, another test run) and start again.")
+        return 4
+
     stamp = dt.datetime.now().strftime("%Y%m%dT%H%M%S")
     out = HERE / "out" / a.tag / stamp
     out.mkdir(parents=True, exist_ok=True)
@@ -153,10 +185,6 @@ def main(argv=None) -> int:
     info, image = fetch(a.tag, out)
     print(f"candidate {a.tag}: commit {info['commit'][:12]}, image {image.name}")
 
-    units = rig.units_for(platform)
-    if not units:
-        print(f"rig {rig.bench} has no {platform} unit - nothing to test")
-        return 1
     if not a.no_flash and platform == "shimmer3":
         if not rig.base6_serial:
             raise SystemExit("rig.toml names no Base6; Shimmer3 flashing goes through its slots")
@@ -222,11 +250,16 @@ def main(argv=None) -> int:
            *(["--attended"] if a.attended else []),
            *[f"--waive={w}" for w in a.waive], *a.pytest_args]
     log = out / "pytest.log"
+    # The child inherits the lock (its token), and runs unbuffered: its stdout
+    # is a pipe, and a request to the operator must not wait in a buffer, here
+    # or there.
+    env = {**lock.child_env(), "PYTHONUNBUFFERED": "1"}
     with open(log, "w", encoding="utf-8") as f:
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             text=True, encoding="utf-8", errors="replace")
+                             text=True, encoding="utf-8", errors="replace", env=env)
         for line in p.stdout:
             sys.stdout.write(line)
+            sys.stdout.flush()
             f.write(line)
         rc = p.wait()
 

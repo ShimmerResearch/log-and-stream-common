@@ -97,6 +97,38 @@ What a check changes on a unit it puts back before the next one starts. When a
 fix makes its check pass, move the check into its platform's tier, and into
 `required/` if it should gate releases, in the same PR as the fix.
 
+## One run per bench PC
+
+A bench PC is shared: one Bluetooth adapter, one hub, one Base6, and the
+Verisense harness (verisense-firmware `Test/hil/`) beside this one. Two runs
+here that opened the same COM port in November 2026 both wrote invalid
+reports. So (`rig/lock.py`, DEV-1603):
+
+- **A run holds the PC's bench lock.** It is the file
+  `%PROGRAMDATA%\shimmer-hil\bench.lock` (`$HIL_BENCH_LOCK` moves it), not one
+  beside a checkout. The Verisense harness takes the same file, so a run of
+  either harness keeps out the other, and two checkouts keep each other out.
+  - `run_rc.py` takes it before it downloads anything and holds it through
+    flashing and pytest. Its pytest inherits it by a token in
+    `$HIL_BENCH_LOCK_HELD`.
+  - pytest run on its own takes it after collection, once an item will run on
+    the bench. The offline tests take nothing.
+  - A run that finds the lock held names the holder and stops with exit
+    status 4. The OS drops the lock when its holder ends, so a crashed run
+    leaves nothing to clear.
+  - A script that drives the bench directly takes it the same way:
+    `with BenchLock().acquire("experiment: <what>"):`.
+- **A held port stops the run before it starts.** This covers each tested
+  Shimmer3R's USB port, and the Base6's multiplexer and dock UART when a
+  Shimmer3 is tested. If another program holds one (Consensys, a serial
+  terminal, a harness that takes no lock), the run would only collect
+  timeouts. The Base6's channel C is not opened to check, since opening it
+  toggles a slot's reset lines. Neither is a Bluetooth port, since opening one
+  connects to the unit.
+- **The report says how the bench was held:** `run.bench_lock` is `held`, or
+  names the `run_rc.py` it inherited from. A run that did not hold the lock
+  writes no report.
+
 ## Setting up a bench
 
 1. `pip install pytest pyserial tomli bleak` (Python 3.10+; `tomli` only before 3.11; `bleak` for
@@ -143,9 +175,12 @@ fix makes its check pass, move the check into its platform's tier, and into
    - **How a unit is reset.** A Shimmer3 through its Base6 slot. A Shimmer3R
      through its ST-Link if `rig.toml` names one, otherwise through the ST
      bootloader.
-5. Close STM32CubeIDE and Consensys before a release run. The suite warns if
-   they are open: the IDE pages every Bluetooth COM port when USB devices
-   arrive, which distorts Bluetooth timing for most of a minute.
+5. Close STM32CubeIDE, Consensys and Phone Link before a release run. The
+   suite warns if any of them, or the Phone Service, is running, and the
+   report lists them under `run.interference`. The IDE pages every Bluetooth
+   COM port when USB devices arrive, which distorts Bluetooth timing for most
+   of a minute. Phone Link and the Phone Service use the PC's one Bluetooth
+   adapter to reach a phone.
 
 What the bench lacks is not a failure. Each test declares what it needs
 (`@pytest.mark.hil("smoke.sd_log", needs=[...])`); on a bench without, say, the
@@ -162,6 +197,7 @@ supplies.
 | `hil_gate.py`, `required/` | The release gate and the items it requires |
 | `hil_signoff.py` | Manual sign-off, written as a report |
 | `hil_report.py`, `conftest.py` | Turns pytest outcomes into a report; capability checks |
+| `rig/lock.py` | The PC's bench lock, shared with the Verisense harness, and the check that no other program holds a port the run needs ("One run per bench PC") |
 | `rig/config.py` | `rig.toml` |
 | `rig/power.py` | Hub port power (through bench-tools `hub/hubctl.py`), or the operator: one unit at a time, or a group of Shimmer3s taken out of the Base6 and put back with one request each way (`OperatorDock`). `speak` says a request aloud |
 | `rig/dock.py` | The dock protocol over the Shimmer3R USB CDC port. The port is configured when it opens and again only for a different reply timeout: each reconfigure sends the unit CDC control requests (DEV-1368) |

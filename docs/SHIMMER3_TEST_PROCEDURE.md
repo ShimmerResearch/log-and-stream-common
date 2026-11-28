@@ -1381,7 +1381,8 @@ A `waiver` is the issue key under which someone accepted a failure or a gap, and
 the issue is where the reason is kept.
 
 An automated report also has `run`: the markers, the programs found running that
-distort Bluetooth figures, the image's hash, and `run.hardware`. That last names
+distort Bluetooth figures (`interference`), how the run held the bench
+(`bench_lock`, §10.4), the image's hash, and `run.hardware`. That last names
 the hardware the session used, so a figure can be traced to what gave it and
 reports from different benches told apart:
 
@@ -1439,6 +1440,21 @@ release like any other (§10.2, rule 3) unless it is accepted:
 `run_rc.py <tag> --waive <item>=<issue>` writes the issue key into that item's
 result, as a sign-off's waiver does (§10.1). Setup and layout are in
 `Test/hil/README.md`.
+
+**One run on a bench PC at a time** (DEV-1603). In November 2026 two runs on
+one bench opened the same COM port, and both reports were invalid: each
+recorded the other's interference as firmware faults. So a run holds the PC's
+bench lock, `%PROGRAMDATA%\shimmer-hil\bench.lock` (`Test/hil/rig/lock.py`):
+- **Whole runs.** `run_rc.py` takes the lock before it downloads or flashes,
+  and holds it to the end. pytest takes it once an item will run on the bench,
+  or inherits it from `run_rc.py`.
+- **Both harnesses.** The Verisense harness in verisense-firmware takes the same
+  file, so neither product's run can share the PC's Bluetooth adapter, hub or
+  ports with the other's.
+- **Held ports.** A run also refuses to start when another program holds a port
+  it will open: a Shimmer3R's USB port, or the Base6's multiplexer or dock UART.
+- **Evidence.** A run that did not hold the lock writes no report. The report
+  records how the lock was held under `run.bench_lock`.
 
 **Every Shimmer3R starts the run from one configuration** (DEV-1463). The smoke
 and soak tests set only what they measure, the sensors and the sampling rate,
@@ -1817,10 +1833,13 @@ leave no event file. Four items of their own are in
 | `release.evt_log_triggers` | Shimmer3R | Undocked by the hub port: `0x11` NACKs `START_LOGGING` and puts no session on the card; `0x09` starts a log on the undock; `0x01` does not, and `START_LOGGING` then does |
 | `release.evt_session_number` | Shimmer3R | A short log with presses recorded, its `data/` session folder deleted over USB, then another: the second must be numbered past the first, whose event folder is still there |
 
-Run release-tier rows with STM32CubeIDE and Consensys closed. The suite warns
-when they are open. On USB arrival the IDE pages every Bluetooth COM port,
+Run release-tier rows with STM32CubeIDE, Consensys and Phone Link closed. The
+suite warns when they, or the Phone Service, are running, and lists them under
+`run.interference`. On USB arrival the IDE pages every Bluetooth COM port,
 which holds classic throughput near 20 KB/s for most of a minute, below what
-the high-rate rows need.
+the high-rate rows need. Phone Link and the Phone Service use the PC's one
+Bluetooth adapter to reach a phone, and this bench's Bluetooth figures moved
+while they ran (November 2026).
 
 The **soak** tier is the §5.11 soak, made repeatable: what shows only over
 time or repetition. It runs unattended, with durations scaled by
