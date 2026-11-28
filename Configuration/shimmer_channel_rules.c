@@ -71,13 +71,28 @@ uint8_t ShimChannelRules_correct(gConfigBytes *cfg)
     settingCorrected = 1;
   }
 
-  if (cfg->chEnSkinTemp || cfg->chEnResAmp)
+  /* Skin temperature and the resistance amplifier are derived on the host from
+   * the internal ADC channel that GSR and ExG read as well, so they force it on
+   * - but only while neither of those holds the input, as the rules above have
+   * just given it to them. Checked after them and only where they leave the
+   * input free, so that one pass settles: forcing it on first, or regardless,
+   * has the GSR rule clear it again on the next pass and report a correction
+   * every time (DEV-997). Reported like any other change, so that the image a
+   * host reads back is the one the device holds. */
+  if ((cfg->chEnSkinTemp || cfg->chEnResAmp) && !cfg->chEnGsr && !cfg->chEnExg1_24Bit
+      && !cfg->chEnExg2_24Bit && !cfg->chEnExg1_16Bit && !cfg->chEnExg2_16Bit
+#if defined(SHIMMER3)
+      && !cfg->chEnIntADC1)
+#elif defined(SHIMMER3R)
+      && !cfg->chEnIntADC3)
+#endif
   {
 #if defined(SHIMMER3)
     cfg->chEnIntADC1 = 1;
 #elif defined(SHIMMER3R)
     cfg->chEnIntADC3 = 1;
 #endif
+    settingCorrected = 1;
   }
 
   return settingCorrected;

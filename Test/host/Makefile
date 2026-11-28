@@ -381,6 +381,7 @@ DUAL_COMPILE_MODULES := \
   Events/shimmer_event_record.c \
   Configuration/shimmer_button_log_mode.c \
   Configuration/shimmer_audio_mode.c \
+  Configuration/shimmer_channel_rules.c \
   Audio/shimmer_audio_file.c \
   Audio/shimmer_audio_level.c \
   Comms/shimmer_dock_args.c \
