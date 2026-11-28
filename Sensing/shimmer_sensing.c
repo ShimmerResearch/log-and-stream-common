@@ -46,6 +46,7 @@
 
 #include "log_and_stream_externs.h"
 #include "log_and_stream_includes.h"
+#include "shimmer_autostop.h"
 #include "shimmer_definitions.h"
 
 #if defined(SHIMMER3)
@@ -68,12 +69,14 @@ uint32_t temp_cnt1, temp_cnt2, temp_cnt3, temp_cnt4;
 #endif
 //I2CBatteryTypeDef *sensing_i2c_batt;
 
-volatile uint32_t maxExpLenSecs, currentExpLenSecs;
+static volatile Autostop_t autostop;
 
 void ShimSens_init(void)
 {
   memset((uint8_t *) &sensing, 0, sizeof(sensing));
-  ShimSens_currentExperimentLengthReset();
+  /* Not ShimSens_currentExperimentLengthReset(): that reads the RTC, which may
+   * not be running yet. Every log start restarts the count anyway. */
+  ShimAutostop_start(&autostop, 0);
   ShimSens_maxExperimentLengthSecsSet(0);
   PktRing_init(&sensing.ring, DATA_PACKET);
   ShimSens_resetCurrentCbFlags();
@@ -120,16 +123,33 @@ void ShimSens_configureChannels(void)
 
 /* Check if the conditions are met to start logging to SD card.
  * Return 1 if conditions are met, 0 otherwise.
+ *
+ * Every start comes through here - the button, leaving the dock, a Bluetooth
+ * command and a single-touch sync - so this is where configuration byte 232
+ * turns logging off.
  */
 uint8_t ShimSens_checkStartLoggingConditions(void)
 {
-  return shimmerStatus.sdInserted && !shimmerStatus.sdBadFile
-      && shimmerStatus.sdlogReady && !shimmerStatus.sdLogging
+  return !ShimConfig_isLoggingDisabled() && shimmerStatus.sdInserted
+      && !shimmerStatus.sdBadFile && shimmerStatus.sdlogReady && !shimmerStatus.sdLogging
 #if TEST_LOG_WITH_USB
       && !shimmerStatus.docked;
 #else
       && !LogAndStream_isDockedOrUsbIn();
 #endif
+}
+
+/* Whether a host's log start (START_LOGGING_COMMAND, START_SDBT_COMMAND) is
+ * refused with a NACK: no log is running and ShimSens_checkStartLoggingConditions()
+ * will not start one (logging off in byte 232, no SD card, a bad file, the card
+ * not ready, docked or on USB). Firmware before DEV-1431 ACKed such a start and
+ * did nothing, START_SDBT then streaming alone, so a host could not tell. A
+ * start sent while a log is already running is not refused: START_SDBT then
+ * adds the stream to it. Return 1 to refuse, 0 otherwise.
+ */
+uint8_t ShimSens_isLogStartRefused(void)
+{
+  return !shimmerStatus.sdLogging && !ShimSens_checkStartLoggingConditions();
 }
 
 /* Check if the conditions are met to start streaming to BT.
@@ -158,6 +178,43 @@ uint8_t ShimSens_shouldStopStreaming(void)
       || (shimmerStatus.btstreamCmd == BT_STREAM_CMD_STATE_STOP));
 }
 
+/* Starts an SD log: its auto-stop, the logging flags, its data file and, when
+ * enabled, SD sync. */
+static void ShimSens_startSdLog(void)
+{
+  /* Auto-stop first: the blink-timer interrupt checks it as soon as sdLogging
+   * is set, so it must not find it half set up */
+  ShimSens_maxExperimentLengthSecsSet(ShimConfig_experimentLengthMaxInMinutesGet());
+  ShimSens_currentExperimentLengthReset();
+
+  shimmerStatus.sdLogging = 1;
+  sensing.isFileCreated = 0;
+  sensing.newSdFileTsFlag = NEW_SD_FILE_TS_PENDING_UPDATE;
+  shimmerStatus.sdlogCmd = SD_LOG_CMD_STATE_IDLE;
+
+  gConfigBytes *configBytesPtr = ShimConfig_getStoredConfig();
+
+#if TEST_LOG_WITH_USB && defined(SHIMMER3R)
+  /* A log started while a stream is already running skips the hand-over
+   * in ShimSens_startSensing(), which only runs when a sensing session begins.
+   * Take the card from USB here too, so fileInit() never works on FatFs's
+   * pre-USB view. */
+  if (shimmerStatus.usbPluggedIn && (shimmerStatus.sdOwner != SD_OWNER_MCU))
+  {
+    USB_deinit();
+    Board_sd2Mcu();
+  }
+#endif
+
+  ShimSdDataFile_fileInit();
+
+  if (shimmerStatus.sdSyncEnabled)
+  {
+    ShimSdSync_start(configBytesPtr->masterEnable,
+        ShimConfig_experimentLengthEstimatedInSecGet());
+  }
+}
+
 void ShimSens_startSensing(void)
 {
   shimmerStatus.configuring = 1;
@@ -166,6 +223,7 @@ void ShimSens_startSensing(void)
       && ShimSens_checkStartLoggingConditions();
   uint8_t streamPendingStart = (shimmerStatus.btstreamCmd == BT_STREAM_CMD_STATE_START)
       && ShimSens_checkStartStreamingConditions();
+  uint8_t sdLogStarted = 0;
 
   if ((sdLogPendingStart || streamPendingStart) && !shimmerStatus.sensing)
   {
@@ -241,6 +299,21 @@ void ShimSens_startSensing(void)
 #endif
     }
 #endif
+
+    /* Open the log's file before sampling starts (DEV-1098). Nothing drains
+     * the packet ring while the file opens, and opening can take seconds:
+     * numbering the session reads every session folder in the trial, and
+     * making its folder reads the FAT upward from FatFs's free-cluster hint,
+     * which a host's write over USB can leave low (SD_CARD_FORMAT §7.1). With
+     * the timer already running, a slow open overflowed the ring and the log
+     * lost a run of samples about 1 s in. Opened first, a slow open only
+     * delays the first sample. */
+    if (sdLogPendingStart)
+    {
+      ShimSens_startSdLog();
+      sdLogStarted = 1;
+    }
+
     ShimSens_stepInit();
 
     if (sensing.nbrMcuAdcChans && ShimBrd_areMcuAdcsUsedForSensing())
@@ -249,19 +322,8 @@ void ShimSens_startSensing(void)
     }
     I2C_startSensing();
     SPI_startSensing();
-
-#if defined(SHIMMER3R)
-    if (ShimConfig_isMicrophoneEnabled())
-    {
-      //TODO remove IF when fully switched from eval board to BGA variant
-#ifdef S3R_NUCLEO
-      MX_MDF1_Init();
-#else
-      MX_ADF1_Init();
-      micStartSensing();
-#endif
-    }
-#endif
+    /* The sound level's capture, before the first sample (DEV-1413) */
+    ShimAudio_onSensingStart();
 
 #if defined(SHIMMER3)
     SampleTimerStart();
@@ -270,39 +332,12 @@ void ShimSens_startSensing(void)
 #endif
   }
 
-  //If the conditions are met, start logging to SD card.
-  if (sdLogPendingStart)
+  /* A log added to a sensing session that is already running, such as a
+   * stream, still opens its file with the timer running: the ring holds the
+   * samples taken meanwhile, and a slow open can still overflow it. */
+  if (sdLogPendingStart && !sdLogStarted)
   {
-    shimmerStatus.sdLogging = 1;
-    sensing.isFileCreated = 0;
-    sensing.newSdFileTsFlag = NEW_SD_FILE_TS_PENDING_UPDATE;
-    shimmerStatus.sdlogCmd = SD_LOG_CMD_STATE_IDLE;
-
-    gConfigBytes *configBytesPtr = ShimConfig_getStoredConfig();
-
-    //Setup auto-stop if enabled
-    uint16_t maxExpLenMins = ShimConfig_experimentLengthMaxInMinutesGet();
-    ShimSens_maxExperimentLengthSecsSet(maxExpLenMins);
-    ShimSens_currentExperimentLengthReset();
-
-#if TEST_LOG_WITH_USB && defined(SHIMMER3R)
-    /* A log started while a stream is already running skips the hand-over
-     * above, which only runs when a sensing session begins. Take the card from
-     * USB here too, so fileInit() never works on FatFs's pre-USB view. */
-    if (shimmerStatus.usbPluggedIn && (shimmerStatus.sdOwner != SD_OWNER_MCU))
-    {
-      USB_deinit();
-      Board_sd2Mcu();
-    }
-#endif
-
-    ShimSdDataFile_fileInit();
-
-    if (shimmerStatus.sdSyncEnabled)
-    {
-      ShimSdSync_start(configBytesPtr->masterEnable,
-          ShimConfig_experimentLengthEstimatedInSecGet());
-    }
+    ShimSens_startSdLog();
   }
   //If the conditions are met, start streaming to BT.
   if (streamPendingStart)
@@ -383,6 +418,10 @@ void ShimSens_stopSensing(uint8_t enableDockUartIfDocked)
     sensing.skippingPacketsFlag = 0;
     ShimSens_resetPacketBuffAll();
 
+    /* A clock set that arrived during the session takes effect now, with the
+     * sample timer stopped and any log file closed (DEV-1539). */
+    ShimRtc_applyDeferredRwc();
+
     if (enableDockUartIfDocked && shimmerStatus.docked)
     {
       DockUart_init();
@@ -450,14 +489,10 @@ void ShimSens_stopPeripherals(void)
   {
     SPI_stopSensing();
   }
+  ShimAudio_onSensingStop();
 
 #if defined(SHIMMER3R)
   Board_enableSensingPower(SENSE_PWR_SENSING, 0);
-
-  if (ShimConfig_isMicrophoneEnabled())
-  {
-    micStopSensing();
-  }
 #endif
 
   if (ShimConfig_isExpansionBoardPwrEnabled())
@@ -493,14 +528,6 @@ void ShimSens_gatherData(void)
   {
     SPI_pollSensors();
   }
-
-#if defined(SHIMMER3R)
-  //TODO come back to when support is added
-  //if (isMicrophoneEnabled())
-  //{
-  //  micStartSensing();
-  //}
-#endif
 
 #if defined(SHIMMER4_SDK)
   //HAL_Delay(500);
@@ -546,13 +573,31 @@ void ShimSens_saveTimestampToPacket(void)
   packetBuf->dataBuf[sensing.ptr.ts + 2] = (uint8_t) (rtc32 >> 16);
 }
 
+/* Queues the ring's drain from the sampling interrupts. On Shimmer3R, not
+ * while the SD buffers are refusing records: the drain could only stop at once
+ * (ShimSens_saveData's back-pressure), and TASK_SAVEDATA outranks
+ * TASK_SDWRITE. Queued on every sample, it was the task taken on every pass of
+ * the main loop once a pass outlasted a sample period, so the write that frees
+ * a buffer never ran and nothing recovered (DEV-99). The writer queues the
+ * drain again as each buffer is freed. */
+static void ShimSens_queueSaveData(void)
+{
+#if defined(SHIMMER3R) && USE_SD
+  if (shimmerStatus.sdLogging && ShimSdDataFile_isRefusingRecords())
+  {
+    return;
+  }
+#endif
+  ShimTask_set(TASK_SAVEDATA);
+}
+
 uint8_t ShimSens_sampleTimerTriggered(void)
 {
   switch (PktRing_onTick(&sensing.ring))
   {
     case PKT_TICK_FULL:
       //Fail-safe - if any packets are complete and haven't been saved.
-      ShimTask_set(TASK_SAVEDATA);
+      ShimSens_queueSaveData();
       return 1; //Wake MCU
     case PKT_TICK_START:
       /* If packet isn't currently underway, start a new one.
@@ -628,7 +673,7 @@ void ShimSens_stageCompleteCb(uint8_t stage)
 
     if (PktRing_onComplete(&sensing.ring))
     {
-      ShimTask_set(TASK_SAVEDATA);
+      ShimSens_queueSaveData();
     }
   }
 }
@@ -739,25 +784,28 @@ static void ShimSens_routePacket(PACKETBufferTypeDef *slotPtr, uint8_t toSd)
 #endif
 }
 
-void ShimSens_saveData(void)
+/* Moves completed packets from the ring to the SD buffers and the stream.
+ * holdWhenSdFull: stop at the first record the SD buffers would refuse and
+ * leave it, and everything after it, in the ring. Returns 1 if any packet
+ * moved. */
+static uint8_t ShimSens_drainRing(uint8_t holdWhenSdFull)
 {
-  /* Snapshot the count so this task run is bounded: a completion landing while
-   * the loop is running queues TASK_SAVEDATA again. */
+  /* Snapshot the count so this run is bounded: a completion landing while the
+   * loop is running queues TASK_SAVEDATA again. */
   uint16_t budget = PktRing_count(&sensing.ring);
   PACKETBufferTypeDef *slotPtr;
+  uint8_t moved = 0U;
 
   while (budget--)
   {
-#if defined(SHIMMER3R) && USE_SD
-    /* Back-pressure: when the SD buffers would refuse this record, leave the
-     * packets in the ring - deep enough on Shimmer3R to wait out a write-busy
-     * card - rather than lose it. TASK_SDWRITE re-queues this task as each
-     * buffer is released. No re-queue here: TASK_SAVEDATA outranks
-     * TASK_SDWRITE, so it would starve the write it is waiting for. */
-    if (shimmerStatus.sdLogging && !ShimSdDataFile_canAcceptRecord(sensing.dataLen - 1))
+#if USE_SD
+    if (holdWhenSdFull && shimmerStatus.sdLogging
+        && !ShimSdDataFile_canAcceptRecord(sensing.dataLen - 1))
     {
       break;
     }
+#else
+    (void) holdWhenSdFull;
 #endif
     if (!PktRing_drainNext(&sensing.ring, &slotPtr))
     {
@@ -767,7 +815,34 @@ void ShimSens_saveData(void)
 
     /* Data packet has moved off dataBuf, device is free to start new packet */
     PktRing_drainDone(&sensing.ring);
+    moved = 1U;
   }
+  return moved;
+}
+
+void ShimSens_saveData(void)
+{
+#if defined(SHIMMER3R) && USE_SD
+  /* Back-pressure: when the SD buffers would refuse this record, leave the
+   * packets in the ring - deep enough on Shimmer3R to wait out a write-busy
+   * card - rather than lose it. TASK_SDWRITE re-queues this task as each
+   * buffer is released. No re-queue here: TASK_SAVEDATA outranks
+   * TASK_SDWRITE, so it would starve the write it is waiting for. */
+  (void) ShimSens_drainRing(1U);
+#else
+  (void) ShimSens_drainRing(0U);
+#endif
+}
+
+uint8_t ShimSens_saveDataWhileSdBusy(void)
+{
+  /* Called from inside TASK_SDWRITE's wait on the card, so the write in
+   * progress holds the oldest queued buffer; records go only into the others.
+   * Always with back-pressure, on both platforms: a record the buffers would
+   * refuse stays in the ring for TASK_SAVEDATA, which runs once the write is
+   * over and has freed a buffer. Handed to the buffers instead it would be
+   * dropped there. */
+  return ShimSens_drainRing(1U);
 }
 
 #if defined(SHIMMER3R) && USE_SD
@@ -807,54 +882,45 @@ static void ShimSens_flushRingToSd(void)
 
 uint8_t ShimSens_getNumEnabledChannels(void)
 {
-  return sensing.nbrMcuAdcChans + sensing.nbrI2cChans + sensing.nbrSpiChans
-#if defined(SHIMMER3R)
-      + ShimConfig_isMicrophoneEnabled()
-#endif
-      ;
+  return sensing.nbrMcuAdcChans + sensing.nbrI2cChans + sensing.nbrSpiChans;
 }
 
-void ShimSens_startLoggingIfUndockStartEnabled(void)
+/* Returns 1 if a start was queued, in which case the in-stream status goes to
+ * the host once logging has started */
+uint8_t ShimSens_startLoggingIfUndockStartEnabled(void)
 {
-  gConfigBytes *storedConfigPtr = ShimConfig_getStoredConfig();
-#if IS_SUPPORTED_SINGLE_TOUCH
-  if (!storedConfigPtr->singleTouchStart && !storedConfigPtr->userButtonEnable)
-#else
-  if (!storedConfigPtr->userButtonEnable)
-#endif
+  if (ShimConfig_doesUndockStartLogging() && ShimSens_checkStartLoggingConditions())
   {
     ShimTask_setStartLoggingIfReady();
+    return 1;
   }
+  return 0;
 }
 
+/* Called by the blink-timer interrupt once a second. It measures the RTC time
+ * since the previous call rather than counting calls (DEV-1417): see
+ * shimmer_autostop.h. */
 uint8_t ShimSens_checkAutostopLoggingCondition(void)
 {
-  if (shimmerStatus.sdLogging && maxExpLenSecs)
+  if (shimmerStatus.sdLogging && autostop.limitSecs
+      && ShimAutostop_check(&autostop, RTC_get32()))
   {
-    if (currentExpLenSecs < maxExpLenSecs)
-    {
-      currentExpLenSecs++;
-      return 0; //Continue sensing
-    }
-    else
-    {
-      ShimSens_currentExperimentLengthReset();
-      return 1; //Trigger auto-stop
-    }
+    /* Count afresh, so the checks that come before logging has actually
+     * stopped do not trigger it again */
+    ShimSens_currentExperimentLengthReset();
+    return 1; //Trigger auto-stop
   }
   return 0; //No action
 }
 
 void ShimSens_currentExperimentLengthReset(void)
 {
-  currentExpLenSecs = 0;
+  ShimAutostop_start(&autostop, RTC_get32());
 }
 
 void ShimSens_maxExperimentLengthSecsSet(uint16_t maxExpLenMins)
 {
-  /* Widened before the multiply. On MSP430 int is 16 bits, so maxExpLenMins * 60
-   * would be computed in 16 bits and truncate every limit above 1092 minutes. */
-  maxExpLenSecs = (uint32_t) maxExpLenMins * 60U;
+  ShimAutostop_setLimitMins(&autostop, maxExpLenMins);
 }
 
 uint8_t *ShimSens_getDataBuffAtWrIdx(void)

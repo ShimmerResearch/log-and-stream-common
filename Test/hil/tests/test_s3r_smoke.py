@@ -15,7 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from rig import ble, bt, dock, dock_protocol, flash, midstream, s3r_usb, sdfile, throughput, usb_throughput
+from rig import ble, bt, dock, dock_protocol, flash, midstream, s3r_boards, s3r_usb, sdfile, throughput, usb_throughput
+from rig.s3r_config import S3rConfig, divider_for
 
 pytestmark = pytest.mark.smoke
 
@@ -64,9 +65,11 @@ def _timing_problems(st, period: int) -> list[str]:
     return out
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def cdc(unit):
-    return s3r_usb.wait_cdc(unit.usb_serial, 30)
+    """The unit's CDC port, waited for afresh by every test: the test before may
+    have streamed docked, which takes the unit's USB away until the stop (DEV-1368)."""
+    return s3r_usb.wait_usb_settled(unit.usb_serial, 60)
 
 
 @pytest.fixture
@@ -190,23 +193,32 @@ def test_bt_stream(btlink, hil_note):
 RESTORE_ATTEMPTS = 3
 
 
-def _restore_infomem(unit, original: bytes, backup: Path, load_error: BaseException | None) -> None:
-    """Write InfoMem back on a dock link opened now, retrying while the USB re-enumerates.
+def _restore_infomem(unit, original: bytes, backup: Path, load_error: BaseException | None, note) -> None:
+    """Write InfoMem back on a dock link opened now, once the unit's USB is back.
 
-    A link opened before the load can be dead by the end of it: on the bench
-    (19 Oct 2026) the first write after a docked throughput run failed with
-    "The device does not recognize the command" on a handle held across it.
+    The load's stop brings the unit's USB back as a fresh enumeration, so each
+    attempt first waits for its port and drive (s3r_usb.wait_usb_settled,
+    DEV-1368). A link opened before the load is dead by the end of it: on the
+    bench (19 Oct 2026) the first write on a handle held across a docked
+    throughput run failed with "The device does not recognize the command".
+    A failed attempt is tried again, because the unit must not keep the load's
+    configuration, but it is noted on the item rather than lost: after the wait
+    it is a fault, not the re-enumeration. One that failed inside a host
+    service stall says so (s3r_usb.stall_named), and since naming it waits the
+    stall out, the next attempt comes after it.
     Runs in a finally block, so a failure names the load's own error and the
     backup to restore from by hand, and is chained from the load's error.
     """
     seen = []
     for _ in range(RESTORE_ATTEMPTS):
         try:
-            port = s3r_usb.wait_cdc(unit.usb_serial, 30)
-            with dock.open_when_ready(port) as d:
+            port = s3r_usb.wait_usb_settled(unit.usb_serial, 90)
+            with s3r_usb.stall_named(unit.usb_serial), dock.open_when_ready(port) as d:
                 d.write_infomem(original)
                 if _masked(d.read_infomem()) != _masked(original):
                     raise dock.DockError("read back differs")
+            if seen:
+                note(f"InfoMem restored at attempt {len(seen) + 1} ({'; '.join(seen)})")
             return
         except (dock.DockError, OSError) as e:   # serial.SerialException and TimeoutError are OSErrors
             seen.append(str(e))
@@ -224,17 +236,19 @@ def test_bt_throughput(rig, unit, cdc, btlink, hil_note):
     rig/throughput.py has the two measurements, judged against this bench's
     figures for the unit's IF820 module build ([throughput_by_radio] in
     rig.toml) and any of the unit's own; without any the item is not_covered,
-    with the figures to record. The module is checked to be the version
-    rig.toml names first, because that picks the baseline. If the IF820
-    carries the whole load, the stream figure sits near 1024 and a fall is
-    samples lost. The load is stored configuration, so InfoMem is saved to
-    disk and put back.
+    with the figures to record. The module is checked first to be the version
+    and build that rig.toml's radio names, because that picks the baseline
+    (throughput.radio_check); what the module reports and the name does not
+    say, or the reverse, goes into the item's note. If the IF820 carries the
+    whole load, the stream figure sits near 1024 and a fall is samples lost.
+    The load is stored configuration, so InfoMem is saved to disk and put back.
     """
     with dock.open_when_ready(cdc) as d:
         reported = d.bt_version()
         original = bytes(d.read_infomem())
-    mismatch = throughput.radio_mismatch(unit.radio, reported)
+    mismatch, remark = throughput.radio_check(unit.radio, reported)
     assert not mismatch, mismatch
+    also = f"; {remark}" if remark else ""
     baseline = rig.throughput_baseline(unit)
     backup = throughput.save_infomem(unit.name, original)
     error = None
@@ -245,16 +259,16 @@ def test_bt_throughput(rig, unit, cdc, btlink, hil_note):
         error = e
         raise
     finally:
-        _restore_infomem(unit, original, backup, error)
+        _restore_infomem(unit, original, backup, error, hil_note)
     problems = throughput.defects(rate, st, inq)
     assert not problems, "; ".join(problems)
     measured = throughput.figures(rate, st, inq)
     if not baseline:
         pytest.skip(f"no throughput baseline for {unit.name} ({unit.radio}) in rig.toml; "
-                    f"measured {throughput.as_toml(measured)}")
+                    f"measured {throughput.as_toml(measured)}{also}")
     short, note = throughput.judge(measured, baseline, unit.name)
-    hil_note(note)
-    assert not short, "; ".join(short)
+    hil_note(note + also)
+    assert not short, "; ".join(short) + also
 
 
 @pytest.mark.hil("smoke.ble_throughput", needs=["shimmer3r", "bt", "ble", "usb"])
@@ -266,7 +280,7 @@ def test_ble_throughput(rig, unit, cdc, hil_note):
     bench's BLE figures for the unit's module build ([ble_throughput_by_radio]
     in rig.toml) and any of the unit's own (ble_throughput); without any the
     item is not_covered, with the figures to record. "bt" is among its needs so
-    that the run turns the radio on (conftest._bt_on). A unit whose EEPROM has
+    that the run turns the radio on (conftest._bench_config). A unit whose EEPROM has
     BLE switched off (bleEnabled, EEPROM_MEMORY_MAP §4.2) is not_covered too:
     the bench cannot reach it over BLE, and the run does not change the EEPROM.
     The load is stored configuration, so InfoMem is saved to disk and put back.
@@ -280,8 +294,9 @@ def test_ble_throughput(rig, unit, cdc, hil_note):
                         "bleEnabled clear)")
         reported = d.bt_version()
         original = bytes(d.read_infomem())
-    mismatch = throughput.radio_mismatch(unit.radio, reported)
+    mismatch, remark = throughput.radio_check(unit.radio, reported)
     assert not mismatch, mismatch
+    also = f"; {remark}" if remark else ""
     baseline = rig.ble_throughput_baseline(unit)
     backup = throughput.save_infomem(unit.name, original)
     error = None
@@ -294,19 +309,19 @@ def test_ble_throughput(rig, unit, cdc, hil_note):
         error = e
         raise
     finally:
-        _restore_infomem(unit, original, backup, error)
+        _restore_infomem(unit, original, backup, error, hil_note)
     problems = throughput.defects(rate, st, inq)
     assert not problems, "; ".join(problems)
     measured = throughput.figures(rate, st, inq)
     if not baseline:
         pytest.skip(f"no BLE throughput baseline for {unit.name} ({unit.radio}) in rig.toml; "
-                    f"measured {throughput.as_toml(measured, 'ble_throughput')}")
+                    f"measured {throughput.as_toml(measured, 'ble_throughput')}{also}")
     short, note = throughput.judge(measured, baseline, unit.name)
-    hil_note(note)
+    hil_note(note + also)
     # A PC's Bluetooth stack can stick in a state that holds BLE at about 60%
     # until Bluetooth is switched off and on (TEST_PROCEDURE §5.5).
     assert not short, "; ".join(short) + (" - switch the PC's Bluetooth off and on and repeat before "
-                                         "believing a BLE shortfall")
+                                         "believing a BLE shortfall") + also
 
 
 @pytest.mark.hil("smoke.usb_replug", needs=["shimmer3r", "usb", "hub_port"])
@@ -409,10 +424,10 @@ MIDSTREAM_CRC = 2
 def test_sd_start_midstream(unit, cdc, power, hil_note):
     """Start and stop SD logging while streaming: the stream's stamps must not notice.
 
-    Six 2 s logs inside one 256 Hz stream (rig/midstream.py). Odd cycles send
-    START_LOGGING alone. Even ones set the clock first, as the reference host
-    does before every log start. The clock is set once before the stream too,
-    so every mid-stream set is a repeat, not the first set after power-up.
+    Six 2 s logs inside one 256 Hz stream (rig/midstream.py), each started with
+    START_LOGGING alone, as hosts start a log on a live stream. The clock is set
+    once before the stream, and never during it: none of the host software
+    sends SET_RWC mid-stream. smoke.sd_clock_set_midstream adds the clock sets.
 
     The stream runs with link CRC on, so every frame is confirmed by its CRC.
     Without one a frame is confirmed by a plausible timestamp step, and an
@@ -427,6 +442,37 @@ def test_sd_start_midstream(unit, cdc, power, hil_note):
     smoke.sd_log. The rate is stored configuration, so InfoMem is saved to disk
     and put back.
     """
+    midstream_session(unit, cdc, power, hil_note, midstream.schedule(MIDSTREAM_CYCLES, clock_sets=False))
+
+
+@pytest.mark.hil("smoke.sd_clock_set_midstream", needs=["shimmer3r", "usb", "bt", "hub_port"])
+def test_sd_clock_set_midstream(unit, cdc, power, hil_note):
+    """A clock set while streaming must not reach the stream (DEV-1539).
+
+    smoke.sd_start_midstream's session with SET_RWC before every other log
+    start, as the reference host once did (DEV-1337 stopped it). The plain
+    cycles stay in as the control, and the summary counts the two apart. Every
+    mid-stream set is a repeat, since the clock is set before the stream.
+
+    Firmware since DEV-1539 keeps a clock set that arrives while sensing until
+    the stop. So the clock sets must leave the stream alone, and the last one,
+    which asks for the host's time plus midstream.PROBE_S, must show in the
+    clock once the stream has stopped. The clock is then put back to the host's
+    time. On firmware that applies a set at once, the stamps step by the set's
+    transit time: on v1.01.027, 20 of 21 starts after a clock set disturbed the
+    stream. This was defect.dev1539_clock_set_midstream until the fix.
+
+    Fails as smoke.sd_start_midstream does, and on a clock that does not read as
+    the last set asked once the stream has stopped.
+    """
+    midstream_session(unit, cdc, power, hil_note, midstream.schedule(MIDSTREAM_CYCLES))
+
+
+def midstream_session(unit, cdc, power, hil_note, plan: midstream.Plan) -> None:
+    """One undocked 256 Hz stream with plan's log cycles inside it, judged as
+    smoke.sd_start_midstream says. A plan with clock sets also has the clock
+    checked, then put back, once the stream has stopped
+    (midstream.clock_after_stop)."""
     port = bt.spp_port(unit.mac)
     if not port:
         pytest.skip(f"no paired SPP port for {unit.mac}")
@@ -434,7 +480,7 @@ def test_sd_start_midstream(unit, cdc, power, hil_note):
         original = bytes(d.read_infomem())
         d.write_infomem(MIDSTREAM_DIVIDER.to_bytes(2, "little"), offset=0)
     backup = throughput.save_infomem(unit.name, original)
-    plan = midstream.schedule(MIDSTREAM_CYCLES)
+    clock_problems, clock_note = [], None
     error = None
     try:
         root = s3r_usb.wait_drive(unit.usb_serial, 45)
@@ -451,20 +497,266 @@ def test_sd_start_midstream(unit, cdc, power, hil_note):
                 st = link.stream(plan.seconds, inq, keep=True, actions=plan.actions)
                 link.wait_status(bt.STATUS_SENSING, False, 15)
                 link.set_crc(0)
+                if plan.rwc_cycles:
+                    clock_problems, clock_note = midstream.clock_after_stop(link, plan.probe_s)
         finally:
             power.on(unit.hub_port, unit.name)
     except BaseException as e:
         error = e
         raise
     finally:
-        _restore_infomem(unit, original, backup, error)
+        _restore_infomem(unit, original, backup, error, hil_note)
 
     root = s3r_usb.wait_drive(unit.usb_serial, 90)
     new = sdfile.session_dirs(root) - before
     problems, summary = midstream.judge(st, plan, inq.divider)
+    problems += clock_problems
+    starts = sum(a.kind == "start" for a in plan.actions)
+    if st.nacks:
+        problems.append(f"{st.nacks} of the {starts} log starts were refused (NACK) undocked")
     if not midstream.logging_seen(st):
         problems.append("no status during the stream showed logging")
-    if len(new) != MIDSTREAM_CYCLES:
-        problems.append(f"{len(new)} new SD sessions for {MIDSTREAM_CYCLES} log starts")
+    if len(new) != starts:
+        problems.append(f"{len(new)} new SD sessions for {starts} log starts")
     assert not problems, f"{summary}: " + "; ".join(problems)
-    hil_note(f"{summary}; {len(new)} sessions logged")
+    clock = f"; {clock_note}" if clock_note else ""
+    hil_note(f"{summary}{clock}; {len(new)} sessions logged")
+
+
+MIDLOG_SECONDS = 5.0            # logged either side of the clock set
+MIDLOG_END_S = 0.75             # the last record may come this much before the STOP_LOGGING ACK
+STAMP_WRAP = 1 << 24            # a record's stamp: the low 24 bits of the device's clock
+
+
+def _stamp_to_host_s(stamp: int, host_ticks: int, offset_s: float) -> float:
+    """Seconds from a record's stamp to the host's time `host_ticks`, signed.
+
+    The clock is set to the host's just before the log, so a stamp places its
+    record against the host's clock, give or take the device's offset
+    (midstream.clock_offset, the device minus the host). The stamp's 24 bits
+    wrap every 512 s, far longer than the log."""
+    device = (host_ticks + round(offset_s * bt.TICKS_PER_S)) % STAMP_WRAP
+    d = (device - stamp) % STAMP_WRAP
+    if d >= STAMP_WRAP // 2:
+        d -= STAMP_WRAP
+    return d / bt.TICKS_PER_S
+
+
+def _clock_set_log_problems(fc, end_s: float | None, open_s: float) -> list[str]:
+    """What the SD log of smoke.sd_clock_set_midlog says about the clock set.
+
+    A set that reached the running log steps its stamps by midstream.PROBE_S,
+    so it shows in the stamps themselves: one step about that size. Judging it
+    from the log's length instead failed a clean log that ran long.
+
+    A missing end is judged from the stamps too: `end_s` is the time from the
+    last record to the host's STOP_LOGGING ACK. Comparing the log's length
+    with the host's open time, START_LOGGING ACK to STOP_LOGGING ACK, also
+    counted the start. A unit makes its session folder and opens the file
+    before the first sample, and that takes longer the more sessions the trial
+    folder already holds: on the bench, about 0.2 s with none and 0.9 s with
+    780, which failed a clean log. So the start is reported, not judged.
+    `end_s` is None when the device's clock was too far off to place the
+    records; that problem is reported on its own.
+    """
+    out = []
+    probe = midstream.PROBE_S * bt.TICKS_PER_S
+    if fc.max_gap_ticks and abs(fc.max_gap_ticks - probe) < probe / 2:
+        out.append(f"one step of {fc.max_gap_ticks / bt.TICKS_PER_S:.2f} s in the log's stamps, the size of the "
+                   f"{midstream.PROBE_S:+.1f} s clock set: the set stepped the log's stamps")
+    if not fc.records:
+        out.append(f"the log holds no records, though the host held it open {open_s:.2f} s")
+    elif end_s is not None and end_s > MIDLOG_END_S:
+        out.append(f"the last record is {end_s:.2f} s before the STOP_LOGGING ACK, of a log the host held open "
+                   f"{open_s:.2f} s: the end is missing")
+    return out
+
+
+@pytest.mark.hil("smoke.sd_clock_set_midlog", needs=["shimmer3r", "usb", "bt", "hub_port"])
+def test_sd_clock_set_midlog(unit, power, hil_note):
+    """A clock set that arrives while the unit SD-logs undocked must not reach the log.
+
+    A host that connects over Bluetooth to a unit already logging, and sets its
+    clock on connecting, sends exactly this. Firmware since DEV-1539 keeps the
+    set until logging stops. So the log's stamps stay on one grid, GET_RWC
+    reads the unchanged clock while the log runs, and the set takes effect at
+    the stop. The set asks for the host's time plus midstream.PROBE_S, so its
+    effect is unmistakable either way: before DEV-1539 it shows as a step of
+    that size in the log. The clock is put back to the host's time after the
+    stop.
+
+    The clock is set over Bluetooth before the log, so the log runs on a clock
+    that was set. Undocked by the hub port, as in smoke.sd_log; the unit's own
+    configuration.
+    """
+    port = bt.spp_port(unit.mac)
+    if not port:
+        pytest.skip(f"no paired SPP port for {unit.mac}")
+    root = s3r_usb.wait_drive(unit.usb_serial, 45)
+    before = sdfile.session_dirs(root)
+
+    problems = []
+    power.off(unit.hub_port, unit.name)
+    try:
+        s3r_usb.wait_cdc_gone(unit.usb_serial, 15)
+        with bt.BtLink(port) as link:
+            link.set_rwc(midstream.host_ticks())
+            link.simple(bt.START_LOGGING)
+            t_open = time.monotonic()
+            host_start = midstream.host_ticks()
+            link.wait_status(bt.STATUS_LOGGING, True, 10)
+            time.sleep(MIDLOG_SECONDS)
+            link.set_rwc(midstream.host_ticks(midstream.PROBE_S))
+            during = midstream.clock_offset(link)
+            if abs(during) > midstream.CLOCK_TOL_S:
+                problems.append(f"while logging, the clock read {during:+.3f} s from the host's time just after "
+                                f"a set asking for {midstream.PROBE_S:+.1f} s: the set reached the running log")
+            time.sleep(MIDLOG_SECONDS)
+            link.simple(bt.STOP_LOGGING)
+            host_stop = midstream.host_ticks()
+            open_s = time.monotonic() - t_open
+            link.wait_status(bt.STATUS_SENSING, False, 15)
+            clock_problems, clock_note = midstream.clock_after_stop(link, midstream.PROBE_S)
+            problems += clock_problems
+    finally:
+        power.on(unit.hub_port, unit.name)
+
+    root = s3r_usb.wait_drive(unit.usb_serial, 60)
+    new = sorted(sdfile.session_dirs(root) - before)      # relative: the drive letter may have changed
+    assert len(new) == 1, f"expected one new session directory, found {len(new)}: {new}"
+    files = sorted(p for p in (root / new[0]).iterdir() if p.is_file())
+    assert files and files[0].name == "000", f"{new[0]}: no data file 000 ({[f.name for f in files]})"
+    fc = sdfile.check(files[0], keep=True)
+    placed = fc.records and abs(during) <= midstream.CLOCK_TOL_S
+    end_s = _stamp_to_host_s(fc.ts[-1], host_stop, during) if placed else None
+    problems += _timing_problems(fc, fc.header.divider)
+    problems += _clock_set_log_problems(fc, end_s, open_s)
+    covered_s = (fc.span_ticks + fc.header.divider) / bt.TICKS_PER_S
+    trial = len(sdfile.trial_sessions(root, new[0].parent.name))
+    assert not problems, "; ".join(problems)
+    start_s = -_stamp_to_host_s(fc.ts[0], host_start, during)
+    hil_note(f"{new[0].parent.name}/{new[0].name}: {fc.records} records over {covered_s:.2f} s, on one grid, "
+             f"open {open_s:.2f} s; first record {start_s:.2f} s after the START_LOGGING ACK ({trial} sessions "
+             f"in the trial folder), last {end_s:.2f} s before the STOP_LOGGING ACK; clock {during:+.3f} s while "
+             f"logging after a {midstream.PROBE_S:+.1f} s set; {clock_note}")
+
+
+INQUIRY_SECONDS = 60.0
+INQUIRY_INTERVAL_S = 0.25
+INQUIRY_RATE_HZ = 1024
+INQUIRY_SENSORS = {"ln_accel", "gyro", "mag", "vbatt", "wr_accel", "alt_accel", "alt_mag", "pressure", "gsr"}
+# v1.01.024 lost samples on about one inquiry in 17 (11 in 187 on the bench).
+# A clean log after fewer inquiries than this could be luck: 120 miss the race
+# about once in 1,500 runs, the ~190 a run sends about once in 80,000.
+MIN_INQUIRIES = 120
+TIMEOUT_100_MS = 3277           # log_and_stream_definitions.h: the gather fail-safe's limit
+
+
+def _failsafe_loss(divider: int) -> int:
+    """Samples lost when the packet ring's fail-safe releases a gather that never
+    completed (stallLimitPeriods, ShimSens_startSensing): 104 at 1024 Hz."""
+    return max(2, TIMEOUT_100_MS // divider) + 2
+
+
+@pytest.mark.hil("smoke.sd_inquiry_midlog", needs=["shimmer3r", "usb", "bt", "hub_port"])
+def test_sd_inquiry_midlog(unit, cdc, power, hil_note):
+    """INQUIRY every 0.25 s through a 60 s SD log at 1024 Hz: the log must lose nothing.
+
+    A regression case (TEST_PROCEDURE §7, DEV-1363). Up to v1.01.024 the
+    inquiry reply rebuilt the channel layout even while sensing, and the
+    rebuild raced the gather in the RTC interrupt. A gather that lost the race
+    never completed, and the packet ring's fail-safe released it 100 ms later:
+    104 samples at 1024 Hz, on about one inquiry in 17. A host that connects
+    to a unit already logging sends exactly this inquiry; the Java driver does
+    on connect. smoke.sd_log cannot see it: its one inquiry comes before
+    START_LOGGING.
+
+    1024 Hz with every sensor the board has fitted gives the race the most
+    gathers to hit. Fails on lost or duplicate samples, jitter past a quarter
+    period, a missing tail, or an inquiry that reports a layout other than the
+    log's. A gap of the fail-safe's length is named as such. A clean log after
+    fewer than MIN_INQUIRIES inquiries is not_covered: it could be luck.
+
+    Logging cannot start docked, so the hub port is the dock, as in
+    smoke.sd_log. The rate and sensors are stored configuration, so InfoMem is
+    saved to disk and put back.
+    """
+    port = bt.spp_port(unit.mac)
+    if not port:
+        pytest.skip(f"no paired SPP port for {unit.mac}")
+    with dock.open_when_ready(cdc) as d:
+        original = bytes(d.read_infomem())
+        card = d.get(dock.COMP_DAUGHTER_CARD, 0x02, bytes([3, 0]))[:3]
+    want = INQUIRY_SENSORS - (s3r_boards.OPTIONAL - s3r_boards.fitted_optional(card))
+    cfg = S3rConfig(original)
+    cfg.divider = divider_for(INQUIRY_RATE_HZ)
+    cfg.set_sensors(want)
+    backup = throughput.save_infomem(unit.name, original)
+    sent = 0
+    moved = []                  # inquiries whose layout differs from the one the log started with
+    error = None
+    try:
+        with dock.open_when_ready(cdc) as d:
+            d.write_infomem(cfg.bytes())
+            back = S3rConfig(d.read_infomem())
+        assert (back.divider, back.enabled()) == (cfg.divider, want), \
+            f"configuration read back divider {back.divider}, sensors {sorted(back.enabled())}; " \
+            f"wrote {cfg.divider}, {sorted(want)}"
+        root = s3r_usb.wait_drive(unit.usb_serial, 45)
+        before = sdfile.session_dirs(root)
+        power.off(unit.hub_port, unit.name)
+        try:
+            s3r_usb.wait_cdc_gone(unit.usb_serial, 15)
+            with bt.BtLink(port) as link:
+                inq = link.inquiry()
+                link.simple(bt.START_LOGGING)
+                link.wait_status(bt.STATUS_LOGGING, True, 10)
+                end = time.monotonic() + INQUIRY_SECONDS
+                while time.monotonic() < end:
+                    again = link.inquiry()
+                    sent += 1
+                    if (again.divider, again.channels) != (inq.divider, inq.channels):
+                        moved.append(sent)
+                    time.sleep(INQUIRY_INTERVAL_S)
+                link.simple(bt.STOP_LOGGING)
+                link.wait_status(bt.STATUS_LOGGING, False, 15)
+        finally:
+            power.on(unit.hub_port, unit.name)
+    except BaseException as e:
+        error = e
+        raise
+    finally:
+        _restore_infomem(unit, original, backup, error, hil_note)
+
+    root = s3r_usb.wait_drive(unit.usb_serial, 90)
+    new = sorted(sdfile.session_dirs(root) - before)      # relative: the drive letter may have changed
+    assert len(new) == 1, f"expected one new session directory, found {len(new)}: {new}"
+    files = sorted(p for p in (root / new[0]).iterdir() if p.is_file())
+    assert files and files[0].name == "000", f"{new[0]}: no data file 000 ({[f.name for f in files]})"
+
+    fc = sdfile.check(files[0])
+    h = fc.header
+    covered_s = (fc.span_ticks + h.divider) / bt.TICKS_PER_S
+    summary = f"{sent} inquiries during {covered_s:.1f} s of logging at {cfg.rate_hz:.0f} Hz, {len(h.channels)} channels"
+    problems = []
+    if h.divider != cfg.divider:
+        problems.append(f"header divider {h.divider}, configured {cfg.divider}")
+    if h.channels != inq.channels:
+        problems.append(f"header channels {h.channels}, inquiry said {inq.channels}")
+    problems += _timing_problems(fc, h.divider)
+    steps = {d: n for d, n in sorted(fc.deltas.items()) if d > 1.5 * h.divider}
+    if steps:
+        failsafe = (_failsafe_loss(h.divider) + 1) * h.divider
+        problems.append("steps of " + ", ".join(f"{d} ticks x {n}" for d, n in steps.items()) +
+                        (f"; {failsafe} ticks is the packet ring's 100 ms fail-safe releasing a gather the "
+                         f"inquiry reply's rebuild broke (DEV-1363)" if failsafe in steps else ""))
+    if moved:
+        problems.append(f"{len(moved)} of {sent} inquiries reported a layout other than the log's "
+                        f"(the first was number {moved[0]})")
+    if covered_s < INQUIRY_SECONDS - LOG_TAIL_S:
+        problems.append(f"the records cover {covered_s:.2f} s of a log over {INQUIRY_SECONDS:.0f} s long: "
+                        "the end is missing")
+    assert not problems, f"{summary}: " + "; ".join(problems)
+    if sent < MIN_INQUIRIES:
+        pytest.skip(f"{summary}: no loss, but fewer than {MIN_INQUIRIES} inquiries cannot show the race is gone")
+    hil_note(f"{summary}: {fc.records} records, no loss, {fc.jitter} late stamps (max {fc.max_jitter_ticks} ticks)")

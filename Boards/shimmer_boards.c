@@ -18,7 +18,8 @@
 
 uint8_t hwId;
 daughter_card_id_page daughterCardIdPage;
-char daughtCardIdStr[26];
+/* Longest name: "Shimmer3R Bridge Amplifier", 26 characters plus the NUL. */
+char daughtCardIdStr[27];
 #if defined(SHIMMER3)
 uint8_t wrAccelAndMagInUse, gyroInUse;
 #endif
@@ -153,46 +154,56 @@ void ShimBrd_parseDaughterCardId(void)
 {
   memset(daughtCardIdStr, 0x00, sizeof(daughtCardIdStr));
 
+  /* The Shimmer3R reuses the Shimmer3's board IDs (SR31 is the IMU on both), so
+   * the board ID alone cannot say which platform it is on: the hardware ID
+   * does. A Shimmer3 keeps its names exactly as they were, because it also
+   * gives this string to its RN4678 as the BLE model name and checks the
+   * module against it. */
+  const char *platform = (hwId == HW_ID_SHIMMER3R) ? "Shimmer3R" : "Shimmer3";
+  const char *board;
+
   uint8_t srId = daughterCardIdPage.expansion_brd.exp_brd_id;
   switch (srId)
   {
     case SHIMMER3_IMU:
-      sprintf(daughtCardIdStr, "Shimmer3 IMU");
+      board = "IMU";
       break;
     case EXP_BRD_GSR:
     case EXP_BRD_GSR_UNIFIED:
-      sprintf(daughtCardIdStr, "Shimmer3 GSR+");
+      board = "GSR+";
       break;
     case EXP_BRD_EXG:
     case EXP_BRD_EXG_UNIFIED:
-      sprintf(daughtCardIdStr, "Shimmer3 ExG");
+      board = "ExG";
       break;
     case EXP_BRD_BR_AMP:
     case EXP_BRD_BR_AMP_UNIFIED:
-      sprintf(daughtCardIdStr, "Shimmer3 Bridge Amplifier");
+      board = "Bridge Amplifier";
       break;
     case EXP_BRD_PROTO3_MINI:
-      sprintf(daughtCardIdStr, "Shimmer3 Proto3 Mini");
+      board = "Proto3 Mini";
       break;
     case EXP_BRD_PROTO3_DELUXE:
-      sprintf(daughtCardIdStr, "Shimmer3 Proto3 Deluxe");
+      board = "Proto3 Deluxe";
       break;
     case EXP_BRD_ADXL377_ACCEL_200G:
-      sprintf(daughtCardIdStr, "Shimmer3 200G Accel");
+      board = "200G Accel";
       break;
     case EXP_BRD_H3LIS331DL_ACCEL_HIGH_G:
-      sprintf(daughtCardIdStr, "Shimmer3 100G Accel");
-      break;
-    case SHIMMER4_SDK:
-      sprintf(daughtCardIdStr, "Shimmer4 SDK");
+      board = "100G Accel";
       break;
     case SHIMMER_ECG_MD:
-      sprintf(daughtCardIdStr, "Shimmer3 ECG MD");
+      board = "ECG MD";
       break;
+    case SHIMMER4_SDK:
+      /* A platform of its own, whichever firmware reads it. */
+      snprintf(daughtCardIdStr, sizeof(daughtCardIdStr), "Shimmer4 SDK");
+      return;
     default:
-      sprintf(daughtCardIdStr, "SR%d", srId);
-      break;
+      snprintf(daughtCardIdStr, sizeof(daughtCardIdStr), "SR%d", srId);
+      return;
   }
+  snprintf(daughtCardIdStr, sizeof(daughtCardIdStr), "%s %s", platform, board);
 }
 
 shimmer_expansion_brd *ShimBrd_getDaughtCardId(void)
@@ -269,8 +280,11 @@ uint8_t ShimBrd_isAdxl371Present(void)
           || ShimBrd_isBoardSrNumber(EXP_BRD_GSR_UNIFIED, 6, 0)
           || ShimBrd_isBoardSrNumber(EXP_BRD_GSR_UNIFIED, 7, 0)
           || ShimBrd_isBoardSrNumber(EXP_BRD_GSR_UNIFIED, 7, 1)
+          || ShimBrd_isBoardSrNumber(EXP_BRD_GSR_UNIFIED, 7, 2)
+          || ShimBrd_isBoardSrNumber(EXP_BRD_GSR_UNIFIED, 8, 0)
           || ShimBrd_isBoardSrNumber(EXP_BRD_EXG_UNIFIED, 7, 0)
           || ShimBrd_isBoardSrNumber(EXP_BRD_EXG_UNIFIED, 7, 1)
+          || ShimBrd_isBoardSrNumber(EXP_BRD_EXG_UNIFIED, 8, 0)
           || ShimBrd_isBoardSrNumber(EXP_BRD_BR_AMP_UNIFIED, 4, 0)
           || ShimBrd_isBoardSrNumber(EXP_BRD_PROTO3_DELUXE, 4, 0)));
 }
@@ -282,8 +296,11 @@ uint8_t ShimBrd_isLis3mdlPresent(void)
           || ShimBrd_isBoardSrNumber(EXP_BRD_GSR_UNIFIED, 6, 0)
           || ShimBrd_isBoardSrNumber(EXP_BRD_GSR_UNIFIED, 7, 0)
           || ShimBrd_isBoardSrNumber(EXP_BRD_GSR_UNIFIED, 7, 1)
+          || ShimBrd_isBoardSrNumber(EXP_BRD_GSR_UNIFIED, 7, 2)
+          || ShimBrd_isBoardSrNumber(EXP_BRD_GSR_UNIFIED, 8, 0)
           || ShimBrd_isBoardSrNumber(EXP_BRD_EXG_UNIFIED, 7, 0)
           || ShimBrd_isBoardSrNumber(EXP_BRD_EXG_UNIFIED, 7, 1)
+          || ShimBrd_isBoardSrNumber(EXP_BRD_EXG_UNIFIED, 8, 0)
           || ShimBrd_isBoardSrNumber(EXP_BRD_BR_AMP_UNIFIED, 4, 0)
           || ShimBrd_isBoardSrNumber(EXP_BRD_PROTO3_DELUXE, 4, 0)));
 }
@@ -305,6 +322,27 @@ uint8_t ShimBrd_isBoardSr48_6_0(void)
 {
   return ShimBrd_isDaughterCardIdSet()
       && ShimBrd_isBoardSrNumber(EXP_BRD_GSR_UNIFIED, 6, 0);
+}
+
+/* A PDM microphone on ADF1: every Shimmer3R board, no Shimmer3 (DEV-99) */
+uint8_t ShimBrd_isMicrophoneSupported(void)
+{
+#if defined(SHIMMER3R)
+  return 1;
+#else
+  return 0;
+#endif
+}
+
+/* The TTL input: P1.5 on Shimmer3, PE9 on Shimmer3R. Not on SR48-6-0, whose
+ * expansion pins are routed differently and where PE9 has not been checked. */
+uint8_t ShimBrd_isTtlInputSupported(void)
+{
+#if defined(SHIMMER3R)
+  return !ShimBrd_isBoardSr48_6_0();
+#else
+  return 1;
+#endif
 }
 
 uint8_t ShimBrd_isI2cOnPPGControlledByAdcChip(void)
@@ -358,6 +396,24 @@ uint8_t ShimBrd_isBmp581PresentPerSrNumber(void)
               && !ShimBrd_isBoardSrNumberGte(EXP_BRD_GSR_UNIFIED, 8, 0))
           || ShimBrd_isBoardSrNumberGte(EXP_BRD_GSR_UNIFIED, 8, 2)
           || ShimBrd_isBoardSrNumberGte(EXP_BRD_BR_AMP_UNIFIED, 4, 2)));
+}
+
+uint8_t ShimBrd_isIm68d121PresentPerSrNumber(void)
+{
+  /* The Infineon IM68D121JV01 microphone replaces the ST MP23DB01HP on the
+   * ".3" Shimmer3R boards (docs/SHIMMER3_BOARD_REVISIONS.md):
+   *   SR31-11-3, SR38-4-3, SR47-8-3, SR48-8-3, SR49-4-3
+   * Both are PDM parts on the same pins, but the IM68D121 is 15 dB more
+   * sensitive (-26 against -41 dBFS at 94 dB SPL), so the audio recorder sets
+   * its gain by this (docs/SHIMMER3R_AUDIO.md §4). Unlike the BMP581, SR48 has
+   * no rev-7 build with the new part, so every line is a plain >= x.3. An
+   * unprogrammed card reads as the MP23DB01HP. */
+  return (ShimBrd_isHwId(HW_ID_SHIMMER3R)
+      && (ShimBrd_isBoardSrNumberGte(SHIMMER3_IMU, 11, 3)
+          || ShimBrd_isBoardSrNumberGte(EXP_BRD_PROTO3_DELUXE, 4, 3)
+          || ShimBrd_isBoardSrNumberGte(EXP_BRD_EXG_UNIFIED, 8, 3)
+          || ShimBrd_isBoardSrNumberGte(EXP_BRD_GSR_UNIFIED, 8, 3)
+          || ShimBrd_isBoardSrNumberGte(EXP_BRD_BR_AMP_UNIFIED, 4, 3)));
 }
 
 uint8_t ShimBrd_isHwId(uint8_t hwIdToCheck)

@@ -723,6 +723,21 @@ void ShimSdSync_handleSyncTimerTrigger(void)
   }
 }
 
+#if defined(SHIMMER3R)
+/* TASK_SD_SYNC_TICK: the one-second ticks the RTC's Alarm B interrupt has
+ * counted since the task last ran, normally one. The interrupt does nothing
+ * else, because it is shared with the sample timer (DEV-1466). A tick that
+ * arrives after the timer was stopped is dropped, as the alarm itself would
+ * have been. */
+void ShimSdSync_handleSyncTimerTriggers(uint32_t ticks)
+{
+  while (ticks-- > 0U && shimmerStatus.sdSyncCommTimerRunning)
+  {
+    ShimSdSync_handleSyncTimerTrigger();
+  }
+}
+#endif
+
 void ShimSdSync_handleSyncTimerTriggerCenter(void)
 {
   if (shimmerStatus.sensing && (syncNodeNum > 0))
@@ -919,7 +934,8 @@ void ShimSdSync_handleSyncTimerTriggerNode(void)
   }
 }
 
-/* Called from the sync timer interrupt. Both platforms register a start
+/* Called from the sync tick: the sync timer interrupt on Shimmer3,
+ * TASK_SD_SYNC_TICK on Shimmer3R. Both platforms register a start
  * callback that only queues TASK_BT_TURN_ON_AFTER_BOOT, so the module starts
  * from the main loop, well inside the one-second tick. On Shimmer3 the RN4x
  * driver set-up (BT_init) is part of InitialiseBtAfterBoot(), in that task. */
@@ -933,9 +949,11 @@ void ShimSdSync_startBtForSync(void)
 void ShimSdSync_CommTimerStart(void)
 {
 #if defined(SHIMMER3)
-  TA0CTL = TASSEL_1 + MC_2 + TACLR; //ACLK, continuous mode, clear TAR
-  TA0CCTL1 = CCIE;
+  /* ACLK, continuous mode. Shared with the TTL input capture, so it may
+   * already be running: CCR1 is set from where it is now. */
+  TA0_start(TA0_USER_SD_SYNC);
   TA0CCR1 = GetTA0() + 16384;
+  TA0CCTL1 = CCIE;
 #elif defined(SHIMMER3R)
   RTC_setupAndStartSdSyncAlarm();
 #endif
@@ -945,9 +963,10 @@ void ShimSdSync_CommTimerStart(void)
 inline void ShimSdSync_CommTimerStop(void)
 {
 #if defined(SHIMMER3)
-  TA0CTL = MC_0; //StopTb0()
   //rcommStatus=0;
   TA0CCTL1 &= ~CCIE;
+  /* Stops it only if the TTL input capture is not using it */
+  TA0_stop(TA0_USER_SD_SYNC);
 #elif defined(SHIMMER3R)
   RTC_stopSdSyncAlarm();
 #endif
@@ -955,7 +974,9 @@ inline void ShimSdSync_CommTimerStop(void)
 }
 
 #if defined(SHIMMER3)
-inline uint16_t GetTA0(void)
+/* Not inline: the TTL input capture (5xx_HAL/hal_TA0.c) calls it too, and an
+ * inline definition here is not emitted for another file to link to */
+uint16_t GetTA0(void)
 {
   register uint16_t t0, t1;
   uint8_t ie;
@@ -1013,9 +1034,13 @@ __interrupt void TIMER0_A1_ISR(void)
     case 4:
       break; //TA0CCR2 not used
     case 6:
-      break; //Reserved
-    case 8:
-      break; //Reserved
+      break; //TA0CCR3 not used
+    case 8:  //TA0CCR4: the TTL input capture (5xx_HAL/hal_TA0.c)
+      if (TA0_captureIsr())
+      {
+        __bic_SR_register_on_exit(LPM3_bits);
+      }
+      break;
     case 10:
       break; //Reserved
     case 12:

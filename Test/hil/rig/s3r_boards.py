@@ -20,10 +20,17 @@ EXP_BRD_BR_AMP_UNIFIED = 49
 EXP_BRD_PROTO3_DELUXE = 38
 
 _ALT_BOARDS = {(EXP_BRD_GSR_UNIFIED, 6, 0), (EXP_BRD_GSR_UNIFIED, 7, 0), (EXP_BRD_GSR_UNIFIED, 7, 1),
-               (EXP_BRD_EXG_UNIFIED, 7, 0), (EXP_BRD_EXG_UNIFIED, 7, 1),
+               (EXP_BRD_GSR_UNIFIED, 7, 2), (EXP_BRD_GSR_UNIFIED, 8, 0),
+               (EXP_BRD_EXG_UNIFIED, 7, 0), (EXP_BRD_EXG_UNIFIED, 7, 1), (EXP_BRD_EXG_UNIFIED, 8, 0),
                (EXP_BRD_BR_AMP_UNIFIED, 4, 0), (EXP_BRD_PROTO3_DELUXE, 4, 0)}
 
 OPTIONAL = {"alt_accel", "alt_mag"}
+
+
+def is_sr48_6_0(card_id: bytes) -> bool:
+    """ShimBrd_isBoardSr48_6_0(): its button is on BOOT0 and its TTL input is
+    unsupported, which changes how byte 232 is kept (rig/events.py)."""
+    return len(card_id) >= 3 and tuple(card_id[:3]) == (EXP_BRD_GSR_UNIFIED, 6, 0)
 
 
 def fitted_optional(card_id: bytes) -> set[str]:

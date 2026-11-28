@@ -7,6 +7,11 @@ runs. Without the flag such a bench reports the docking tests not_covered, so
 an unattended run never waits on a prompt. Both have the same interface; tests
 never know which they got.
 
+OperatorDock has the same interface for a Shimmer3, which is docked by sitting
+in its Base6 slot and has nothing to switch: the operator takes a whole group
+out with one request and puts it back with another. Tests that use it need
+"attended" (conftest.py), so they too never wait on an unattended run.
+
 hubctl is imported from a bench-tools checkout named in rig.toml rather than
 copied here: it is the one place the hub's protocol and its safety rules live
 (its README), and a copy would drift.
@@ -15,7 +20,10 @@ copied here: it is the one place the hub's protocol and its safety rules live
 from __future__ import annotations
 
 import importlib.util
+import os
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -110,17 +118,100 @@ class HubPower(Power):
             self.hub.close()
 
 
-class ManualPower(Power):
-    """For a bench without a hub: the operator is the switch."""
+def console_ask(text: str, detail: str = "") -> None:
+    """A request to the operator at a console: printed, then Enter. Under pytest
+    use conftest's hil_ask instead, which speaks it and reads stdin past the
+    capture."""
+    input(f"\n>>> {text}{f': {detail}' if detail else ''}, then press Enter ")
 
-    def __init__(self, prompt=input, out=print):
-        self.prompt, self.out = prompt, out
+
+class ManualPower(Power):
+    """For a bench without a hub: the operator is the switch.
+
+    `ask(text, detail)` as OperatorDock's: conftest passes its hil_ask, since a
+    bare input() under pytest's capture fails at once."""
+
+    def __init__(self, ask=console_ask):
+        self.ask = ask
 
     def on(self, port, label):
-        self.prompt(f"\n>>> Connect USB-C to {label} (dock it), then press Enter ")
+        self.ask(f"Dock {label}", "connect its USB-C")
 
     def off(self, port, label):
-        self.prompt(f"\n>>> Disconnect USB-C from {label} (undock it), then press Enter ")
+        self.ask(f"Undock {label}", "disconnect its USB-C")
+
+
+def listing(items) -> str:
+    """'a', 'a and b', 'a, b and c'."""
+    items = [str(i) for i in items]
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+class OperatorDock(Power):
+    """Units only a person can take off the dock or put back, handled as one group.
+
+    `group()` returns the units to take out (each with a name and a base6_slot),
+    asked for when the first off() comes: the units configured for the shared
+    log, say, which are known only once configuring is over. The first off()
+    asks the operator to take every one of them out, and the first on() after
+    it to put them all back, each in its own slot; the rest of the group's
+    calls find them already out, or already back. So the operator is asked
+    twice, at the start and the end, rather than once per unit.
+
+    `ask(text, detail)` puts a request to the operator and returns once it is
+    done (conftest's hil_ask: `text` spoken aloud, both printed, then Enter).
+    The spoken part is short, "Undock the units" or "Dock the units", and the
+    printed detail names them and their slots. A unit counts as out from just
+    before its request, as shared_log counts a hub port, so a request cut short
+    is still followed by the one to put the units back.
+
+    The group's units call off() and on() at the same time, from shared_log's
+    threads. A call that finds its unit in a request another call made waits
+    until the operator has answered it. Returning at once gave that unit only
+    its own short wait for the slot to empty, counted from the request rather
+    than from the answer (bench, 24 Nov 2026).
+    """
+
+    def __init__(self, ask, group):
+        self.ask, self.group = ask, group
+        self.out: dict[str, int | None] = {}      # unit name -> its own slot, for those taken out
+        self._asking = threading.Lock()
+
+    def off(self, port, label):
+        with self._asking:
+            if label in self.out:
+                return
+            units = {u.name: u.base6_slot for u in self.group() if u.name not in self.out}
+            if label not in units:
+                units = {label: None}           # not in the group: asked for on its own
+            self.out.update(units)
+            self.ask(f"Undock the {'units' if len(units) > 1 else 'unit'}",
+                     f"take {listing(units)} out of the Base6")
+
+    def on(self, port, label):
+        with self._asking:
+            if label not in self.out:
+                return
+            where = [f"{n} in slot {s}" if s else n for n, s in self.out.items()]
+            several = len(where) > 1
+            self.ask(f"Dock the {'units, each in its own slot' if several else 'unit'}",
+                     f"put {'them' if several else 'it'} back in the Base6: {listing(where)}")
+            self.out.clear()
+
+
+def speak(text: str) -> None:
+    """Say `text` aloud through Windows' speech synthesiser, so an operator away
+    from the screen hears a request. Best effort: elsewhere, or if it fails, nothing."""
+    if sys.platform != "win32":
+        return
+    try:
+        # The text goes in the environment, so no quoting of it can break the command.
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                        "Add-Type -AssemblyName System.Speech; "
+                        "(New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak($env:HIL_SPEAK)"],
+                       env={**os.environ, "HIL_SPEAK": text}, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def wait_for(predicate, timeout_s: float, interval_s: float = 0.25, what: str = "condition"):

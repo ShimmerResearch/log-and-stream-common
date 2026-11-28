@@ -4,6 +4,7 @@
     python Test/hil/run_rc.py LogAndStream_Shimmer3R_v1.01.022
     python Test/hil/run_rc.py <tag> --tier smoke --upload       # attach the report to the pre-release
     python Test/hil/run_rc.py <tag> --no-flash                  # unit already runs the candidate
+    python Test/hil/run_rc.py <tag> --tier release              # the candidate's platform's matrix
 
 1. Downloads the image and build-info.json from the GitHub release with gh.
    Releases made before build-info.json existed get one synthesised from the
@@ -121,12 +122,17 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("tag")
     ap.add_argument("--tier", default="smoke or fleet",
-                    help="pytest -m expression (default: \"smoke or fleet\" - each platform runs its own)")
+                    help="pytest -m expression (default: \"smoke or fleet\" - each platform runs its own; "
+                         "\"release\" runs the candidate platform's matrix)")
     ap.add_argument("--rig", default=None)
     ap.add_argument("--no-flash", action="store_true", help="test what is on the units now")
     ap.add_argument("--manual-power", action="store_true",
                     help="the operator docks and undocks when prompted, instead of the hub; without a hub "
                          "and without this, the docking tests are reported not_covered")
+    ap.add_argument("--attended", action="store_true",
+                    help="someone is at the bench to handle units when asked: runs the items that need "
+                         "hands, such as the Shimmer3 long log in --tier soak, which are otherwise "
+                         "reported not_covered")
     ap.add_argument("--upload", action="store_true", help="attach the report to the GitHub release")
     ap.add_argument("--triage", action="store_true",
                     help="if anything did not pass, ask Claude to triage it (triage.py; costs model usage)")
@@ -162,9 +168,18 @@ def main(argv=None) -> int:
                              "or test what the units run now with --no-flash.")
         from rig.base6 import Base6
         from rig.s3_flash import flash_slot
+        from rig.s3_slots import locate
         # InfoMem backups live beside the run: the one copy of each unit's
         # configuration and calibration if a flash fails half way.
         with Base6(rig.base6_serial) as b6:
+            # Each unit where it answers, not where rig.toml says: units put
+            # back by hand have gone into each other's slots (rig/s3_slots.py).
+            for line in locate(b6, units):
+                print(line, flush=True)
+            lost = [u.name for u in units if not u.base6_slot]
+            if lost:
+                raise SystemExit(f"{', '.join(lost)}: answers in no Base6 slot, and another unit is in its own, "
+                                 "so it cannot be flashed. Dock it, or test what the units run now with --no-flash.")
             for u in units:
                 print(f"{u.name}: flashing {image.name} through Base6 slot {u.base6_slot} ...", flush=True)
                 flash_slot(b6, u.base6_slot, image, out / "infomem-backup", expect_version=version)
@@ -204,6 +219,7 @@ def main(argv=None) -> int:
            "--rig", str(rig.path), "--candidate", str(out / "build-info.json"),
            "--hil-report", str(report), "-p", "no:cacheprovider", "-rA",
            *(["--manual-power"] if a.manual_power else []),
+           *(["--attended"] if a.attended else []),
            *[f"--waive={w}" for w in a.waive], *a.pytest_args]
     log = out / "pytest.log"
     with open(log, "w", encoding="utf-8") as f:

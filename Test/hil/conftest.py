@@ -21,10 +21,12 @@ no report is written: a report that cannot name its build is not evidence.
 
 from __future__ import annotations
 
+import contextlib
 import getpass
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -34,9 +36,10 @@ sys.path.insert(0, str(HERE))
 
 import hil_gate  # noqa: E402
 import hil_report  # noqa: E402
+from rig import baseline as rig_baseline  # noqa: E402
 from rig import config as rig_config  # noqa: E402
 from rig import host as rig_host  # noqa: E402
-from rig.power import HubPower, ManualPower  # noqa: E402
+from rig.power import HubPower, ManualPower, speak  # noqa: E402
 
 
 def pytest_addoption(parser):
@@ -49,7 +52,14 @@ def pytest_addoption(parser):
                 help="run against this rig unit only; the others are reported not_covered, so the "
                      "report never passes an item for a unit it did not test (default: every unit)")
     g.addoption("--manual-power", action="store_true",
-                help="prompt the operator to dock/undock even if the rig has a hub")
+                help="prompt the operator to dock/undock even if the rig has a hub (implies --attended)")
+    g.addoption("--attended", action="store_true",
+                help="someone is at the bench to handle units when asked, so the items that need hands "
+                     "run (needs=[\"attended\"]: the Shimmer3 long log, whose units are lifted out of "
+                     "the Base6); without it they are reported not_covered and the run never waits")
+    g.addoption("--keep-unit-config", action="store_true",
+                help="start each unit from its own configuration instead of the baseline "
+                     "(rig/baseline.py); the report records which (default: the baseline)")
     g.addoption("--waive", action="append", default=[], metavar="ITEM=ISSUE",
                 help="accept a known failure or gap of ITEM under issue ISSUE (e.g. "
                      "smoke.sd_log=ABC-123): the key goes into the item's result if it does not "
@@ -73,8 +83,11 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "release: the release tier")
     config.addinivalue_line("markers", "fleet: one unit per shipped radio firmware (Shimmer3)")
     config.addinivalue_line("markers", "soak: long-running, advisory")
+    config.addinivalue_line("markers", "defect: reproduces an open defect and fails until it is fixed; "
+                                       "in no release tier")
     config._hil_collector = hil_report.Collector()
     config._hil_waivers = _waivers(config)
+    config._hil_setup_failed = {}       # unit name -> why _bench_config could not reach it
 
 
 # Processes known to distort a run on this kind of bench. STM32CubeIDE scans
@@ -109,6 +122,11 @@ def pytest_report_header(config):
 
 @pytest.fixture(scope="session")
 def rig(pytestconfig):
+    # The rig the tests were parametrised from, so a unit a test is given is the
+    # one this fixture's rig.units holds: _locate_shimmer3s() updates them in place.
+    loaded = _rig_for_collection(pytestconfig)
+    if loaded is not None:
+        return loaded
     try:
         return rig_config.load(pytestconfig.getoption("--rig"))
     except rig_config.RigError as e:
@@ -130,9 +148,18 @@ def candidate(pytestconfig):
 
 
 @pytest.fixture(scope="session")
-def power(rig, pytestconfig):
+def base6(rig):
+    """The Base6 holding the Shimmer3s, opened once for every tier that uses it:
+    its slot mux is one serial port, which a second opener would be refused."""
+    from rig.base6 import Base6
+    with Base6(rig.base6_serial) as b:
+        yield b
+
+
+@pytest.fixture(scope="session")
+def power(rig, pytestconfig, hil_ask):
     if pytestconfig.getoption("--manual-power") or "hub" not in rig.capabilities():
-        p = ManualPower()
+        p = ManualPower(hil_ask)
     else:
         p = HubPower(rig.bench_tools, rig.hub_serial)
     yield p
@@ -145,9 +172,94 @@ def power(rig, pytestconfig):
 DOCK_ROUTE = {"shimmer3r": {"usb", "programmer:shimmer3r"}, "shimmer3": {"dock"}}
 
 
+def _baseline_for(config):
+    """rig/baseline.py's image for a unit, or None when the run keeps each unit's own configuration."""
+    if config.getoption("--keep-unit-config"):
+        return None
+    return lambda unit, infomem: rig_baseline.image(unit.platform, infomem)
+
+
+# One console for every thread's progress lines and the operator's requests: a
+# line written while a request waits for its answer would otherwise put stdin
+# back under capture as it resumed the rest.
+_CONSOLE = threading.RLock()
+
+
+def _say(config):
+    """A function that writes one "hil: ..." line to the terminal at once, for
+    progress the operator should see while a test runs.
+
+    pytest's capture is suspended for the write, as its own live logging does.
+    The terminal reporter alone is not enough: during a test pytest's fd
+    capture has the terminal's file descriptor too, so the lines, the
+    operator's requests among them, reached the terminal only once the run
+    was over (bench, 24 Nov 2026)."""
+    tr = config.pluginmanager.get_plugin("terminalreporter")
+    capman = config.pluginmanager.get_plugin("capturemanager")
+
+    def say(m):
+        with _CONSOLE, capman.global_and_fixture_disabled() if capman else contextlib.nullcontext():
+            if tr is None:
+                print(f"hil: {m}", flush=True)
+                return
+            # Progress dots may still be on the line (at teardown, say); without a
+            # fresh line the message is glued to them ("..hil: ..."). The
+            # reporter's ensure_newline() tracks file paths, not what is on the
+            # line, so ask the terminal writer.
+            if getattr(tr._tw, "width_of_current_line", 0):
+                tr.write("\n")
+            tr.write_line(f"hil: {m}")
+            tr._tw.flush()
+    return say
+
+
+@pytest.fixture(scope="session")
+def hil_log(pytestconfig):
+    """say(text): a "hil: ..." line on the terminal now, not after the test."""
+    return _say(pytestconfig)
+
+
+@pytest.fixture(scope="session")
+def hil_ask(pytestconfig):
+    """ask(text, detail=""): put a request to the operator and return once they
+    press Enter.
+
+    `text` is spoken aloud first (rig/power.speak), for an operator who is away
+    from the screen, so it is kept short; `detail`, which names the units, is
+    only printed. The request is printed as a line of its own, so run_rc.py,
+    which passes the output on line by line, shows it before the answer.
+    Only tests that need "attended", or a run with --manual-power, use it.
+
+    pytest's capture is suspended while it waits, stdin included. On its own,
+    global_and_fixture_disabled() leaves stdin captured, and input() then
+    raises "reading from stdin while output is captured" at once: on the
+    bench (24 Nov 2026) the request was spoken and never waited for.
+    """
+    return _asker(_say(pytestconfig), pytestconfig.pluginmanager.get_plugin("capturemanager"))
+
+
+def _asker(say, capman, read=input):
+    """hil_ask's ask(), from its parts (test_hil_s3_long_log.py tests it)."""
+    def ask(text: str, detail: str = ""):
+        with _CONSOLE:
+            speak(text)
+            say(f">>> {text}{f': {detail}' if detail else ''}, then press Enter")
+            with capman.global_and_fixture_disabled() if capman else contextlib.nullcontext():
+                if capman:
+                    capman.suspend_global_capture(in_=True)   # resumed with the rest on the way out
+                read()
+    return ask
+
+
 @pytest.fixture(scope="session", autouse=True)
-def _bt_on(request):
-    """Bluetooth on for every unit this run tests over Bluetooth (rig/btmode.py).
+def _bench_config(request):
+    """Every unit starts the run from the baseline configuration, with Bluetooth on
+    (rig/baseline.py, rig/btmode.py).
+
+    The baseline is written to every unit the run tests whose platform has one
+    (Shimmer3R); a unit of another platform, or every unit with
+    --keep-unit-config, keeps its own configuration and only has SD sync and
+    bluetoothDisable cleared when its tests need Bluetooth.
 
     Session-scoped and autouse, so it runs before any test module opens a dock
     or Base6 port and finishes after they have all closed theirs. A unit's
@@ -157,19 +269,24 @@ def _bt_on(request):
     """
     from rig.btmode import BtMode, bench_routes
 
-    # Only units a Bluetooth test will actually run against: one the bench
-    # cannot serve is reported not_covered by pytest_runtest_setup, and
-    # reaching for its dock here would fail the run before that. The fixture
-    # also needs its own route to change InfoMem and reset the unit
-    # (DOCK_ROUTE), which a Bluetooth-only test does not declare
-    # (smoke.bt_stream needs only "bt"). A unit without it is left as it is,
-    # and its Bluetooth tests run against whatever it is set to.
+    _locate_shimmer3s(request)
+
+    # Only units a test will actually run against: one the bench cannot serve
+    # is reported not_covered by pytest_runtest_setup, and reaching for its
+    # dock here would fail the run before that. The fixture also needs its own
+    # route to change InfoMem and reset the unit (DOCK_ROUTE), which a
+    # Bluetooth-only test does not declare (smoke.bt_stream needs only "bt"). A
+    # unit without it is left as it is, and its tests run against whatever it
+    # is set to.
+    baseline = _baseline_for(request.config)
     units = {}
     only = request.config.getoption("--unit")
     for item in request.session.items:
         item_id, needs = _item(item)
         unit = item.callspec.params.get("unit") if hasattr(item, "callspec") else None
-        if not (item_id and unit is not None and "bt" in needs and (not only or unit.name == only)):
+        if not (item_id and unit is not None and (not only or unit.name == only)):
+            continue
+        if "bt" not in needs and not (baseline and rig_baseline.name(unit.platform)):
             continue
         route = DOCK_ROUTE.get(unit.platform, set())
         if not _missing(request.config, unit, needs | route):
@@ -177,27 +294,79 @@ def _bt_on(request):
     if not units:
         yield
         return
-    tr = request.config.pluginmanager.get_plugin("terminalreporter")
-    def log(m):
-        if tr is None:
-            print(m)
-            return
-        # At teardown the progress dots are still on the line; without a fresh
-        # line the restore confirmation is glued to them ("..hil: ..."). The
-        # reporter's ensure_newline() tracks file paths, not what is on the
-        # line, so ask the terminal writer.
-        if getattr(tr._tw, "width_of_current_line", 0):
-            tr.write("\n")
-        tr.write_line(f"hil: {m}")
-    mode = BtMode(*bench_routes(request.getfixturevalue("rig")), log=log)
+    mode = BtMode(*bench_routes(request.getfixturevalue("rig")), log=_say(request.config),
+                  baseline=baseline)
     try:
-        for unit in units.values():
-            mode.enable(unit)
+        request.config._hil_setup_failed.update(_enable_units(mode, units.values(), _say(request.config)))
         yield
     finally:
         problems = mode.restore()
         if problems:
             pytest.fail("; ".join(problems), pytrace=False)
+
+
+def _enable_units(mode, units, say) -> dict[str, str]:
+    """mode.enable() each unit; return {unit name: why} for the ones it could not reach.
+
+    One unit that does not answer its dock fails its own items only
+    (pytest_runtest_setup) and the other units run. Raised out of the session
+    fixture instead, it errored every item of every unit: a Shimmer3 left hung
+    on its Base6 dock emptied a whole soak tier and a throughput rerun for all
+    four radios (bench, 25-26 Nov 2026).
+
+    Only a unit out of reach is set aside: a dock that does not answer, or a
+    port or drive that is gone or never came (OSError covers TimeoutError and
+    a host service stall). Anything else, such as a configuration that reads
+    back changed, still stops the run.
+    """
+    from rig.dock import DockError      # imports pyserial, which conftest itself does not need
+
+    failed = {}
+    for unit in units:
+        try:
+            mode.enable(unit)
+        except (DockError, OSError) as e:
+            failed[unit.name] = f"session setup could not reach it: {type(e).__name__}: {e}"
+            say(f"{unit.name}: {failed[unit.name]} - its items fail, the other units run")
+    return failed
+
+
+def _setup_failure(config, item) -> str | None:
+    """Why this item fails before it starts: its unit could not be reached when
+    the session set the units up (_enable_units), or None."""
+    if not _item(item)[0]:
+        return None
+    unit = item.callspec.params.get("unit") if hasattr(item, "callspec") else None
+    if unit is None:
+        return None
+    return getattr(config, "_hil_setup_failed", {}).get(unit.name)
+
+
+def _locate_shimmer3s(request):
+    """Point each Shimmer3 the run tests at the Base6 slot it answers in, before
+    anything addresses one (rig/s3_slots.py). A unit docked in another's slot
+    would otherwise be configured, reset and tested as that other unit.
+
+    It runs first in _bench_config, while no test module has the Base6 open.
+    A unit found nowhere, whose slot another unit answers in, loses its slot,
+    and its dock tests are then not_covered (pytest_runtest_setup)."""
+    rig = _rig_for_collection(request.config)
+    if rig is None or not rig.base6_serial:
+        return
+    units = {}
+    for item in request.session.items:
+        unit = item.callspec.params.get("unit") if hasattr(item, "callspec") else None
+        if (unit is not None and unit.platform == "shimmer3" and unit.base6_slot
+                and _item(item)[0] and not _not_covered(request.config, item)):
+            units[unit.name] = unit
+    if not units:
+        return
+    from rig.base6 import Base6
+    from rig.s3_slots import locate
+    say = _say(request.config)
+    with Base6(rig.base6_serial) as b:
+        for line in locate(b, list(units.values())):
+            say(line)
 
 
 # --- per-unit parametrisation ------------------------------------------------
@@ -297,25 +466,61 @@ def _missing(config, unit, needs: set[str]) -> set[str]:
     if config.getoption("--manual-power"):
         # Without the hub the operator is the switch, so docking is possible.
         have.add("hub_port")
+    if config.getoption("--attended") or config.getoption("--manual-power"):
+        have.add("attended")
     missing = needs - have
     if unit is None and needs & set(rig_config.PLATFORMS):
         missing |= needs & set(rig_config.PLATFORMS)
     return missing
 
 
-def pytest_runtest_setup(item):
+def _not_covered(config, item) -> str | None:
+    """Why pytest_runtest_setup skips this item as not_covered, or None when it runs."""
     item_id, needs = _item(item)
     if not item_id:
-        return
+        return None
     unit = item.callspec.params.get("unit") if hasattr(item, "callspec") else None
-    only = item.config.getoption("--unit")
+    only = config.getoption("--unit")
     if only and unit is not None and unit.name != only:
-        item._hil_not_covered = f"not run: --unit {only}"
-        pytest.skip(item._hil_not_covered)
-    missing = _missing(item.config, unit, needs)
+        return f"not run: --unit {only}"
+    missing = _missing(config, unit, needs)
     if missing:
-        item._hil_not_covered = f"bench lacks: {', '.join(sorted(missing))}"
-        pytest.skip(item._hil_not_covered)
+        return f"bench lacks: {', '.join(sorted(missing))}"
+    return None
+
+
+def pytest_runtest_setup(item):
+    reason = _not_covered(item.config, item)
+    if reason:
+        item._hil_not_covered = reason
+        pytest.skip(reason)
+    # Before any of the item's own fixtures touch the unit. The session's first
+    # item is set up together with _bench_config, so it meets the unit itself.
+    failure = _setup_failure(item.config, item)
+    if failure:
+        pytest.fail(failure, pytrace=False)
+
+
+@pytest.fixture(scope="session")
+def hil_units(request):
+    """units(item_id): the units this run tests under report item `item_id`, in run order.
+
+    For tests whose units share one piece of work, as soak.long_log's share one
+    log. The work then covers exactly the units whose own tests will run: the
+    ones collected and selected, not left out by --unit, with what they need on
+    this bench, and reached by the session's setup (pytest_runtest_setup).
+    """
+    def units(item_id: str) -> list:
+        out, seen = [], set()
+        for item in request.session.items:
+            unit = item.callspec.params.get("unit") if hasattr(item, "callspec") else None
+            if (unit is None or unit.name in seen or _item(item)[0] != item_id
+                    or _not_covered(request.config, item) or _setup_failure(request.config, item)):
+                continue
+            seen.add(unit.name)
+            out.append(unit)
+        return out
+    return units
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -352,6 +557,72 @@ def hil_note(request):
     return note
 
 
+# The dock each platform's module string is read over (rig/btmode.py
+# bench_routes): a Shimmer3R's USB, a Shimmer3's Base6 slot.
+RADIO_ROUTE = {"shimmer3r": {"usb"}, "shimmer3": {"dock"}}
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _bt_modules(request, _bench_config):
+    """Each tested unit's Bluetooth module firmware, read over its dock once, before its first test.
+
+    The report records it per unit as run.hardware.units[].radio_reported,
+    beside the `radio` rig.toml gives the unit, so a report can be read against
+    the module build later without notes kept by hand. A module can be
+    re-flashed, and builds of one version differ a long way in Bluetooth
+    throughput. A Shimmer3R names an Infineon test build from v1.01.027
+    ("..., build=test_254"); a Shimmer3 gives its RN42 or RN4678 banner. A unit
+    whose dock the bench cannot reach, or that does not answer, gets
+    radio_unread with the reason instead; its tests run all the same.
+
+    It follows _bench_config, so the radio is on and every unit is back from
+    that fixture's reset, and like it runs before any test module opens a dock
+    or Base6 port. Only a run that writes a report reads: an unbound run or an
+    experiment would record nothing, so it does not spend the dock time.
+    """
+    cfg = request.config
+    cfg._hil_radios = {}
+    if not (cfg.getoption("--hil-report") and cfg.getoption("--candidate")) or os.environ.get("HIL_MATRIX"):
+        return
+    platform = request.getfixturevalue("candidate")["platform"]
+    units = hil_report.tested_units(request.session.items, platform, cfg.getoption("--unit") or "")
+    if not units:
+        return
+    from rig import throughput
+    from rig.btmode import bench_routes
+    access, _ = bench_routes(request.getfixturevalue("rig"))
+
+    def read(unit):
+        with access(unit) as d:
+            return d.bt_version()
+
+    def lacks(unit):
+        if unit.name in cfg._hil_setup_failed:      # not worth another round of dock attempts
+            return cfg._hil_setup_failed[unit.name]
+        missing = _missing(cfg, unit, RADIO_ROUTE[unit.platform])
+        return f"bench lacks: {', '.join(sorted(missing))}" if missing else None
+
+    cfg._hil_radios = hil_report.read_radios(units, read, lacks)
+    tr = cfg.pluginmanager.get_plugin("terminalreporter")
+    for unit in units:
+        got = cfg._hil_radios[unit.name]
+        if "radio_reported" in got:
+            mismatch, remark = throughput.radio_check(unit.radio, got["radio_reported"])
+            # An RN42 banner spans two lines ("Ver 6.15 04/26/2013\n\r(c) Roving
+            # Networks"). The report keeps it as sent; the terminal gets one line.
+            line = f"{unit.name} Bluetooth module: {' '.join(got['radio_reported'].split())}"
+            line += f" - {mismatch or remark}" if mismatch or remark else ""
+        else:
+            line = f"{unit.name} Bluetooth module not read: {got['radio_unread']}"
+        if tr is None:
+            print(f"hil: {line}")
+            continue
+        # The first test's path is still on the line; start a fresh one.
+        if getattr(tr._tw, "width_of_current_line", 0):
+            tr.write("\n")
+        tr.write_line(f"hil: {line}")
+
+
 def pytest_sessionfinish(session, exitstatus):
     cfg = session.config
     out = cfg.getoption("--hil-report")
@@ -382,11 +653,14 @@ def pytest_sessionfinish(session, exitstatus):
                if rig else [],
                "unit_filter": cfg.getoption("--unit") or "",
                "interference": getattr(cfg, "_hil_interference", []),
+               "unit_config": ("each unit's own (--keep-unit-config)" if cfg.getoption("--keep-unit-config")
+                               else rig_baseline.name(cand["platform"])
+                               or "each unit's own (no baseline for this platform)"),
                "image_sha256": cand.get("image_sha256"), "host": os.environ.get("COMPUTERNAME", ""),
                "hardware": hil_report.hardware(
                    rig_host.describe(), rig.kit() if rig else {},
                    hil_report.tested_units(session.items, cand["platform"], cfg.getoption("--unit") or "")
-                   if rig else [])},
+                   if rig else [], getattr(cfg, "_hil_radios", {}))},
         waivers=cfg._hil_waivers,
     )
     path = hil_report.write(rep, Path(out))

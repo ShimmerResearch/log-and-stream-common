@@ -13,6 +13,7 @@
 #include "log_and_stream_externs.h"
 #include "log_and_stream_includes.h"
 #include "shimmer_definitions.h"
+#include "shimmer_dock_args.h"
 #include "version.h"
 
 #if defined(SHIMMER3)
@@ -22,7 +23,7 @@
 #include "../5xx_HAL/hal_RTC.h"
 #include "../5xx_HAL/hal_UCA0.h"
 #include "../5xx_HAL/hal_UartA0.h"
-#include "../CAT24C16/CAT24C16.h"
+#include "EEPROM/cat24c16.h"
 #elif defined(SHIMMER3R)
 #include "stm32u5xx_hal_uart.h"
 #include "ux_device_cdc_acm.h"
@@ -194,7 +195,13 @@ void ShimDock_processCmd(void)
   {
     if (ShimDock_uartCheckCrc(dockRxBuf[UART_RXBUF_LEN] + 3))
     {
-      if (uartAction == UART_GET)
+      /* Before anything reads the arguments at their fixed offsets. */
+      if (!ShimDock_isArgLenOk(uartAction, dockRxBuf[UART_RXBUF_COMP], dockRxBuf[UART_RXBUF_PROP],
+              dockRxBuf[UART_RXBUF_LEN], dockRxBuf[UART_RXBUF_DATA]))
+      {
+        uartSendRspBadArg = 1;
+      }
+      else if (uartAction == UART_GET)
       { //get
         if (dockRxBuf[UART_RXBUF_COMP] == UART_COMP_SHIMMER)
         { //get shimmer
@@ -364,12 +371,11 @@ void ShimDock_processCmd(void)
             case UART_PROP_RWC_CFG_TIME:
               if (dockRxBuf[UART_RXBUF_LEN] == 10)
               {
-                RTC_setTimeFromTicksPtr((uint8_t *) (dockRxBuf + UART_RXBUF_DATA));
-                ShimRtc_rwcErrorCheck();
-
-                ShimRtc_setRtcSetByBt(0);
-                ShimSdHead_sdHeadTextSetByte(SDH_TRIAL_CONFIG0,
-                    ShimConfig_getStoredConfig()->rawBytes[NV_SD_TRIAL_CONFIG0]);
+                /* Applied now, or when sensing stops if it arrived while
+                 * sensing (DEV-1539): see ShimRtc_setRwc(). */
+                uint64_t rwcTicks;
+                memcpy((uint8_t *) &rwcTicks, (uint8_t *) (dockRxBuf + UART_RXBUF_DATA), 8);
+                ShimRtc_setRwc(rwcTicks, 0);
 
                 uartSendRspAck = 1;
               }

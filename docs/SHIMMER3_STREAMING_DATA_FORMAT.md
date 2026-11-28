@@ -27,11 +27,23 @@ logging, so a parser written from this document reads both.
 >   `TIMER0_B1_ISR`, `SampleTimerNextCompare`, `SampleTimerStart`). Shimmer3R
 >   at `shimmer3r-firmware` @ `c8c69e71` — `Core/Src/rtc.c` (`RTC_wakeUpSet`,
 >   `HAL_RTCEx_WakeUpTimerEventCallback`), which `Sensing/shimmer_sensing.c`
->   starts with `samplingRateTicks`. The figures for older Shimmer3 firmware
+>   starts with `samplingRateTicks`. The Shimmer3R battery-alarm delay at
+>   `shimmer3r-firmware` @ `cfa1193e` (v1.01.026) — `Core/Src/stm32u5xx_it.c`
+>   (`RTC_IRQHandler`), `Core/Src/rtc.c` (`HAL_RTC_AlarmAEventCallback`,
+>   `RTC_setNextRtcAlarmA`) — with its figures measured on that build, and the
+>   fix at `cdd7b783`. The Shimmer3R SD-sync alarm delay in the same files
+>   (`HAL_RTCEx_AlarmBEventCallback`, `RTC_setupAndStartSdSyncAlarm`), with
+>   `SDSync/shimmer_sd_sync.c`, measured on v1.01.026 and on `cdd7b783`, and
+>   fixed by DEV-1466. The figures for older Shimmer3 firmware
 >   are bench measurements, not read from code: 1024 Hz streams over RN42
 >   v6.15 with the link overloaded, on `shimmer3-firmware` @ `d82c9ef`, which
 >   still re-armed from the counter, gave a mean of 32.0006 ticks per period
->   (about 19 ppm low); 512 Hz streams gave exactly 64.
+>   (about 19 ppm low); 512 Hz streams gave exactly 64. The Shimmer3 SD-sync
+>   delays are bench measurements too (DEV-1482, DEV-1486): SD logs from a
+>   diagnostic build that tags each late stamp with the interrupt that held it
+>   up, on `shimmer3-firmware` @ `29c0f7b` with `log-and-stream-common` @
+>   `be441a4`, before and with the DEV-1486 change. Both builds also carried
+>   the integer millisecond tick (DEV-1482).
 > - **Host reference implementations:** `Shimmer-Java-Android-API` @ `edc3f7d9`
 >   (v0.11.8_beta) — `driver/Configuration.java` (`Shimmer3.Channel`,
 >   `SensorBitmap`, `SENSOR_ID`), `driver/ShimmerObject.java`
@@ -41,7 +53,7 @@ logging, so a parser written from this document reads both.
 >   `devices/shimmer3r/channelFormats.ts`, `devices/shimmer3r/streamFraming.ts`.
 > - **Sensor byte order (§3 Encoding column, §5.2, §5.5, §7.4):** read from the
 >   register each driver starts its burst read at and how the packer copies the
->   bytes. Shimmer3 at `shimmer3-firmware` @ `0a6a650` —
+>   bytes. Shimmer3 at `shimmer3-firmware` @ `ac05953` (release v1.01.009) —
 >   `LogAndStream_Shimmer3/i2c.c` (`I2C_pollSensors`) and the drivers under
 >   `Shimmer_Driver/` (`MPU9150`, `ICM20948`, `LSM303DLHC`, `LSM303AHTR`,
 >   `BMPX80`). Shimmer3R at `shimmer3r-firmware` @ `ce1f4fc1` —
@@ -49,6 +61,12 @@ logging, so a parser written from this document reads both.
 >   `hal_*.c` drivers for the LSM6DSV, LIS2DW12, LIS2MDL, LIS3MDL, ADXL371,
 >   BMP390 and BMP581. Cross-checked against the Java type strings at
 >   `Shimmer-Java-Android-API` @ `dffb582c` (`ShimmerObject.java`).
+> - **Held readings on Shimmer3R (§8.1):** `shimmer3r-firmware` @ `22cc6466`
+>   (DEV-1561) — `Core/Src/spi.c` (`SpiSens_holdLastSample`, `SpiSens_sensorNext`)
+>   and `Core/Src/i2c.c` (`lis2mdlHoldLastMag`). The v1.01.027 figures are bench
+>   measurements on that release, unit 5307, wide-range accelerometer at byte 6 =
+>   `0x62`: at 256 Hz a 30 s undocked BLE stream and SD log together, at 204.8
+>   and 128 Hz BLE streams.
 
 > **How to read this document.** **S3** = Shimmer3 (MSP430, LogAndStream);
 > **S3R** = Shimmer3R (STM32U5). Channel IDs are **shared numbers with
@@ -155,19 +173,24 @@ three bytes of a 32-bit counter read at the sampling instant
 > host can survive without unwrapping. Take the width from the firmware
 > version, not from the packet.
 
-> **The timestamp field is never zero, and a zero is not a wrap.** A packet is
+> **A zero is a wrap only when the counter was about to wrap.** A packet is
 > stamped when the sample tick starts it, and the firmware does not publish a
-> packet it did not stamp, so `0x000000` in the field means the record is
-> invalid — not that the counter reached its origin. LogAndStream v1.00.x
-> through v1.01.003 could emit one under SD write back-pressure on a Shimmer3
-> configured with no analog channels; the guards that prevent it are in
-> `Sensing/shimmer_packet_ring.c`.
+> packet it did not stamp. The stamp is the RTC's low 24 bits, so a tick that
+> lands exactly on the wrap is stamped `0x000000`: a real sample, with the
+> counter at its origin. A recording whose stamps all fall on multiples of the
+> divider has one every 512 s. Any other `0x000000` is a packet that was never
+> stamped. LogAndStream v1.00.x through v1.01.003 could emit one under SD write
+> back-pressure on a Shimmer3 configured with no analog channels; the guards
+> that prevent it are in `Sensing/shimmer_packet_ring.c`.
 >
 > The distinction is worth 512 seconds. Under the naive rule, a mid-range value
 > followed by `0` counts as a rollover and **every later sample in the recording
-> is 512 s late**. The rule below rejects the record instead, leaving the
-> previous value in place so the next record resumes at its true spacing. A host
-> importing a file is better off dropping zero-stamped records outright.
+> is 512 s late**. Rule 2 below rejects that record instead, leaving the
+> previous value in place so the next record resumes at its true spacing. It
+> keeps a `0` that follows a value within a second of the wrap.
+>
+> A host importing a file should apply the same rule rather than drop every
+> zero-stamped record. Dropping them all loses the real sample at each wrap.
 
 A host must unwrap it. The obvious approach — bump a rollover count whenever the
 raw value falls — is wrong three times over: it double-counts on a single
@@ -281,6 +304,18 @@ your port against that file.
 >   latency, so a rate measured from the timestamps reads slightly low: under
 >   50 ppm in bench streams at 1024 Hz with the Bluetooth link overloaded, and
 >   none at 512 Hz.
+> - **Shimmer3 v1.01.009 and earlier, with SD sync on**, stamp some samples
+>   several ticks late each time the radio restarts for a sync cycle, about
+>   every 10 s. Each step of the radio's set-up and connect sequence ran in the
+>   Bluetooth receive interrupt, and a sample due meanwhile was stamped when the
+>   step finished. As with any late stamp the grid does not move, and no sample
+>   was lost behind one. Measured in 8-minute sync-logging sessions at divider
+>   33 on two RN4678 units: those steps made 34 and 36 stamps 2 or more ticks
+>   late, up to 6 ticks (0.18 ms). An RN42 unit showed up to 9 ticks (0.27 ms)
+>   from the same interrupt. Later firmware sends the steps from the main loop
+>   (DEV-1486). In the same session on the same units, the worst stamp was then
+>   3 ticks late, from the sync timer itself and the centre's sync packet, so a
+>   stamp up to 3 ticks late still comes with SD sync.
 > - **Shimmer3R** samples on the RTC wake-up timer, which the hardware reloads
 >   itself, so latency has never changed its period. That timer counts at half
 >   the 32768 Hz rate (`RTC_wakeUpSet`), so the period is
@@ -292,6 +327,42 @@ your port against that file.
 >   and the odd settings measured ran 0.15% to 3.1% fast. `INQUIRY_RESPONSE` and
 >   the SD header still report the configured value, so a host must take the
 >   rate from the timestamps, or from `32768 / (2 × floor(samplingRateTicks / 2))`.
+> - **Shimmer3R v1.01.026 and earlier** can stamp one sample up to 13 ticks
+>   (0.4 ms) late each time the battery-read alarm fires: every 2 s docked,
+>   every 60 s undocked, always on a whole second of the clock. The alarm
+>   shares the sample timer's interrupt, which ran the alarm's handler first,
+>   and the handler took about 13 ticks. A sample due in that time was stamped
+>   when the handler finished, at about 13 ticks past the second. The grid
+>   itself does not move: the next step is short by the same amount. Only a
+>   grid with a sample due in those 13 ticks is affected, and the grid's place
+>   against the second differs from one session to the next, so at 1024 Hz
+>   most sessions show nothing and some show a late stamp at every alarm. At
+>   4096 Hz every grid is affected, and the sample after the late one is lost
+>   too. Measured on a docked unit on v1.01.026: steps of 41 then 23 ticks at
+>   1024 Hz, and 15 then 9 at 4096 Hz, at every even second. Later firmware
+>   services the sample timer first and keeps the alarm handler short
+>   (DEV-1464, DEV-1369). On the same unit with that change, 4096 Hz streams
+>   had no stamp off the grid in two minutes docked (60 alarms).
+> - **Shimmer3R with SD sync on, v1.01.026 and earlier** can also stamp a
+>   sample up to about 8 ticks (0.25 ms) late just after a whole second. SD
+>   sync's one-second alarm shares the sample timer's interrupt, and its
+>   handler ran the sync schedule. On the seconds where that schedule stopped
+>   the radio or opened a connection, the handler took 6-8 ticks. That happens
+>   every 4-7 s on the centre and every 9-11 s on a node. As with the battery
+>   alarm, the grid does not move, and only a grid with a sample due in those
+>   ticks is affected.
+>
+>   Measured while logging at 4096 Hz with sync on: four 3-minute logs per
+>   build on a centre and a node.
+>   - **v1.01.026:** 109 late stamps on the centre and 65 on the node, up to
+>     8 ticks late.
+>   - **DEV-1464's change (sample timer first):** 139 and 40, up to 5 ticks
+>     late.
+>   - **Later firmware (DEV-1466),** which runs the sync schedule from a task
+>     and leaves the alarm's handler only to count the second: 25 and 1, each
+>     1-2 ticks late, about 1 ms after the second.
+>
+>   The same logs with sync off had none.
 >
 > A step of about two or more whole periods is a missing sample, not jitter.
 > The stamps alone do not say why it is missing: a slot the firmware skipped
@@ -334,6 +405,8 @@ before the next run, or they will come back:_
   from the web SDK's Shimmer3R table, which says nothing about Shimmer3, and
   Shimmer3 sends several of these big-endian. The corrected cells are read from
   the drivers (§5.2, §5.5)._
+- _**The `0x38` row** (`SOUND_LEVEL`, DEV-1413) was added by hand. Its Java
+  and SDK columns are blank until those hosts name the channel._
 - _**Java type string** on the alternate-accelerometer rows is `i12*>`, as the
   driver spells it. An earlier hand edit dropped the `>` as an extractor
   artefact. It is not: `i12*>` is the driver's big-endian, left-justified
@@ -401,6 +474,7 @@ the `r` form (`i16r`, `u16r`, `u24r`) is the driver's big-endian decoder.
 | `0x26` | `EXG_ADS1292R_2_CH2_16BIT` | `EXG_ADS1292R_2_CH2_16BIT` | `EXG_ADS1292R_2_CH2_16BIT` | 2 | i16 be | i16r | `EXG_ADS1292R_2_CH2_16BIT` | `Exg2_CH2_16Bit` |  |
 | `0x27` | `STRAIN_HIGH` | `STRAIN_HIGH` | `STRAIN_HIGH` | 2 |  | u12 | `BridgeAmpHigh` |  | SDK_MISSING |
 | `0x28` | `STRAIN_LOW` | `STRAIN_LOW` | `STRAIN_LOW` | 2 |  | u12 | `BridgeAmpLow` |  | SDK_MISSING |
+| `0x38` | `SOUND_LEVEL` | — | `SOUND_LEVEL` | 2 | i16 le |  |  |  | S3R only (§5.7) |
 
 ## 4. Channel order rules
 
@@ -475,17 +549,18 @@ the SPI block.
 | 7 | SPI | `X_ALT_MAG`, `Y_ALT_MAG`, `Z_ALT_MAG` | 6 |
 | 8 | SPI | ExG chip 1: status, CH1, CH2 | 7 (24-bit) or 5 (16-bit) |
 | 9 | SPI | ExG chip 2: status, CH1, CH2 | 7 (24-bit) or 5 (16-bit) |
-| 10 | SPI (ADS7028) | `INTERNAL_ADC_0` | 2 |
-| 11 | SPI (ADS7028) | `STRAIN_HIGH`, `STRAIN_LOW` | 4 |
-| 12 | SPI (ADS7028) | `INTERNAL_ADC_1` | 2 |
-| 13 | SPI (ADS7028) | `INTERNAL_ADC_2` | 2 |
-| 14 | SPI (ADS7028) | `GSR_RAW` **or** `INTERNAL_ADC_3` | 2 |
-| 15 | SPI (ADS7028) | `EXTERNAL_ADC_0` | 2 |
-| 16 | SPI (ADS7028) | `EXTERNAL_ADC_1` | 2 |
-| 17 | SPI (ADS7028) | `EXTERNAL_ADC_2` | 2 |
-| 18 | SPI (ADS7028) | `VBATT` | 2 |
+| 10 | SPI (written by the firmware, no bus) | `SOUND_LEVEL`, configuration byte 233 bit 4 (§5.7) | 2 |
+| 11 | SPI (ADS7028) | `INTERNAL_ADC_0` | 2 |
+| 12 | SPI (ADS7028) | `STRAIN_HIGH`, `STRAIN_LOW` | 4 |
+| 13 | SPI (ADS7028) | `INTERNAL_ADC_1` | 2 |
+| 14 | SPI (ADS7028) | `INTERNAL_ADC_2` | 2 |
+| 15 | SPI (ADS7028) | `GSR_RAW` **or** `INTERNAL_ADC_3` | 2 |
+| 16 | SPI (ADS7028) | `EXTERNAL_ADC_0` | 2 |
+| 17 | SPI (ADS7028) | `EXTERNAL_ADC_1` | 2 |
+| 18 | SPI (ADS7028) | `EXTERNAL_ADC_2` | 2 |
+| 19 | SPI (ADS7028) | `VBATT` | 2 |
 
-The table above is the **usual** Shimmer3R layout, not the only one. Rows 10-18
+The table above is the **usual** Shimmer3R layout, not the only one. Rows 11-19
 exist only while `isAds7028Present()` holds — the daughter-card id must be
 programmed, the hardware id must be Shimmer3R, and the board must not be an
 SR48-6.0 (`Boards/shimmer_boards.c:279-283`); the block is also skipped when no
@@ -575,7 +650,7 @@ the gyroscope on every board and the magnetometer on first-generation boards:
 | | ICM-20948 (third): from `GYRO_XOUT_H` | **Big-endian** | | |
 | Wide-range accel `0x04`-`0x06` | LSM303DLHC (first), from `OUT_X_L_A` | Little-endian | LIS2DW12, from `OUT_X_L` | Little-endian |
 | | LSM303AHTR (second, third), from `OUT_X_L_A` | Little-endian | | |
-| | ICM-20948 standing in for the LSM303 (third, no LSM fitted): X and Z byte-swapped to little-endian by the packer | Little-endian, **Y axis garbled** (below) | | |
+| | ICM-20948 standing in for the LSM303 (third, no LSM fitted): byte-swapped to little-endian by the packer, Y sign-inverted | Little-endian. **Y offset by +255 counts in v1.01.007 and earlier** (below) | | |
 | Magnetometer `0x07`-`0x09` | LSM303DLHC (first), from `OUT_X_H_M` | **Big-endian**, and axis order X, Z, Y (§4.1) | LIS2MDL, from `OUTX_L_REG` | Little-endian |
 | | LSM303AHTR (second, third), from `OUTX_L_REG_M` | Little-endian | | |
 | | ICM-20948's AK09916 (third, no LSM fitted), from `HXL` | Little-endian | | |
@@ -597,18 +672,49 @@ then sign-extend from bit 11. That is the Java driver's `i12*>`. It is not
 present on Shimmer3, where these IDs are the 9-axis chip's own accelerometer,
 a plain big-endian `int16`.
 
-> **On Shimmer3 boards where the ICM-20948 stands in for the LSM303, the
-> wide-range accelerometer's Y axis is garbled.** The packer inverts Y's sign
-> to match the LSM303's placement, but it assembles the value from the chip's
-> big-endian bytes as if they were little-endian, negates that, and writes the
-> result high byte first (`shimmer3-firmware` `LogAndStream_Shimmer3/i2c.c`,
-> `I2C_pollSensors`, at the revision pinned above). X and Z are correct. If
-> `v` is the Y word read little-endian and `swap()` exchanges its two bytes,
-> the intended value is `-swap(-swap(v))`, with the negations in 16-bit
-> two's complement. The boards affected are those
-> `ShimBrd_isWrAccelInUseIcm20948()` selects, the "Third (no LSM)" rows of
-> [SHIMMER3_BOARD_REVISIONS.md](SHIMMER3_BOARD_REVISIONS.md). This is a
-> firmware defect, recorded here so a host is not misled while it stands.
+> **On Shimmer3 boards where the ICM-20948 stands in for the LSM303, firmware up
+> to v1.01.007 gave the wide-range accelerometer's Y axis a +255-count
+> offset.** The packer inverts Y's sign to match the LSM303's placement. Up to
+> v1.01.007 it assembled the value from the chip's big-endian bytes as if they
+> were little-endian, negated that, and wrote the result high byte first
+> (`shimmer3-firmware` `LogAndStream_Shimmer3/i2c.c`, `I2C_pollSensors`, @
+> `0a6a650`). X and Z were correct.
+>
+> **Fixed in v1.01.009,** the first public release with the fix
+> (`shimmer3-firmware` PR #129, commit `f43d6be`). The v1.01.008 release
+> candidate also carries it. From then on Y is the negated reading, written
+> little-endian like X and Z, at the revision pinned above.
+>
+> On affected firmware, what a host reads is the intended value plus 255, with
+> three exceptions:
+>
+> - **Intended value exactly 0:** the host reads 0.
+> - **Intended value from -255 to -1:** the host reads it plus 256.
+> - **Intended value above 32512:** the reading wraps to negative full scale.
+>
+> In uncalibrated data this shows as:
+>
+> - a Y offset of 255 counts, about 0.016 g at ±2 g and 0.125 g at ±16 g;
+> - one-sample dips of 255 counts while Y sits near 0 g;
+> - a wrap close to positive full scale.
+>
+> **Calibration:** a calibration made on affected firmware absorbs the offset
+> into its Y offset term. Such a unit needs its wide-range accelerometer
+> recalibrated once it runs v1.01.009 or later.
+>
+> **Recovering the intended value exactly:** let `v` be the Y word read
+> little-endian, and let `swap()` exchange its two bytes. The intended value is
+> `-swap(-swap(v))`, with the negations in 16-bit two's complement.
+>
+> **Boards affected:** those `ShimBrd_isWrAccelInUseIcm20948()` selects, the
+> "Third (no LSM)" rows of
+> [SHIMMER3_BOARD_REVISIONS.md](SHIMMER3_BOARD_REVISIONS.md).
+>
+> **Checking a unit:** on these boards the alternate accelerometer
+> (`0x14`-`0x16`) carries the same ICM-20948 reading, as raw big-endian words.
+> Wide-range X then equals alternate X in every sample. Wide-range Y plus
+> alternate Y is 255 on affected firmware (apart from the exceptions above),
+> and 0 on v1.01.009 or later.
 
 > **On Shimmer3R the magnetometer repeats its last reading when it has no new
 > one.** The LIS2MDL converts at up to 100 Hz, and a packet that finds no fresh
@@ -690,6 +796,23 @@ inquiry response, not from the channel list in isolation.
 > produce wrong data. Pressure at 3 bytes is the common case that exposes it:
 > every channel after pressure shifts by one byte. Treat an unrecognised ID as
 > fatal (§8).
+
+### 5.7 Sound level — 2 bytes, signed, Shimmer3R only
+
+`SOUND_LEVEL` (`0x38`) is the A-weighted level at the microphone: an int16,
+little-endian, in hundredths of a dB(A) SPL. Divide by 100.
+- **`-32768` (`0x8000`) is no level.** The capture is still starting, or is not
+  running. It starts in the first 256-384 ms of sensing, or about a second when
+  a log starts from rest. Report it as missing, not as −327.68 dB.
+- **It is nominal**, not measured against a calibrated meter.
+- **Each value covers 128 ms of audio** and repeats until the next one.
+- **It lags its packet:** the middle of the 128 ms it describes is 64 to 192 ms
+  before the packet's timestamp.
+
+[SHIMMER3R_AUDIO.md](SHIMMER3R_AUDIO.md) §8 has the details. The channel is on
+while configuration byte 233 bit 4 is set
+([SHIMMER3_CONFIGURATION_INFOMEM.md](SHIMMER3_CONFIGURATION_INFOMEM.md) §8.5).
+Firmware that predates it never sends `0x38`.
 
 ## 6. Configuration snapshot needed for conversion
 
@@ -1073,7 +1196,7 @@ well formed. Three configuration faults look exactly like this:
 
 | What is seen | Cause |
 |---|---|
-| The same reading repeated across several packets, timestamps advancing normally, 0% packet loss, CRCs valid | The sensor's output rate is **below** the packet rate, so the firmware reads the same conversion more than once |
+| The same reading repeated across several packets, timestamps advancing normally, 0% packet loss, CRCs valid | The sensor's output rate is **below** the packet rate. The firmware reads the same conversion more than once, or, on Shimmer3R, repeats the part's last reading on a tick with nothing new (below) |
 | All-zero data on every channel of one sensor, unchanged across reconnections | That sensor's output rate is set to its **power-down** code while its channels are enabled |
 | Zeros, or an unpowered front end's noise, on GSR / PPG / bridge-amp / skin-temp while the IMU channels are fine; CRCs valid; unchanged across reconnections | The expansion-board power bit (InfoMem byte 9 bit 0) is off. The firmware does not derive it from the channel enables — [SHIMMER3_CONFIGURATION_INFOMEM.md](SHIMMER3_CONFIGURATION_INFOMEM.md) §10.7 |
 
@@ -1083,6 +1206,35 @@ legitimate reading. The rate invariant, the per-sensor rate tables, and how a
 host is supposed to keep them coherent are in
 [SHIMMER3_CONFIGURATION_INFOMEM.md](SHIMMER3_CONFIGURATION_INFOMEM.md) §10.6;
 the expansion rail is §10.7 of the same document.
+
+**On Shimmer3R, six parts are read only when they have a new sample.** The
+LSM6DSV, the LIS2DW12 wide-range accelerometer, the LIS2MDL magnetometer and the
+BMP390/BMP581 check their data-ready line once it is switched on, which the
+driver does when the packet rate is above the part's output rate. The LIS3MDL
+and the ADXL371 always check. On a tick with nothing new, the packet repeats the
+part's last reading (`SpiSens_holdLastSample` in `Core/Src/spi.c`,
+`lis2mdlHoldLastMag` in `Core/Src/i2c.c`). Only the first packets of a session,
+before the part's first conversion, can still be zero.
+
+**Firmware up to v1.01.027 repeated the reading for only three of them.**
+
+- **The pressure sensor and both magnetometers** held their last reading
+  (DEV-818).
+- **The LSM6DSV, the LIS2DW12 and the ADXL371** left the slot unwritten, so it
+  carried what the packet ring held there:
+  - zero in the first 1024 packets of a session;
+  - then the reading from exactly 1024 packets earlier.
+- **Stream and SD log carry the same bytes.**
+- **A stored configuration reaches it through the LIS2DW12 in a low-power
+  mode,** which delivers 200 Hz at most. Above that packet rate, about
+  1 − 200/f of packets are affected. On v1.01.027 a bench unit measured:
+  - 21.2% at 256 Hz;
+  - 1.6% at 204.8 Hz;
+  - none at 128 Hz.
+- **In motion it shows as spikes on the wide-range accelerometer alone,** while
+  the low-noise accelerometer stays clean.
+
+DEV-1561 made all six hold.
 
 Worth knowing before investigating a "corrupt stream" report: if the packet
 structure validates and only the *values* look wrong, the radio is not the place

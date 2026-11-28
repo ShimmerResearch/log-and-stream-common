@@ -47,7 +47,17 @@ channel encodings are identical, only the framing around them differs.
 >   `SD_WR_BATCH_SPLIT_GUARD_TICKS`, failed-write handling),
 >   `Sensing/shimmer_packet_ring.h` (`DATA_BUF_QTY`), `Sensing/shimmer_sensing.c`
 >   (`ShimSens_saveData` back-pressure, `ShimSens_flushRingToSd`). Only §4.1's
->   claims about these were checked at this revision.
+>   claims about these were checked at this revision. The interrupts holding off
+>   the drain during a refusal (`ShimSens_queueSaveData`,
+>   `ShimSdDataFile_isRefusingRecords`) were added by DEV-99.
+> - **Shimmer3 sampling while the card is busy (§4.1):** `log-and-stream-common`
+>   @ `444d13e` plus the change that added
+>   `ShimTask_serviceSamplingWhileSdBusy` (`TaskList/shimmer_taskList.c`) and
+>   `ShimSens_saveDataWhileSdBusy` (`Sensing/shimmer_sensing.c`);
+>   `shimmer3-firmware` @ `4a3022a` plus the changes that call it from
+>   `wait_ready()` and `rcvr_datablock()` in
+>   `LogAndStream_Shimmer3/Shimmer_Driver/FatFs/mmc.c`. Only
+>   those claims were checked at these revisions.
 > - **When `center=` is written:** `log-and-stream-common` @ `f573f60` —
 >   `ShimSdCfgFile_generate()` in `SDCard/shimmer_sd_cfg_file.c`. Only that
 >   claim was checked at this revision.
@@ -73,18 +83,28 @@ channel encodings are identical, only the framing around them differs.
 
 ## 1. Card layout
 
-A card in service holds up to four things:
+A card in service holds up to five things:
 
 ```
 /
 ├── sdlog.cfg                          text configuration (§5)
 ├── Calibration/
 │   └── calib_<mac4>                   calibration blob (§6)
-└── data/
-    └── <experimentId>_<configTime>/    one directory per trial
-        └── <shimmerName>-<NNNN>/       one directory per logging session
-            ├── 000                     binary data file
-            ├── 001
+├── data/
+│   └── <experimentId>_<configTime>/    one directory per trial
+│       └── <shimmerName>-<NNN>/        one directory per logging session
+│           ├── 000                     binary data file
+│           ├── 001
+│           └── ...
+└── events/                            only when presses are recorded (§1.5)
+    └── <experimentId>_<configTime>/    the same names as under data/
+        └── <shimmerName>-<NNN>/
+            ├── 000                     events for data/.../000
+            └── ...
+└── audio/                             Shimmer3R, when byte 233 records audio (§1.6)
+    └── <experimentId>_<configTime>/    the same names as under data/
+        └── <shimmerName>-<NNN>/
+            ├── 000.WAV                 audio for data/.../000
             └── ...
 ```
 
@@ -112,16 +132,21 @@ when the cards are collected.
 ### 1.2 Session directory
 
 ```
-<experimentDir>/<shimmerName>-<NNNN>
+<experimentDir>/<shimmerName>-<NNN>
 ```
 
 `<shimmerName>` is the 12-character device name from bytes 187-198.
-`<NNNN>` is a four-digit zero-padded counter.
+`<NNN>` is a three-digit zero-padded counter. `ShimUtil_ItoaWith0` keeps only
+the low three digits, so after `-999` the next name is `-000` again; that
+directory already exists, and `f_mkdir` fails.
 
 The counter is chosen by scanning the experiment directory for existing
 directories whose name matches this device's name, taking the highest suffix
-found and adding one. So each time logging starts, a **new** session directory
-appears; nothing is ever appended to an existing one.
+found and adding one. The same experiment directory under `events/` is scanned
+too, because a host that deletes only `data/` leaves a session's event files
+there ([EVENT_CHANNEL](SHIMMER3_EVENT_CHANNEL.md) §4.1). So each time logging
+starts, a **new** session directory appears, and its event files never land
+among an old session's; nothing is ever appended to an existing one.
 
 > **The scan compares with `strncmp(fname, shimmerName, strlen(fname) - 4)`** —
 > the length is taken from the *directory entry*, not from the device name.
@@ -139,6 +164,48 @@ digits, zero-padded, no extension, incrementing from zero via `fileNum++`.
 > with `%03d` simply produces four digits, so the sequence continues correctly,
 > but tools that assume a fixed-width name will break. At the one-hour rollover
 > of §4.1, reaching 999 takes about 41 days of continuous logging.
+
+### 1.4 Name lengths
+
+The names the firmware creates are short. The longest single name is the
+experiment directory's `<experimentId>_<configTime>`, at 23 characters
+(12 + 1 + 10). The longest path is a data file's: `data/`, that name, the
+16-character session directory, then the file number. That is 49 characters
+with a three-digit file number, and 51 at the five-digit maximum of `fileNum`.
+
+Shimmer3 builds FatFs with `_MAX_LFN` 64, so it handles names of up to 64
+characters. Shimmer3R's FatFs handles up to 255.
+
+> **On Shimmer3, a longer name is seen only by its 8.3 short name.** A
+> directory created on the card with a name over 64 characters reads back as
+> its short name, such as `LONGNA~1`, so the session scan of §1.2 does not
+> match it. Shimmer3 cannot create or open a name that long, but the firmware
+> never needs to.
+
+### 1.5 Event files
+
+In a button mode that records presses (configuration byte 232, button mode 4
+or 5), or with the TTL input on (byte 232 bit 5), each data file gets an event
+file of the same name under `events/` instead of `data/`, recording button
+presses and TTL input edges with their own timestamps. It has its own header
+and 16-byte records, and splits when the data file does: see [SHIMMER3_EVENT_CHANNEL.md](SHIMMER3_EVENT_CHANNEL.md).
+Its longest path is 53 characters.
+
+Nothing that reads `data/` sees these files, which is why they are not beside
+the data files.
+
+### 1.6 Audio files
+
+On a Shimmer3R whose configuration byte 233 records audio, each data file gets
+audio files of the same number under `audio/`:
+- `.WAV`, in the raw-audio modes 2 and 3: a 16 kHz mono 16-bit PCM WAV whose
+  512-byte header pairs it with its data file and puts its first and last
+  samples on the Shimmer clock. Raw audio is about 115 MB an hour.
+- `.AFP`, in the fingerprint modes 1 and 2: the audio fingerprint's landmark
+  hashes, 5 s of audio every 4 s, each chunk on the Shimmer clock, behind a
+  512-byte header like the WAV's.
+
+They split when the data file does. See [SHIMMER3R_AUDIO.md](SHIMMER3R_AUDIO.md).
 
 ## 2. Data file structure
 
@@ -187,12 +254,20 @@ and §5.
 > streaming document; the header's initial timestamp (§3.3) gives the absolute
 > anchor for the first record.
 
-> **A record's timestamp is never zero.** Records are stamped when the sample
-> tick starts them and are not written out otherwise, so `00 00 00` in the
-> field marks an invalid record rather than the counter's origin. Reading one
-> as a wrap costs the remainder of the file 512 seconds — see
+> **A record's timestamp is zero only at the wrap.** Records are stamped when
+> the sample tick starts them and are not written out otherwise. The stamp is
+> the RTC's low 24 bits, so a tick that lands exactly on the wrap is stamped
+> `00 00 00`: a real sample. A log whose stamps all fall on multiples of the
+> divider has one at every wrap. On the bench that was roughly one log in N at
+> divider N (Shimmer3R, 28 Oct 2026). Anywhere else, `00 00 00` marks a record
+> that was never stamped, and reading it as a wrap costs the rest of the file
+> 512 seconds.
+>
+> Rule 2 of the unwrap in
 > [SHIMMER3_STREAMING_DATA_FORMAT.md](SHIMMER3_STREAMING_DATA_FORMAT.md) §2.1
-> for which unwrapping rules survive it and which do not.
+> tells the two apart: a zero is the wrap only when the stamp before it is
+> within a second of it. Do not drop every zero-stamped record, because that
+> loses the real sample at each wrap.
 
 Records are not written one at a time. They accumulate into a 512-byte buffer
 which is handed to `f_write` when the next record will not fit (§4.1), so the
@@ -255,7 +330,7 @@ Appendix A and is not repeated here. What follows is the header's own layout.
 | 3-7 | `SDH_SENSORS0..4` | 5 | Sensor enable bitmaps |
 | 8-14 | `SDH_CONFIG_SETUP_BYTE0..6` | 7 | Setup bytes |
 | 15 | — | 1 | Unused (`0xFF`) |
-| 16-17 | `SDH_TRIAL_CONFIG0/1` | 2 | Trial config bit flags |
+| 16-17 | `SDH_TRIAL_CONFIG0/1` | 2 | Trial config bit flags: copies of configuration bytes 217 and 218 |
 | 18 | `SDH_BROADCAST_INTERVAL` | 1 | Sync broadcast interval, seconds |
 | 19 | `SDH_BT_COMMS_BAUD_RATE` | 1 | Stored, not applied |
 | 20-21 | `SDH_EST_EXP_LEN_MSB/LSB` | 2 | Estimated length, **big-endian** |
@@ -287,7 +362,9 @@ Appendix A and is not repeated here. What follows is the header's own layout.
 | 217-221 | `SDH_DERIVED_CHANNELS_3..7` | 5 | |
 | 222-223 | `SDH_TEMP_PRES_EXTRA_CALIB_BYTES` | 2 | BMP280 only |
 | 224 | `SDH_PRESSURE_SENSOR_ID` | 1 | Fitted pressure sensor and how it was identified — see §3.4. `0xFF` before S3R v1.01.018 / S3 v1.01.006 |
-| 225-250 | — | 26 | Unused (`0xFF`) |
+| 225 | `SDH_BUTTON_LOG_MODE` | 1 | Button, logging and TTL input settings: configuration byte 232 as the firmware acted on it (CONFIGURATION_INFOMEM §8.3). `0xFF` from firmware before the field, which reads as 0 by the same rule |
+| 226 | `SDH_AUDIO_MODE` | 1 | Shimmer3R: what the unit records from its microphone alongside this file, and in bit 4 whether its records carry the sound level. Configuration byte 233 as the firmware acted on it (CONFIGURATION_INFOMEM §8.5). `0xFF` on Shimmer3 and from firmware before the field, which reads as 0 (off) by the same rule |
+| 227-250 | — | 24 | Unused (`0xFF`) |
 | 251 | `SDH_INITIAL_TIMESTAMP_4` | 1 | **Most significant of the 5** |
 | 252-255 | `SDH_INITIAL_TIMESTAMP_0..3` | 4 | Lower 4 bytes, LSB order |
 | **256-276** | `SDH_ALT_ACCEL_CALIBRATION` | 21 | S3R only |
@@ -460,6 +537,13 @@ list the `INQUIRY_RESPONSE` reports, copied from `sensing.cc`.
 **This makes a Shimmer3R data file self-describing.** A parser can slice the
 sample records using the header alone.
 
+> **Before DEV-99, byte 314 could be one too large.** With InfoMem byte 4 bit 6
+> (`chEnMicrophone`) set, the count included the microphone, which had no bytes in
+> the records. The list from byte 315 is copied from the firmware's channel table
+> for that count, so it ended in one extra entry that was not a channel: whatever
+> byte followed the real IDs. Files from such a unit need that last entry dropped.
+> The firmware now clears the bit ([SHIMMER3_CONFIGURATION_INFOMEM.md](SHIMMER3_CONFIGURATION_INFOMEM.md) §10.4).
+
 > **Shimmer3 files are not self-describing.** Those offsets do not exist in the
 > 256-byte header, so channel order must be reconstructed from the sensor
 > enable bitmaps at offsets 3-7 plus the fixed per-bus ordering rules in
@@ -509,10 +593,59 @@ the card.
 The bytes reaching the file are the same either way, sync heads included:
 buffers stay 512 bytes, the unit of the file layout.
 
-On Shimmer3, the buffers set how long a card may stall without costing a
-sample. One buffer takes `recordsPerBlock / sampleRate` to fill — about 46 ms
-at 504 Hz with a 21-byte record — and four of them absorb roughly four times
-that.
+**On Shimmer3 the SD driver keeps sampling while the card is busy.** `f_write`
+runs in the main loop and holds it for as long as the card takes. The read that
+completes each sample from an I2C or SPI sensor (the gyro, for example) runs in
+the main loop too, so on its own it would wait for the write. Instead, each pass
+of the SD driver's waits on the card calls `ShimTask_serviceSamplingWhileSdBusy()`.
+The platform's `mmc.c` has two: `wait_ready()`, for the card to be ready, and
+`rcvr_datablock()`, for the data of a sector it reads. A log's write reads too:
+FAT and directory sectors, when it takes a new cluster and when it syncs the
+file each minute. While `TASK_SDWRITE` is the task running and sensing is on,
+that:
+
+- runs the queued pre-sample starts and the gather, in the task loop's order;
+- drains the sample ring into the SD buffers not being written, and stops at
+  the first record they would refuse, leaving it in the ring
+  (`ShimSens_saveDataWhileSdBusy`).
+
+It never touches the card, which has an SPI bus of its own, or the buffer being
+written. Nothing else runs during the wait: commands, the dock and SD sync wait
+for the write as before. Other card accesses (opening the file at the start of
+a log, the configuration file, the flush at a stop) don't call it.
+
+So a stall is absorbed by the three buffers not being written, less what the
+one in progress already holds, plus the ring's `DATA_BUF_QTY_IN_USE` (6)
+packets. With 23-byte records (256 Hz with LN accel, gyro, mag and VBatt, 22 to
+a buffer) that is up to about 72 samples, 0.28 s; with 17-byte records at
+1024 Hz, up to about 96 samples, 94 ms. A longer stall fills the
+ring, and each tick then loses its sample (`PKT_TICK_FULL`, counted in the
+ring's `diag.startsRefusedFull`).
+
+A pass that did sampling work skips the driver's 100 µs delay, so the driver's
+timeouts, which count passes (500 ms for the card to be ready, 100 ms for a
+sector's data), stay about that long. At high rates, where the reads take most
+of each pass, they stretch.
+
+**Before that, a Shimmer3 stall lost samples after about one sample period.**
+Nothing drained the ring during the write, so the free buffers could not fill,
+and with an I2C or SPI sensor only one sample was ever in flight. With ADC
+channels only, which the DMA interrupt completes, the ring held about 6 sample
+periods. At 1024 Hz even six periods is under 6 ms, and the card and the file
+system stall for longer than that as a matter of course. Measured on a Shimmer3 at 1024 Hz
+with LN accel, gyro and VBatt (DEV-1386), on a card with 4 KB clusters:
+
+| Stall | When | Samples lost |
+| --- | --- | --- |
+| The first two cluster allocations in a new FAT sector | Every 128 clusters (512 KB of data, 30 s here) | 12-14, then 7-8 |
+| The minute's `f_sync` | Every 60 s | 13-16, then 5 at the next allocation |
+| The card's own busy time | Card-dependent: here a run of 3-5 writes of about 100 ms each, every 300 KB or so | 250-460 per run |
+
+The FAT-sector cost comes from FatFs R0.08b keeping one sector of the FAT in
+memory: the allocation that crosses into the next sector writes the old one back
+(to both FAT copies), reads the new one, then goes back for the link in the old
+one, and the allocation after it crosses again. Larger clusters make it rarer: at
+32 KB a crossing comes every 4 MB.
 
 If every buffer is waiting — the card has stalled for longer than the rest take
 to fill — the record is dropped and counted in `sdWrBuf.diag.putsRefusedFull`.
@@ -520,10 +653,28 @@ That counter is cleared when logging starts and never while it runs, so a bench
 run can be read out afterwards. The file then shows a gap of whole sample
 periods at a block boundary; it never shows a partial record.
 
+On Shimmer3 the drain that runs during the wait never gets that far: it holds
+back what the buffers would refuse, as Shimmer3R's does (below). Before it did,
+a stall cost samples well before that point, and silently: a sample tick that
+found the previous sample still unfinished dropped its sample (`PKT_TICK_BUSY`
+in the packet ring), and no counter recorded it. After about 100 ms the ring's
+fail-safe released the unfinished sample and the next tick started another,
+which waited too, so a stall of more than 100 ms left a gap of a whole multiple
+of 27 samples at 256 Hz (27, 81 and 189 were seen). In 75-minute logs at 256 Hz
+on three units, every gap started just after the first or second record of a
+512-byte block, which is when the previous buffer's write is waiting on the
+card.
+
 **On Shimmer3R the drain does not get that far.** Before handing a record on, it
 asks `SdWrBuf_canAccept()`; if the buffers would refuse it, the drain stops and
 leaves the packets in the sample ring, and `TASK_SDWRITE` restarts the drain
 once a buffer is released. The ring, not the SD buffers, absorbs a stall there.
+Until then the sampling interrupts do not queue the drain either
+(`ShimSdDataFile_isRefusingRecords`). `TASK_SAVEDATA` outranks `TASK_SDWRITE`,
+so queued on every sample it would be the task the main loop took on every
+pass, and the write that frees a buffer would never run. That happened on the
+bench once each pass outlasted a sample period, behind a card that had slowed,
+and the unit then missed its dock (DEV-99).
 
 When logging stops, the partially filled buffer is queued and every queued
 buffer is written before the file is closed. On Shimmer3R the packets still in
@@ -590,6 +741,34 @@ The initial timestamp in the header is therefore captured *before* the header
 is written but *after* the configuration snapshot — the header describes the
 configuration in force at file creation, which cannot change while logging.
 
+Opening a log's first file can take seconds. Numbering the session reads every
+session folder in the trial (about 4 s for 531), and making the session folder
+reads the FAT from FatFs's free-cluster hint (§7.1). Nothing drains the packet
+ring while the file opens, so where `fileInit` runs against the sample timer
+decides what a slow open costs:
+
+- **A log that starts sensing** opens its file first. That covers a log started
+  by command, at undock or by the button, and `START_SDBT`.
+  `ShimSens_startSensing` runs `fileInit` before it starts the sample timer
+  (DEV-1098), so a slow open delays the first sample and loses none. The initial
+  timestamp then comes before the first record, by at least the 65 ms
+  `TICKS_TO_SKIP` window: the first record is the first sample taken that long
+  after the first tick. On a Shimmer3R it came 154 ms before at 1024 Hz and
+  185 ms before at 51.2 Hz.
+- **A log added to a sensing session that is already running**, such as a
+  stream, opens its file with the timer running, as every log did before
+  DEV-1098. The samples taken meanwhile wait in the ring and are written first,
+  so the first records are older than the initial timestamp. If the open
+  outlasts the ring (1,022 packets on Shimmer3R: 998 ms at 1024 Hz), the rest
+  are lost as one gap. On Shimmer3R that gap comes `1022 - ceil(2130 /
+  divider)` records into the file, 955 at 1024 Hz, because the ring filled
+  before anything drained it.
+- **A file opened at the hourly split** (§4.1) is stamped at the split. The
+  buffers still queued for it hold records sampled before then.
+
+So a parser must not assume either order. Place the first record's 24-bit stamp
+on the wrap of the initial timestamp nearest it, not on the one before.
+
 ## 5. `sdlog.cfg`
 
 A plain-text file at the card root that lets a device be configured by editing
@@ -646,11 +825,14 @@ the read back unchanged.
 | Function | Direction | When |
 |---|---|---|
 | `ShimSdCfgFile_generate` | configuration bytes → file | When the configuration has changed and the file needs refreshing |
-| `ShimSdCfgFile_parse` | file → configuration bytes | On `ShimSdCfgFile_readSdConfiguration` |
+| `ShimSdCfgFile_parse` | file → configuration bytes | On `ShimSdCfgFile_readSdConfiguration`: at boot and at every undock, unless a configuration change is waiting to be written to the card (`flagWriteCfgToSd`), in which case the file is generated instead |
 
 `ShimSdCfgFile_generate` only runs when the device is **not docked**, a card is
 present, and the card is not marked bad — and only when
-`ShimConfig_areConfigBytesValid()` passes.
+`ShimConfig_areConfigBytesValid()` passes. Nor does it run during a logging
+session, while the event file holds the file object
+([EVENT_CHANNEL](SHIMMER3_EVENT_CHANNEL.md) §4.5): it then returns 0, and its
+callers leave `flagWriteCfgToSd` set, so the write is done at the next sync.
 
 `ShimSdCfgFile_parse` starts by calling `ShimConfig_createBlankConfigBytes()`,
 so **the file is authoritative, not a patch**. Any setting absent from the file
@@ -672,6 +854,17 @@ Sensor enables:
 `exg2_16bit`, `gsr`, `br_amp`, `str`, `vbat`, `accel_d`, `accel_alt`,
 `mag_alt`, `accel_mpu`, `mag_mpu`, `pres`
 
+> **The alternative accel and mag have two names each on Shimmer3.**
+> - **Written:** `ShimSdCfgFile_generate()` writes `accel_alt` and `mag_alt` on
+>   both platforms.
+> - **Read on Shimmer3:** both those and the older `accel_mpu` and `mag_mpu`,
+>   which the C# API writes.
+> - **Read on Shimmer3R:** `accel_alt` and `mag_alt` only. A Shimmer3 file's
+>   `accel_mpu` and `mag_mpu` are ignored.
+> - **Firmware before DEV-1326:** Shimmer3 read only `accel_mpu` and `mag_mpu`.
+>   Because the parse starts from a blank configuration (§5.2), a Shimmer3
+>   reading back its own file turned both sensors off.
+
 ADC channels — note these differ by generation:
 
 | Shimmer3 | Shimmer3R |
@@ -686,6 +879,8 @@ Rates and ranges:
 `accel_alt_range`, `accel_alt_rate`, `accel_ln_range`, `gyro_range`,
 `gyro_samplingrate`, `gsr_range`, `exp_power`
 
+Shimmer3R only: `audio_mode` and `sound_level`. `audio_mode` is configuration byte 233's mode, 0-3, and `sound_level` its bit 4, 0 or 1 (CONFIGURATION_INFOMEM §8.5). A value outside its range makes the whole byte read as 0. A file without a key leaves its part 0, so a card written by older firmware turns recording and the sound level off at the next undock.
+
 Pressure precision — one key per part, so the applicable key depends on the
 fitted sensor:
 
@@ -694,11 +889,19 @@ fitted sensor:
 
 Trial and sync:
 
-`user_button_enable`, `rtc_error_enable`, `sd_error_enable`, `iammaster`,
-`sync`, `singletouch`, `low_battery_autostop`, `interval`,
-`bluetoothDisabled`, `max_exp_len`, `est_exp_len`, `node`, `center`,
-`myid`, `Nshimmer`, `shimmername`, `experimentid`, `configtime`,
+`user_button_enable`, `button_mode`, `log_triggers`, `ttl_input_enable`,
+`rtc_error_enable`, `sd_error_enable`, `iammaster`, `sync`, `singletouch`,
+`low_battery_autostop`, `interval`, `bluetoothDisabled`, `max_exp_len`,
+`est_exp_len`, `node`, `center`, `myid`, `Nshimmer`, `shimmername`,
+`experimentid`, `configtime`,
 `derived_channels`
+
+> **`button_mode`, `log_triggers` and `ttl_input_enable` are configuration
+> byte 232** (CONFIGURATION_INFOMEM §8.3): bits 0-2, 3-4 and 5, written as
+> numbers. `button_mode` takes 0-7 and `log_triggers` 0-3; a value outside
+> those ranges makes the whole byte read as 0, as does a file without the keys.
+> So a card written by older firmware puts the unit back to
+> `user_button_enable` deciding, at the next undock.
 
 ExG registers, twenty keys, named after the register:
 
@@ -743,6 +946,61 @@ While the device is docked, or USB is connected on Shimmer3R, the card may be
 presented to the host as mass storage instead of being owned by the firmware.
 Logging cannot start in that state, and the firmware tears the USB stack down
 before taking the card for logging.
+
+### 7.1 Rewriting a file, and FatFs's free-cluster hint
+
+`sdlog.cfg` (`ShimSdCfgFile_generate`) and the calibration file
+(`ShimCalib_ram2File`) are rewritten in place. Each is opened with
+`FA_OPEN_ALWAYS`, written from the start, then cut to length with
+`f_truncate()`. Neither is opened with `FA_CREATE_ALWAYS` (DEV-1429). A file
+that already exists must not be rewritten that way.
+
+**Why:** FatFs looks for a free cluster by reading the FAT upward from a hint.
+That hint is `last_clst` in RAM, and on FAT32 it is also saved in the FSINFO
+sector. Each card read covers one 512-byte FAT sector, which is 128 clusters.
+`FA_CREATE_ALWAYS` on an existing file frees the file's clusters and moves the
+hint back to them. Both FatFs releases do this (R0.08b and R0.12c, "Reuse the
+cluster hole" in `f_open`). These two files are among the first on a card, so
+the next cluster to be allocated is found only after a read through every
+cluster in use. That cluster is the next log's session directory, made as the
+log opens its first file (§4.3). Before the change, every log after a
+configuration write paid for this, because the configuration write rewrites
+`sdlog.cfg`. The measurements below were made while the file still opened after
+sampling had started, so the read cost samples. Since DEV-1098 a log that
+starts sensing pays it as a later first sample instead.
+
+Measured on Shimmer3R, 512 Hz with every sensor on (DEV-1429, 2026-11-11). The
+FAT sectors read were worked out from each card's FAT, and the read cost about
+0.45 ms per sector:
+
+| Card (8 GB) | Clusters in use | FAT sectors read | File open after the first sample | Samples lost |
+| --- | --- | --- | --- | --- |
+| 4 KB clusters, 53% used | 1,032,000 | 8,067 | 4.02 s, against 0.42 s without the rewrite | about 1,074 |
+| 4 KB clusters, 69% used | 1,342,000 | 10,483 | 5.04 s (2026-11-08) | about 1,594 |
+| 32 KB clusters, 55% used | 133,000 | 1,038 | 0.84 s, against 0.35 s | none |
+
+The cost grows with the number of clusters in use, so a well-used card
+formatted with small clusters is the worst case. Shimmer3 reads the FAT over
+SPI and has a smaller packet ring, and the same rewrite has not been measured
+there.
+
+A host that writes to the card while it is mass storage can also leave a low
+hint, because it saves its own value in FSINFO. Windows set it to cluster 1908
+of a well-used card after appending to `sdlog.cfg`, and the next log paid the
+same read once (0.84 s on a 32 KB-cluster card). After creating and deleting a
+file on a card with no free clusters below its used region, Windows left the
+hint where it was.
+
+A delete can cost the same. On a Shimmer3R card with 4 KB clusters, 14% used,
+from which the test harness had been deleting WAV files, every log after
+Windows wrote and deleted a 1 MB file opened 0.95-0.99 s later than the logs
+with no write before them: 5 of 5 against none (DEV-1098, 2026-11-26). That is
+the time a read of every FAT sector in use takes on that card. The hint's value
+was not read.
+
+The firmware does not guard against a host's hint. A log that starts sensing
+pays for it with a later first sample, and a log added to a running stream
+with lost samples (§4.3).
 
 ## Still unverified / not found in code
 

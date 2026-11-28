@@ -201,11 +201,11 @@ typedef struct
   uint8_t minor;
   uint8_t expected;
   const char *why;
-} Bmp581Case;
+} SrGateCase;
 
 static void test_bmp581_gate(void)
 {
-  static const Bmp581Case cases[] = {
+  static const SrGateCase cases[] = {
     /* IMU, SR31: from 11.2 */
     { SHIMMER3_IMU, 11, 1, 0, "one minor below the line" },
     { SHIMMER3_IMU, 11, 2, 1, "the first board with it" },
@@ -271,34 +271,146 @@ static void test_bmp581_gate(void)
 }
 
 /*
+ * ShimBrd_isIm68d121PresentPerSrNumber() - the ".3" microphone change.
+ *
+ * Five production lines take the IM68D121 from their ".3" minor. It sets the
+ * audio recorder's gain, and the two microphones are 15 dB apart, so a board on
+ * the wrong side of a boundary records 15 dB too loud or too quiet. Unlike the
+ * BMP581 gate, SR48's rev-7 dev build is NOT included: 7-3 must say no.
+ */
+static void test_im68d121_gate(void)
+{
+  static const SrGateCase cases[] = {
+    { SHIMMER3_IMU, 11, 2, 0, "one minor below the line" },
+    { SHIMMER3_IMU, 11, 3, 1, "the first board with it" },
+    { SHIMMER3_IMU, 12, 0, 1, "a later major keeps it" },
+    { SHIMMER3_IMU, 10, 9, 0, "an earlier major never has it" },
+
+    { EXP_BRD_PROTO3_DELUXE, 4, 2, 0, "one minor below the line" },
+    { EXP_BRD_PROTO3_DELUXE, 4, 3, 1, "the first board with it" },
+
+    { EXP_BRD_EXG_UNIFIED, 8, 2, 0, "one minor below the line" },
+    { EXP_BRD_EXG_UNIFIED, 8, 3, 1, "the first board with it" },
+    { EXP_BRD_EXG_UNIFIED, 9, 0, 1, "a later major keeps it" },
+
+    { EXP_BRD_BR_AMP_UNIFIED, 4, 2, 0, "one minor below the line" },
+    { EXP_BRD_BR_AMP_UNIFIED, 4, 3, 1, "the first board with it" },
+
+    { EXP_BRD_GSR_UNIFIED, 7, 3, 0, "the rev-7 dev line never had it" },
+    { EXP_BRD_GSR_UNIFIED, 8, 2, 0, "one minor below the line" },
+    { EXP_BRD_GSR_UNIFIED, 8, 3, 1, "the first board with it" },
+    { EXP_BRD_GSR_UNIFIED, 9, 0, 1, "a later major keeps it" },
+
+    { EXP_BRD_PROTO3_MINI, 9, 9, 0, "no rule for this board ID" },
+  };
+  unsigned i;
+
+  testCase("test_im68d121_gate");
+  hostStub_reset();
+
+  for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+  {
+    char what[80];
+    setBoard(HW_ID_SHIMMER3R, cases[i].srId, cases[i].major, cases[i].minor);
+    snprintf(what, sizeof(what), "%s: %s",
+        srName(cases[i].srId, cases[i].major, cases[i].minor), cases[i].why);
+    expectU(what, ShimBrd_isIm68d121PresentPerSrNumber() ? 1 : 0, cases[i].expected);
+  }
+
+  setBoard(HW_ID_SHIMMER3, EXP_BRD_GSR_UNIFIED, 8, 3);
+  expectFalse("a Shimmer3 host never reports an IM68D121",
+      ShimBrd_isIm68d121PresentPerSrNumber());
+
+  setBoard(HW_ID_SHIMMER3R, 0xFF, 0xFF, 0xFF);
+  expectFalse("an unprogrammed card reads as the MP23DB01HP",
+      ShimBrd_isIm68d121PresentPerSrNumber());
+}
+
+/*
  * The ".1" minors dropped the LIS3MDL alt-magnetometer and the ADXL371 high-g
  * accel - except on the IMU board, which kept the ADXL371. Both gates list
  * exact revisions rather than ranges, so each entry is its own case.
+ *
+ * Every Shimmer3R board in docs/SHIMMER3_BOARD_REVISIONS.md is below, with
+ * what that document says is placed. The production base boards SR47-8-0 and
+ * SR48-8-0, and the SR48-7-2 BMP581 development build, carry both parts: only
+ * their ".1" and later minors do not.
  */
+typedef struct
+{
+  uint8_t srId;
+  uint8_t major;
+  uint8_t minor;
+  uint8_t lis3mdl;
+  uint8_t adxl371;
+} AltPartsCase;
+
 static void test_lis3mdl_and_adxl371_gates(void)
 {
+  static const AltPartsCase cases[] = {
+    /* IMU, SR31: the ADXL371 stays on every minor */
+    { SHIMMER3_IMU, 11, 0, 1, 1 },
+    { SHIMMER3_IMU, 11, 1, 0, 1 },
+    { SHIMMER3_IMU, 11, 2, 0, 1 },
+    { SHIMMER3_IMU, 11, 3, 0, 1 },
+
+    /* ExG, SR47 */
+    { EXP_BRD_EXG_UNIFIED, 7, 0, 1, 1 },
+    { EXP_BRD_EXG_UNIFIED, 7, 1, 1, 1 },
+    { EXP_BRD_EXG_UNIFIED, 8, 0, 1, 1 },
+    { EXP_BRD_EXG_UNIFIED, 8, 1, 0, 0 },
+    { EXP_BRD_EXG_UNIFIED, 8, 2, 0, 0 },
+    { EXP_BRD_EXG_UNIFIED, 8, 3, 0, 0 },
+
+    /* GSR+, SR48 */
+    { EXP_BRD_GSR_UNIFIED, 6, 0, 1, 1 },
+    { EXP_BRD_GSR_UNIFIED, 7, 0, 1, 1 },
+    { EXP_BRD_GSR_UNIFIED, 7, 1, 1, 1 },
+    { EXP_BRD_GSR_UNIFIED, 7, 2, 1, 1 },
+    { EXP_BRD_GSR_UNIFIED, 8, 0, 1, 1 },
+    { EXP_BRD_GSR_UNIFIED, 8, 1, 0, 0 },
+    { EXP_BRD_GSR_UNIFIED, 8, 2, 0, 0 },
+    { EXP_BRD_GSR_UNIFIED, 8, 3, 0, 0 },
+
+    /* Bridge Amplifier, SR49 */
+    { EXP_BRD_BR_AMP_UNIFIED, 4, 0, 1, 1 },
+    { EXP_BRD_BR_AMP_UNIFIED, 4, 1, 0, 0 },
+    { EXP_BRD_BR_AMP_UNIFIED, 4, 2, 0, 0 },
+    { EXP_BRD_BR_AMP_UNIFIED, 4, 3, 0, 0 },
+
+    /* Proto3 Deluxe, SR38 */
+    { EXP_BRD_PROTO3_DELUXE, 4, 0, 1, 1 },
+    { EXP_BRD_PROTO3_DELUXE, 4, 1, 0, 0 },
+    { EXP_BRD_PROTO3_DELUXE, 4, 2, 0, 0 },
+    { EXP_BRD_PROTO3_DELUXE, 4, 3, 0, 0 },
+  };
+  unsigned i;
+
   testCase("test_lis3mdl_and_adxl371_gates");
   hostStub_reset();
 
-  /* LIS3MDL: named revisions only. */
-  setBoard(HW_ID_SHIMMER3R, SHIMMER3_IMU, 11, 0);
-  expectTrue("SR31-11-0 has the LIS3MDL", ShimBrd_isLis3mdlPresent());
-  setBoard(HW_ID_SHIMMER3R, SHIMMER3_IMU, 11, 1);
-  expectFalse("SR31-11-1 dropped it", ShimBrd_isLis3mdlPresent());
-  setBoard(HW_ID_SHIMMER3R, EXP_BRD_GSR_UNIFIED, 7, 1);
-  expectTrue("SR48-7-1 has it", ShimBrd_isLis3mdlPresent());
-  setBoard(HW_ID_SHIMMER3R, EXP_BRD_GSR_UNIFIED, 8, 0);
-  expectFalse("SR48-8-0 does not", ShimBrd_isLis3mdlPresent());
-  setBoard(HW_ID_SHIMMER3, EXP_BRD_GSR_UNIFIED, 7, 1);
-  expectFalse("and never on a Shimmer3 host", ShimBrd_isLis3mdlPresent());
+  for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+  {
+    char what[80];
+    setBoard(HW_ID_SHIMMER3R, cases[i].srId, cases[i].major, cases[i].minor);
+    snprintf(what, sizeof(what), "%s LIS3MDL",
+        srName(cases[i].srId, cases[i].major, cases[i].minor));
+    expectU(what, ShimBrd_isLis3mdlPresent() ? 1 : 0, cases[i].lis3mdl);
+    snprintf(what, sizeof(what), "%s ADXL371",
+        srName(cases[i].srId, cases[i].major, cases[i].minor));
+    expectU(what, ShimBrd_isAdxl371Present() ? 1 : 0, cases[i].adxl371);
+  }
 
-  /* ADXL371: the IMU board is the exception that keeps it at .1. */
-  setBoard(HW_ID_SHIMMER3R, SHIMMER3_IMU, 11, 0);
-  expectTrue("SR31-11-0 has the ADXL371", ShimBrd_isAdxl371Present());
-  setBoard(HW_ID_SHIMMER3R, SHIMMER3_IMU, 11, 1);
-  expectTrue("SR31-11-1 keeps the ADXL371 - the IMU exception", ShimBrd_isAdxl371Present());
-  setBoard(HW_ID_SHIMMER3R, EXP_BRD_GSR_UNIFIED, 8, 0);
-  expectFalse("SR48-8-0 dropped it", ShimBrd_isAdxl371Present());
+  /* Both gates are Shimmer3R-only. */
+  setBoard(HW_ID_SHIMMER3, EXP_BRD_GSR_UNIFIED, 7, 1);
+  expectFalse("no LIS3MDL on a Shimmer3 host", ShimBrd_isLis3mdlPresent());
+  setBoard(HW_ID_SHIMMER3, EXP_BRD_GSR_UNIFIED, 8, 0);
+  expectFalse("no ADXL371 on a Shimmer3 host", ShimBrd_isAdxl371Present());
+
+  /* And neither on an unprogrammed card. */
+  setBoard(HW_ID_SHIMMER3R, 0xFF, 0xFF, 0xFF);
+  expectFalse("an unprogrammed card has no LIS3MDL", ShimBrd_isLis3mdlPresent());
+  expectFalse("an unprogrammed card has no ADXL371", ShimBrd_isAdxl371Present());
 }
 
 /* SR48-6-0 is the earliest Shimmer3R proto and is special in three places. */
@@ -466,24 +578,60 @@ static void test_shimmer3_only_gates(void)
 }
 #endif /* SHIMMER3 */
 
-/* The human-readable name shown on the dock and over Bluetooth. An unknown ID
- * has to produce something a support engineer can act on, not an empty string. */
+/* The human-readable board name: the factory report's model line, and on a
+ * Shimmer3 its BLE model name too. An unknown ID has to produce something a
+ * support engineer can act on, not an empty string. */
 static void test_daughter_card_name(void)
 {
   testCase("test_daughter_card_name");
   hostStub_reset();
 
+  /* The Shimmer3R reuses the Shimmer3's board IDs, so the platform in the name
+   * comes from the hardware ID. Its factory report printed "Shimmer3 GSR+" for
+   * a Shimmer3R GSR+ until the hardware ID was consulted. */
   setBoard(HW_ID_SHIMMER3R, SHIMMER3_IMU, 11, 0);
   ShimBrd_parseDaughterCardId();
-  expectStr("SR31 names the IMU board", ShimBrd_getDaughtCardIdStrPtr(), "Shimmer3 IMU");
+  expectStr("SR31 names the Shimmer3R IMU board",
+      ShimBrd_getDaughtCardIdStrPtr(), "Shimmer3R IMU");
 
-  setBoard(HW_ID_SHIMMER3R, EXP_BRD_GSR_UNIFIED, 8, 0);
+  setBoard(HW_ID_SHIMMER3R, EXP_BRD_GSR_UNIFIED, 8, 2);
   ShimBrd_parseDaughterCardId();
-  expectStr("SR48 names the GSR board", ShimBrd_getDaughtCardIdStrPtr(), "Shimmer3 GSR+");
+  expectStr("SR48 names the Shimmer3R GSR board",
+      ShimBrd_getDaughtCardIdStrPtr(), "Shimmer3R GSR+");
 
   setBoard(HW_ID_SHIMMER3R, EXP_BRD_EXG_UNIFIED, 8, 0);
   ShimBrd_parseDaughterCardId();
-  expectStr("SR47 names the ExG board", ShimBrd_getDaughtCardIdStrPtr(), "Shimmer3 ExG");
+  expectStr("SR47 names the Shimmer3R ExG board",
+      ShimBrd_getDaughtCardIdStrPtr(), "Shimmer3R ExG");
+
+  /* The longest name must fit whole: a buffer one byte short would lose the
+   * last letter here rather than overrun. */
+  setBoard(HW_ID_SHIMMER3R, EXP_BRD_BR_AMP_UNIFIED, 4, 0);
+  ShimBrd_parseDaughterCardId();
+  expectStr("the longest name fits whole", ShimBrd_getDaughtCardIdStrPtr(),
+      "Shimmer3R Bridge Amplifier");
+
+  /* A Shimmer3's names must not change: its RN4678 is given this string as the
+   * BLE model name and is reconfigured whenever the two disagree. */
+  setBoard(HW_ID_SHIMMER3, SHIMMER3_IMU, 9, 0);
+  ShimBrd_parseDaughterCardId();
+  expectStr("SR31 on a Shimmer3 is still the Shimmer3 IMU",
+      ShimBrd_getDaughtCardIdStrPtr(), "Shimmer3 IMU");
+
+  setBoard(HW_ID_SHIMMER3, EXP_BRD_GSR_UNIFIED, 4, 0);
+  ShimBrd_parseDaughterCardId();
+  expectStr("SR48 on a Shimmer3 is still the Shimmer3 GSR+",
+      ShimBrd_getDaughtCardIdStrPtr(), "Shimmer3 GSR+");
+
+  setBoard(HW_ID_SHIMMER3, EXP_BRD_BR_AMP_UNIFIED, 3, 0);
+  ShimBrd_parseDaughterCardId();
+  expectStr("SR49 on a Shimmer3 is still the Shimmer3 Bridge Amplifier",
+      ShimBrd_getDaughtCardIdStrPtr(), "Shimmer3 Bridge Amplifier");
+
+  /* The Shimmer4 SDK names its own platform on either firmware. */
+  setBoard(HW_ID_SHIMMER3R, SHIMMER4_SDK, 1, 0);
+  ShimBrd_parseDaughterCardId();
+  expectStr("the Shimmer4 SDK keeps its name", ShimBrd_getDaughtCardIdStrPtr(), "Shimmer4 SDK");
 
   /* Unknown IDs fall back to "SR<n>", which is still enough to identify the
    * board from a support log. */
@@ -492,9 +640,8 @@ static void test_daughter_card_name(void)
   expectStr("an unknown ID still reports its number",
       ShimBrd_getDaughtCardIdStrPtr(), "SR123");
 
-  /* The name buffer is 26 bytes and the longest name is well inside it, but the
-   * fallback is built with sprintf() from a uint8_t, so the widest possible
-   * result is "SR255" - asserted so a wider ID field would fail here first. */
+  /* The fallback is built from a uint8_t, so the widest possible result is
+   * "SR255" - asserted so a wider ID field would fail here first. */
   setBoard(HW_ID_SHIMMER3R, 255, 0, 0);
   ShimBrd_parseDaughterCardId();
   expectStr("the widest fallback name", ShimBrd_getDaughtCardIdStrPtr(), "SR255");
@@ -510,8 +657,8 @@ static void dumpGateMatrix(void)
   uint8_t major;
   uint8_t minor;
 
-  printf(
-      "# srId,major,minor,bmp581,lis3mdl,adxl371,ads7028,i2c4,boot0default\n");
+  printf("# srId,major,minor,bmp581,lis3mdl,adxl371,ads7028,i2c4,boot0default,"
+         "im68d121\n");
   for (b = 0; b < sizeof(boards) / sizeof(boards[0]); b++)
   {
     for (major = 1; major <= 12; major++)
@@ -519,11 +666,12 @@ static void dumpGateMatrix(void)
       for (minor = 0; minor <= 4; minor++)
       {
         setBoard(HW_ID_SHIMMER3R, boards[b], major, minor);
-        printf("%u,%u,%u,%u,%u,%u,%u,%u,%u\n", boards[b], major, minor,
+        printf("%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n", boards[b], major, minor,
             ShimBrd_isBmp581PresentPerSrNumber() ? 1 : 0,
             ShimBrd_isLis3mdlPresent() ? 1 : 0, ShimBrd_isAdxl371Present() ? 1 : 0,
             isAds7028Present() ? 1 : 0, ShimBrd_isI2c4Supported() ? 1 : 0,
-            ShimBrd_checkCorrectStateForBoot0() ? 1 : 0);
+            ShimBrd_checkCorrectStateForBoot0() ? 1 : 0,
+            ShimBrd_isIm68d121PresentPerSrNumber() ? 1 : 0);
       }
     }
   }
@@ -545,6 +693,7 @@ int main(int argc, char **argv)
   test_daughter_card_id_partial_writes();
   test_sr_number_comparisons();
   test_bmp581_gate();
+  test_im68d121_gate();
   test_lis3mdl_and_adxl371_gates();
   test_sr48_6_0_special_cases();
   test_ads1292_gates();

@@ -11,7 +11,9 @@ re-encoding: a host that speaks one does not speak the other.
 > commit is a citation, not a claim of currency.
 >
 > - **Firmware:** `log-and-stream-common` @ `f3cf73e` —
->   `Comms/shimmer_dock_usart.{h,c}` in full.
+>   `Comms/shimmer_dock_usart.{h,c}` in full. For §7, `ShimSens_startSensing`
+>   and `ShimSens_stopSensing` in `Sensing/shimmer_sensing.c`, and
+>   `LogAndStream_allowDockComms` in `log_and_stream_common.c`.
 > - **Platform firmware:** `shimmer3-firmware` @ `2765ff4`;
 >   `shimmer3r-firmware` @ `a8f105e5` — the UART and USB CDC transports that
 >   feed `ShimDock_rxCallback`.
@@ -236,8 +238,12 @@ None of these is handled: `ShimDock_processCmd` has no branch for
 
 1. Verify the CRC over `length + 3` bytes. On failure, reply
    `UART_BAD_CRC_RESPONSE`.
-2. Dispatch on `UART_GET` or `UART_SET`, then on component, then on property.
-3. Unknown component or property replies `UART_BAD_CMD_RESPONSE`. A known one
+2. Check `LEN` against the arguments of the variable-length requests
+   (`ShimDock_isArgLenOk`, `Comms/shimmer_dock_args.c`; the `LEN` column in
+   Appendix A). On a mismatch, reply `UART_BAD_ARG_RESPONSE` before anything
+   reads them.
+3. Dispatch on `UART_GET` or `UART_SET`, then on component, then on property.
+4. Unknown component or property replies `UART_BAD_CMD_RESPONSE`. A known one
    with the wrong length or an argument out of range replies
    `UART_BAD_ARG_RESPONSE` (Appendix A).
 
@@ -267,14 +273,34 @@ with `CBUF_SIZE` = 27 and `CBUF_PARAM_LEN_MAX` = 21.
 New host code should use the `'$'`-framed protocol of §2. The legacy constants
 are retained for compatibility with older dock firmware.
 
-## 7. Interaction with logging
+## 7. Interaction with sensing and logging
 
 Docking has side effects beyond the protocol:
 
 - `ShimSens_checkStartLoggingConditions` requires **not** docked, so logging
   cannot start while docked.
-- Starting to log calls `DockUart_deinit()`, and on Shimmer3R also
-  `USB_deinit()`, so the MCU takes exclusive ownership of the SD card.
+- **Any sensing takes the wired link away until it stops: a Bluetooth stream
+  as well as a log.**
+  - At the start, `ShimSens_startSensing()` calls `DockUart_deinit()` while
+    docked. On Shimmer3R it also calls `USB_deinit()` while USB-C is plugged
+    in. The MCU then has the SD card to itself.
+  - At the stop, `ShimSens_stopSensing()` brings them back: `DockUart_init()`,
+    and `USB_init()` if the SD peripheral initialised. A unit that streams and
+    logs at once stops sensing only when both have stopped.
+  - A dock or USB-C connection made during a Bluetooth stream is not brought
+    up until the stream ends (`LogAndStream_allowDockComms`).
+  - On either platform, requests over the dock UART go unanswered for the
+    whole time.
+- **On Shimmer3R the whole USB device goes, CDC port and drive together.**
+  - The host sees a removal when sensing starts; Windows logs a surprise
+    removal. At the stop it sees a fresh enumeration.
+  - A host that streams over Bluetooth while the unit is plugged in must
+    reopen the COM port and the drive afterwards.
+  - A handle held across the stream does not work again. On the bench, a
+    write on one failed with "The device does not recognize the command".
+  - The COM port can be back before the drive has mounted. The HIL suite
+    waits for both before its first dock command
+    ([SHIMMER3_TEST_PROCEDURE.md](SHIMMER3_TEST_PROCEDURE.md) §10.4).
 - `ShimCalib_ram2File` is deferred while docked, because the card may be
   presented to the host as mass storage. See
   [SHIMMER3_CALIBRATION.md](SHIMMER3_CALIBRATION.md) §8.4.
@@ -296,11 +322,11 @@ counts component + property + value. Multi-byte integers are little-endian.
 | `SHIMMER` | `VER` `0x03` | none (`LEN` 2) | `DEVICE_VER`, `FW_IDENTIFIER` u16, `FW_VERSION_MAJOR` u16, `FW_VERSION_MINOR`, `FW_VERSION_PATCH` (`LEN` 9) |
 | `SHIMMER` | `RWC_CFG_TIME` `0x04` | none (`LEN` 2) | 8 bytes: the 64-bit tick value the clock was last set to (`LEN` 10) |
 | `SHIMMER` | `CURR_LOCAL_TIME` `0x05` | none (`LEN` 2) | 8 bytes: current 64-bit real-world-clock ticks (`LEN` 10) |
-| `SHIMMER` | `INFOMEM` `0x06` | `length` u8, `offset` u16 — `length ≤ 128`, `offset ≤ 0x1FF`, `length + offset ≤ 0x200` | `length` bytes of InfoMem from `offset` (`LEN` = length + 2) |
+| `SHIMMER` | `INFOMEM` `0x06` | `length` u8, `offset` u16 (`LEN` must be 5) — `length ≤ 128`, `offset ≤ 0x1FF`, `length + offset ≤ 0x200` | `length` bytes of InfoMem from `offset` (`LEN` = length + 2) |
 | `SHIMMER` | `CALIB_DUMP` (no value)* | `length` u8, `offset` u16 — `length ≤ 128`, within `SHIMMER_CALIB_RAM_MAX` | `length` bytes of the calibration RAM image |
 | `BAT` `0x02` | `VALUE` `0x02` | none (`LEN` 2) | 3 bytes `battStatusRaw` — ADC LSB, ADC MSB, charger status (`LEN` 5) |
-| `DAUGHTER_CARD` `0x03` | `CARD_ID` `0x02` | `length` u8, `offset` u8 — `length ≤ 16`, `offset ≤ 15`, sum `≤ 16` | `length` bytes of the 16-byte daughter-card ID |
-| `DAUGHTER_CARD` | `CARD_MEM` `0x03` | `length` u8, `offset` u16 — `length ≤ 128`, `offset ≤ 2031`, sum `≤ 2032` | `length` bytes of EEPROM read from `offset + 16` |
+| `DAUGHTER_CARD` `0x03` | `CARD_ID` `0x02` | `length` u8, `offset` u8 (`LEN` 4; 5 is accepted too, see below) — `length ≤ 16`, `offset ≤ 15`, sum `≤ 16` | `length` bytes of the 16-byte daughter-card ID |
+| `DAUGHTER_CARD` | `CARD_MEM` `0x03` | `length` u8, `offset` u16 (`LEN` 5) — `length ≤ 128`, `offset ≤ 2031`, sum `≤ 2032` | `length` bytes of EEPROM read from `offset + 16` |
 | `BT` `0x0A` | `VER` `0x03` | none (`LEN` 2) | the module's version string, as many bytes as it has (`LEN` = 2 + strlen) |
 
 \* **Do not implement this one.** It is listed because the handler is in the
@@ -316,13 +342,13 @@ table used to give was wrong. `0x07` in the `SHIMMER` component's own space is
 
 | Component | Property | Value bytes | Effect |
 |---|---|---|---|
-| `SHIMMER` | `RWC_CFG_TIME` `0x04` | 8 bytes, 64-bit ticks (`LEN` must be 10) | `RTC_setTimeFromTicksPtr`, clears `rtcSetByBt` through `ShimRtc_setRtcSetByBt(0)` (which writes InfoMem byte `NV_SD_TRIAL_CONFIG0` only if the bit was set; later than the pin, see [Still unverified](#still-unverified--not-found-in-code)), and updates the SD header |
-| `SHIMMER` | `INFOMEM` `0x06` | `length` u8, `offset` u16, then `length` bytes — bounded by `STOREDCONFIG_SIZE` | `ShimConfig_storedConfigSet`, `ShimConfig_checkAndCorrectConfig`, flags the SD config file for rewrite, `LogAndStream_infomemUpdate` |
+| `SHIMMER` | `RWC_CFG_TIME` `0x04` | 8 bytes, 64-bit ticks (`LEN` must be 10) | `RTC_setTimeFromTicksPtr`, clears `rtcSetByBt` through `ShimRtc_setRtcSetByBt(0)` (which writes InfoMem byte `NV_SD_TRIAL_CONFIG0` only if the bit was set; later than the pin, see [Still unverified](#still-unverified--not-found-in-code)), and updates the SD header. While the device is sensing, all of it waits until streaming and logging have both stopped, as Bluetooth's `SET_RWC_COMMAND` does ([BT protocol §7.7](SHIMMER3_BT_COMMUNICATION_PROTOCOL.md#77-sd-logging-and-trial-configuration)); still ACKed |
+| `SHIMMER` | `INFOMEM` `0x06` | `length` u8, `offset` u16, then `length` bytes (`LEN` must be 5 + length) — bounded by `STOREDCONFIG_SIZE` | `ShimConfig_storedConfigSet`, `ShimConfig_checkAndCorrectConfig`, flags the SD config file for rewrite, `LogAndStream_infomemUpdate` |
 | `SHIMMER` | `CALIB_DUMP`* | `length` u8, `offset` u16, then `length` bytes | `ShimmerCalib_ramWrite` (return value ignored; always ACKs) |
-| `SHIMMER` | `ENTER_BOOTLOADER` `0x09` (Shimmer3R only) | 1 byte: seconds until reboot; `0` cancels | arms `RTC_setAlarmRebootToBootloader`, sets `bslRebootPending` |
-| `DAUGHTER_CARD` | `CARD_ID` `0x02` | `length` u8, `offset` u8, then `length` bytes — `length ≤ 16`, `offset ≤ 15`, sum `≤ 16` (earlier firmware did not check the sum, so a write could run past byte 15 into the daughter-card memory) | writes EEPROM bytes 0-15 and refreshes the in-RAM daughter-card ID |
-| `DAUGHTER_CARD` | `CARD_MEM` `0x03` | `length` u8, `offset` u16, then `length` bytes | `ShimEeprom_writeDaughterCardMem` — writes at `offset + 16`; rejects zero length, over-long or out-of-range writes with `BAD_ARG` |
-| `TEST` `0x0B` | *suite index* | none | property byte `< FACTORY_TEST_COUNT` → `ShimFactoryTest_setup(PRINT_TO_DOCK_UART, suite)` and `TASK_FACTORY_TEST`; otherwise `BAD_CMD` |
+| `SHIMMER` | `ENTER_BOOTLOADER` `0x09` (Shimmer3R only) | 1 byte: seconds until reboot; `0` cancels (`LEN` 3) | arms `RTC_setAlarmRebootToBootloader`, sets `bslRebootPending` |
+| `DAUGHTER_CARD` | `CARD_ID` `0x02` | `length` u8, `offset` u8, then `length` bytes (`LEN` 4 + length) — `length ≤ 16`, `offset ≤ 15`, sum `≤ 16` (earlier firmware did not check the sum, so a write could run past byte 15 into the daughter-card memory) | writes EEPROM bytes 0-15 and refreshes the in-RAM daughter-card ID |
+| `DAUGHTER_CARD` | `CARD_MEM` `0x03` | `length` u8, `offset` u16, then `length` bytes (`LEN` 5 + length) | `ShimEeprom_writeDaughterCardMem` — writes at `offset + 16`; rejects zero length, over-long or out-of-range writes with `BAD_ARG` |
+| `TEST` `0x0B` | *suite index* | none (`LEN` 2) | property byte `< FACTORY_TEST_COUNT` → `ShimFactoryTest_setup(PRINT_TO_DOCK_UART, suite)` and `TASK_FACTORY_TEST`; otherwise `BAD_CMD` |
 
 Any component/property pair not in these tables → `UART_BAD_CMD_RESPONSE`
 (`0xFC`); a recognised pair with a bad `LEN` or an out-of-range argument →
@@ -330,19 +356,34 @@ Any component/property pair not in these tables → `UART_BAD_CMD_RESPONSE`
 (`0xFE`). Error responses are four bytes: `'$'`, code, CRC-16 (the CRC is over
 the two leading bytes).
 
-> **Only the fixed-size properties have their `LEN` checked**: MAC, VER, the
-> two clock GETs, the clock SET, BAT and the BT version. INFOMEM, CARD_ID and
-> CARD_MEM, and the ENTER_BOOTLOADER and TEST SETs, take their arguments from
-> fixed offsets whatever `LEN` says. A frame shorter than its arguments is
-> therefore not refused: its own CRC bytes are read as them, and the bench saw a
-> GET INFOMEM with no arguments answered with InfoMem from an offset its CRC
-> chose. A host must send every argument byte.
+> **Every `LEN` in these tables is checked**, from the releases after Shimmer3
+> v1.01.009 and Shimmer3R v1.01.025 (DEV-1279). Before them only the
+> fixed-size properties were: MAC, VER, the two clock GETs, the clock SET, BAT
+> and the BT version. INFOMEM, CARD_ID and CARD_MEM, and the ENTER_BOOTLOADER
+> and TEST SETs, took their arguments from fixed offsets whatever `LEN` said. A
+> frame shorter than its arguments was therefore not refused: its own CRC bytes,
+> then whatever an earlier frame left in the buffer, were read as them. The bench
+> saw a GET INFOMEM with no arguments answered with InfoMem from an offset its
+> CRC chose. A host must send every argument byte, and no more.
+>
+> **One exception: GET CARD_ID also accepts `LEN` 5**, a 2-byte offset whose
+> high byte is ignored. pyshimmer's `ShimmerDock.get_infomem()` sends it that
+> way before every InfoMem read, and refusing it would break that library.
 
 On Shimmer3R the response goes to USB-CDC when USB is plugged in and initialised,
 otherwise to the dock UART; on Shimmer3 always to the dock UART.
 
 ## Still unverified / not found in code
 
+- **`RWC_CFG_TIME` waits for the end of sensing.** The deferral
+  (`ShimRtc_setRwc`, `RTC/shimmer_rtc.c`, DEV-1539) is in a change later than
+  the pin in **Verified against**. Before it, the set was applied at once.
+  `ShimSens_startSensing` shuts the dock UART on both platforms, and Shimmer3R's
+  USB too, until the stop. So a dock set normally cannot arrive mid-session,
+  and this is a guard that gives the dock the same rule as Bluetooth. Covered
+  by the host tests `test_rwc_set_deferred_while_sensing` and
+  `test_rwc_latest_deferred_set_wins`. **Move under Verified against** once the
+  change is on `main` and the pin is bumped.
 - **`RWC_CFG_TIME` writes InfoMem only when `rtcSetByBt` changes.** The
   conditional write (`ShimRtc_setRtcSetByBt`, `RTC/shimmer_rtc.c`) is in a
   change later than the pin in **Verified against**. At the pin, every

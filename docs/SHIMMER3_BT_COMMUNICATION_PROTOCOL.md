@@ -84,6 +84,16 @@ BLE, and over the dock's serial link.
 >   and how often, is a bench measurement (19 Oct 2026), not a reading of
 >   source. Until the platform half reaches a release, "fixed" describes those
 >   revisions, not a released firmware.
+> - **A reply costing a Shimmer3 data packet ([§6.3](#63-interleaving)):** the
+>   change is read at `shimmer3-firmware` @ `8d8c8eb`, the pull-request revision
+>   that carries it — `Shimmer_Driver/RN4X/RN4X.c` (`BT_write_rn4678_with_buf`,
+>   `calculateClassicBtTxSampleSetBufferSize`, `updateBtWriteFunctionPtr`). The
+>   defect is read at `shimmer3-firmware` @ `LogAndStream_Shimmer3_v1.01.011`
+>   and the `log-and-stream-common` revision it pins, `a666403`, which has the
+>   task order (`TaskList/shimmer_taskList.{h,c}`). How often a reply cost a
+>   packet, before and after the change, is a bench measurement (26 Nov 2026),
+>   not a reading of source. Until the platform half reaches a release, "later
+>   firmware" describes that revision, not a released firmware.
 > - **Status strings during a configuration write, and the receive reset
 >   ([§2.1](#21-classic-bluetooth-spp), [§2.3](#23-framing-guarantees-per-transport)
 >   point 4, [§8.1](#81-what-a-connect-and-a-disconnect-reset),
@@ -261,19 +271,31 @@ throughput. One reason v1.4.18.x is not on `SPP_SEND`: on those modules,
 Shimmer3R firmware does not use `SPP_SEND` on v1.4.18.x, so a host does not see
 this.
 
-**SPP MTU repair after a module update.** v1.4.18.18 checks a stored SPP MTU
-before each classic send. A module updated over the air from v1.4.16.16 or
-earlier keeps its old configuration, where that field is 0, and then sends one
-byte per RFCOMM frame (under 1 KB/s). At power-up, Shimmer3R firmware reads the
-field on the v1.4.18.18 builds it recognises by boot banner (the public release
-and two Infineon test builds) and, only if it is 0, writes the value Infineon
-supplied and stores it in module flash. This happens on the first boot after the update
-and never again. The module's Bluetooth address and bonds are unchanged, so no
-re-pairing is needed.
+**Module configuration after a module update.** Updating the IF820 over the
+air keeps its stored configuration, in either direction. v1.4.18.18 changed two
+defaults in it, so a module that changes version this way runs with the other
+version's values:
+
+| Update | Field | Value carried over | Effect |
+|---|---|---|---|
+| to v1.4.18.18 (from v1.4.16.16 or earlier) | SPP MTU | 0 | On the v1.4.18.18 public release and the earlier Infineon test builds: one byte per RFCOMM frame on classic, under 1 KB/s. None on the newest Infineon test build |
+| to v1.4.18.18 (from v1.4.16.16 or earlier) | Configuration offset `0x04E`-`0x051` | `00000000` (v1.4.18.18 default `80808080`) | On the v1.4.18.18 public release and the earlier Infineon test builds: after any classic SPP connection, the module stops passing data from the sensor to a BLE connection until it restarts. Commands from the BLE host still arrive, so a BLE host sees a sensor that connects but never answers. None on the newest Infineon test build |
+| back to v1.4.16.16 (from v1.4.18.18) | SPP MTU | non-zero (v1.4.18.18 default) | Classic about a third slower: about 82 KB/s instead of about 128 KB/s |
+
+Shimmer3R firmware does not change these fields. Earlier firmware repaired
+them at power-up on the module builds it recognised by boot banner. The repairs
+were removed once Infineon's newest test build ran correctly with the
+carried-over values. No Shimmer3R shipped with a v1.4.18.18 module, and the
+shipped v1.4.16.16 modules keep their own defaults. A bench module updated from
+v1.4.16.16 straight to an earlier v1.4.18.18 build is slow, with the BLE
+failure above, until the fields are set by hand. The newest test build runs
+correctly with the carried-over values but leaves them stored as they were.
+So a module taken from v1.4.16.16 to it and back should keep v1.4.16.16's
+values. That is read from its stored configuration, not measured.
 
 > `shimmer3r-firmware` `Shimmer_Driver/CYW20820/CYW20820.c`: `BT_selectDataPath()`
-> for the path, and `btSppMtuRepairStep()` with the `SPP_MTU_*` boot stages for
-> the repair. Earlier Shimmer3R firmware has no MTU repair and puts every
+> for the path. Shimmer3R firmware from early October to November 2026 carried
+> the repairs (`btCfgRepairStep()`); earlier firmware has none and puts every
 > v1.4.17+ module, v1.4.18.x included, on `SPP_SEND`. **Not in the pinned
 > `shimmer3r-firmware` revision**: see
 > [Still unverified](#still-unverified--not-found-in-code).
@@ -292,10 +314,34 @@ as before. Only module builds that implement F=2 change role; builds without it
 take the master role. The flags are written to module flash once, when they
 differ from the stored value.
 
-> `shimmer3r-firmware` `Shimmer_Driver/CYW20820/CYW20820.c`, the
-> `START_BT_ADVERTISING` boot stage (`bt_set_parameters`). Earlier Shimmer3R
-> firmware sets the flags to 1 (sniff disable only) on v1.4.17+. **Not in the
-> pinned `shimmer3r-firmware` revision**: see
+**Short-write latency.** Infineon's test builds of v1.4.18.18 hold a short write
+from the sensor about 30 ms longer than v1.4.16.16 or the public release, to
+fill a larger RFCOMM frame.
+- **Replies:** every short reply to a host waits for it, 46-55 ms per command
+  against about 6 ms on v1.4.16.16.
+- **SD sync:** the centre's clock reaches each node that much late, so every
+  node's offset comes out about 50 ms too large.
+
+The newest test build adds `SBTP` F=4, which turns the hold off. On a Shimmer3R
+it cost 17% of the classic data-rate test (154 against 128 KB/s, the same as
+v1.4.16.16), and nothing on 1024 Hz streams (four sensors at once included) or
+on BLE.
+
+Shimmer3R firmware therefore sets it always, making the flags `0x07`. Like F=1
+and F=2, it is stored in module flash when the stored value differs. Builds
+without F=4 refuse the whole command when it is set: v1.4.16.16, the public
+v1.4.18.18 release and the earlier test builds. So the firmware sends it again
+without F=4 and stores `0x03` (`0x00` below v1.4.17). That also covers a module
+taken back from the newest test build to an older image. The older image boots
+with the stored `0x07` and works, and the firmware then stores that image's own
+flags.
+
+> `shimmer3r-firmware` `Shimmer_Driver/CYW20820/CYW20820.c`: the
+> `START_BT_ADVERTISING` boot stage (`bt_set_parameters`), `BT_sbtpFlags()`, and
+> the `EZS_IDX_RSP_BT_SET_PARAMETERS` handler for the resend. Earlier Shimmer3R
+> firmware sets the flags to 1 (sniff disable only) on v1.4.17+, and firmware
+> before November 2026 never sets F=4. **Not in the pinned `shimmer3r-firmware`
+> revision**: see
 > [Still unverified](#still-unverified--not-found-in-code).
 
 **Module status strings (Shimmer3).** The RN41/RN42/RN4678 modules can be
@@ -314,12 +360,71 @@ following bytes to `RN4678_parseStatusString` rather than to the command parser.
 no legitimate host command collides with it. It does, however, mean that on a
 Shimmer3 with status strings enabled, a host that transmits arbitrary bytes while
 trying to resynchronise can put the parser into status-string mode and stall it
-until the expected number of bytes arrives. There is no receive timeout to wait
-out (see [§2.3](#23-framing-guarantees-per-transport), point 4): the parser
-leaves status-string mode only when it has the bytes the matched prefix asks
-for, or drops the string when it would grow past the longest one the module
-sends (`BT_STAT_STR_LEN_LARGEST`). Reconnecting resets it
-([§8.1](#81-what-a-connect-and-a-disconnect-reset)).
+until the expected number of bytes arrives. Up to v1.01.011 there is no receive
+timeout to wait out (see [§2.3](#23-framing-guarantees-per-transport), point 4):
+the parser leaves status-string mode only when it has the bytes the matched
+prefix asks for, or drops the string when it would grow past the longest one the
+module sends (`BT_STAT_STR_LEN_LARGEST`). Reconnecting does not reset it on an
+RN4678 classic link, whose connect is announced only by a status string on this
+same path ([§8.1](#81-what-a-connect-and-a-disconnect-reset)). Later firmware
+drops a status string that gains no byte for about 0.2 s, so a host that pauses
+that long is read from a clean state again.
+
+**A lost byte can leave the parser out of step with the module (Shimmer3).**
+A status string that loses a byte (to a UART overrun while the device is busy
+logging, for one) is not recognised. The parser asks for bytes that belong to
+the next string, so a string's closing `%` can be read in command position,
+where it opens a status string the module never sent. That string takes the
+start of the module's next real one. The real one's remaining letters are parsed
+as commands, and its own closing `%` opens the next phantom. Each connection's
+strings end the same way, so the module's `%RFCOMM_OPEN%` is never recognised
+again and the host's bytes go into the phantom strings. The device stays silent
+across reconnects and docking until it is reset: firmware up to v1.01.011 has no
+way out of this. On the bench, a single byte lost from `%RFCOMM_CLOSE%` was
+enough.
+
+Later firmware recovers in two ways:
+- **Re-sync.** No status string has a `%` among its first seven characters
+  except the one it opens with. So a `%` found there marks where the string
+  really starts, and `RN4678_parseStatusString` restarts the string at it.
+- **Stale strings are dropped.** A string the module has stopped sending is
+  dropped within about 0.2 s ([§2.3](#23-framing-guarantees-per-transport),
+  point 4).
+
+A string damaged in this way still costs the connection it was announcing. If
+`%RFCOMM_OPEN%` itself loses a byte, that connection is not seen and its replies
+are not sent, but the next connection is. The commands the host sends on it are
+still carried out ([§8.4](#84-timeouts-and-error-recovery)).
+
+**Why bytes are lost while sensing (Shimmer3).** The receive DMA is armed for one
+block at a time, and CTS holds the module off only once the DMA's interrupt
+runs. Until then the module keeps sending, so the second byte after a block
+overruns the first in `UCA1RXBUF`. The interrupt must start within about 6 µs at
+the RN4678 V1.23's 1 Mbps, and about 18 µs at the V1.00.5's 460800. While the
+device samples, three interrupts run long enough to make it late:
+- the sample timer's, the highest-priority maskable interrupt, which runs for
+  tens of microseconds;
+- the ADC completion's, served before the receive on the shared DMA vector;
+- the I2C interrupt's, which polls in place for a START or STOP to go out. A
+  one-byte read's START goes out with its address byte, and a board whose
+  sensors are read with a one-byte status check each sample (the ICM-20948's
+  magnetometer) does one every sample.
+
+On the bench, logging at 512 Hz, 7 (V1.23) and 4 (V1.00.5) of 46 connections
+lost their `%RFCOMM_OPEN%` this way. With the first two interrupts held off
+(below), every overrun that remained came straight after the I2C interrupt.
+
+Later firmware does two things about it:
+- **It holds the module off with CTS while those interrupts run**
+  (`BT_rxIsrHold` in `Shimmer_Driver/RN4X/RN4X.h`; for the I2C interrupt, only
+  while it polls, `I2C_waitSentRxHeld` in `Shimmer_Driver/5xx_HAL/hal_I2C.c`). A
+  string that arrives then waits instead of losing bytes. This applies on an
+  RN4678 once the module is set up.
+- **It no longer reads a `%RFCOMM_CLOSE%` that lost its `_` as an open.**
+  `%RFCOMMCLOSE%` is as long as `%RFCOMM_OPEN%` and ends in `%` where that does.
+  Firmware up to v1.01.011 tested only that `%`, so it took the string for an
+  open and marked itself connected to a host that had gone. It now matches the
+  whole `_OPEN%`, and takes `%RFCOMMCLOSE%` as the close it is.
 
 **Status strings during a configuration write (Shimmer3).** The module sends a
 status string whenever its link changes, not only in reply to the host. The
@@ -529,6 +634,15 @@ implementation's error handling.
    until a response arrives - up to 131 bytes, the longest command's arguments
    (`SET_INFOMEM_COMMAND` with a 128-byte payload) - knowing that the stuck
    command then runs with those bytes as its arguments.
+
+   One exception on Shimmer3, after v1.01.011: a module status string left
+   open is dropped. Ten times a second the blink timer looks for a status
+   string that has gained no byte since the last look. The module sends each
+   string back to back, so it never leaves one like that
+   (`ShimBt_rxDropStaleStatusString`, `Comms/shimmer_bt_stale_str.h`). The
+   module is held off with CTS for a final look, then the receive is re-armed
+   for one byte. A host's command arguments are never dropped this way, since
+   they come over the air and can pause.
 5. **`DUMMY_COMMAND` (0xB5) is the only completely inert byte.** It is consumed
    with no response and no side effect ([§7.12](#712-control-and-test)), which
    makes it the safe choice for padding. It is not a resynchronisation marker —
@@ -717,6 +831,7 @@ not a data packet" from the first byte after the ACK. The wrapped responses are:
 | unsolicited status push | `[ACK?][0x8A][0x71][status…]` |
 | `SD_FILE_DATA_RESPONSE` 0xC5 | `[0x8A][0xC5]…` — **no ACK** |
 | `SD_FILE_STATUS_RESPONSE` 0xC6 | `[0x8A][0xC6]…` — **no ACK** |
+| `EVENT_RECORD_RESPONSE` 0xBB | `[0x8A][0xBB][0x10][record][crc16]` — **no ACK**, only to a host that opted in ([§7.15](#715-event-channel)) |
 
 Note that `DATA_PACKET` is `0x00` and every response opcode is non-zero, so the
 first byte after an ACK already distinguishes the two; the `0x8A` wrapper exists
@@ -788,9 +903,9 @@ There is no way to make the setting sticky.
   [SHIMMER3_STREAMING_DATA_FORMAT.md §2](SHIMMER3_STREAMING_DATA_FORMAT.md#2-packet-layout-and-timestamp)).
 
 It is **not** applied to data-rate test packets, and the SD file-transfer data
-and status frames carry their own unconditional CRC-16 instead — see
-[§7.12](#712-control-and-test) and
-[§7.13](#713-sd-file-transfer-shimmer3r).
+and status frames and the event channel's record frames carry their own
+unconditional CRC-16 instead — see [§7.12](#712-control-and-test),
+[§7.13](#713-sd-file-transfer-shimmer3r) and [§7.15](#715-event-channel).
 
 **Algorithm.** A CRC-16 seeded with `CRC_INIT` = `0xB0CA`, computed over the
 whole frame before the CRC bytes, with **an odd-length payload padded by one
@@ -983,6 +1098,11 @@ The **Notes** column carries comparison flags, all of which are statements about
 | `0xB5` | `DUMMY_COMMAND` | CTRL | 0 |  |  | both |  |  |  | FW_ONLY |
 | `0xB6` | `RESET_BT_ERROR_COUNTS` | CTRL | 0 |  |  | both |  |  |  | FW_ONLY |
 | `0xB7` | `SET_FEATURE` | SET | 2 |  |  | both |  |  |  |  |
+| `0xB9` | `GET_EVENT_CHANNEL_STATUS_COMMAND` | GET | 0 | `EVENT_CHANNEL_STATUS_RESPONSE` | 9 | both |  |  |  | FW_ONLY |
+| `0xBA` | `EVENT_CHANNEL_STATUS_RESPONSE` | RSP |  |  |  | both |  |  |  | FW_ONLY |
+| `0xBB` | `EVENT_RECORD_RESPONSE` | RSP |  |  |  | both |  |  |  | FW_ONLY |
+| `0xBC` | `GET_AUDIO_STATUS_COMMAND` | GET | 0 | `AUDIO_STATUS_RESPONSE` | 32 | S3R |  |  |  | FW_ONLY |
+| `0xBD` | `AUDIO_STATUS_RESPONSE` | RSP |  |  |  | S3R |  |  |  | FW_ONLY |
 | `0xFE` | `NACK_COMMAND_PROCESSED` | ACK | 0 |  |  | both |  |  |  | FW_ONLY |
 | `0xFF` | `ACK_COMMAND_PROCESSED` | ACK | 1 |  |  | both |  |  |  | permitted while SD syncing |
 
@@ -1159,6 +1279,7 @@ the only per-command refusals in the protocol:
 | `SET_CALIB_DUMP_COMMAND` 0x98 | The chunk is out of range; a start is at offset 1, is shorter than the 2-byte length header, or declares a dump larger than the calibration RAM or shorter than its 8-byte version header; or a chunk at offset ≥ 2 arrives with no transfer in progress ([§7.6](#76-calibration-dump-and-per-sensor-calibration)) |
 | `RESET_BT_ERROR_COUNTS` 0xB6 | Shimmer3R always; Shimmer3 without an EEPROM |
 | `SET_FEATURE` 0xB7 | Unrecognised feature id |
+| `START_SDBT_COMMAND` 0x70, `START_LOGGING_COMMAND` 0x92 | No log is running and none can start ([§6.1](#61-the-six-startstop-commands)); nothing starts. Firmware before DEV-1431 ACKs it |
 | `SET_SD_SYNC_COMMAND` 0xE0 | Not actually in a running sync session |
 | `ACK_COMMAND_PROCESSED` 0xFF | Received outside a running sync session |
 | `GET_BMP180_CALIBRATION_COEFFICIENTS_COMMAND` 0x59 | Shimmer3R (no such sensor) |
@@ -1219,7 +1340,9 @@ Shimmer3R from `LogAndStream_Shimmer3R_v1.00.024`** (LogAndStream 1.0.24,
 | Bit | Field |
 |---|---|
 | 0 | `usbPluggedIn` |
-| 1-7 | zero |
+| 1 | Audio recording: capturing for the current log (DEV-99, [SHIMMER3R_AUDIO.md](SHIMMER3R_AUDIO.md) §5) |
+| 2 | Audio fault: this session's audio failed or was degraded |
+| 3-7 | zero |
 
 > `Comms/shimmer_bt_uart.c:2995-3007`. Byte 1 is written inside
 > `#if defined(SHIMMER3R)` at `:3002-3004`, so on Shimmer3 it is not merely zero
@@ -1289,8 +1412,8 @@ changed for a reason the host did not cause:
 |---|---|
 | Sensing started | `TASK_STARTSENSING` — `TaskList/shimmer_taskList.c:128-131` |
 | Sensing stopped | `TASK_STOPSENSING` — `TaskList/shimmer_taskList.c:132-135` |
-| Docked | `LogAndStream_setupDock` — `log_and_stream_common.c:514` |
-| Undocked | `LogAndStream_setupUndock` — `log_and_stream_common.c:530-534` |
+| Docked | `LogAndStream_setupDock` — `log_and_stream_common.c:538` |
+| Undocked | `LogAndStream_setupUndock` — `log_and_stream_common.c:592-595` |
 
 The two sensing triggers go through
 `ShimBt_instreamStatusRespSendIfNotBtCmd`, which **suppresses the push when the
@@ -1304,9 +1427,11 @@ low-battery auto-stop.
 > six start/stop handlers (`:918-935, 946-963`).
 
 The dock and undock pushes call `ShimBt_instreamStatusRespSend` **directly**, so
-they are not suppressed. Undock only pushes when the user button is enabled or no
-usable card is present; otherwise the push is deferred to the logging start that
-follows.
+they are not suppressed. Undock pushes unless leaving the dock queued a logging
+start, in which case the push is deferred to that start. The decision is made
+after sdlog.cfg has been read back from the card, since the file can change
+whether leaving the dock starts logging (CONFIGURATION_INFOMEM §8.3), so the
+push arrives after that read rather than at the moment of undocking.
 
 **Normative rules for hosts.**
 
@@ -1341,16 +1466,28 @@ answer with a bare ACK.
 > `sensingStateChangeFromBtCmd = 1` (so no unsolicited status push follows, see
 > [§5.4](#54-in-stream-responses)) and then queues the corresponding task.
 
-> **The start commands are conditional and the ACK does not mean "started".**
-> They queue `ShimTask_setStartStreamingIfReady()`,
-> `ShimTask_setStartLoggingIfReady()` or
+> **The start commands are conditional.** They queue
+> `ShimTask_setStartStreamingIfReady()`, `ShimTask_setStartLoggingIfReady()` or
 > `ShimTask_setStartStreamingAndLoggingIfReady()` — the *IfReady* is load-bearing.
-> A start that cannot proceed (no card, bad file, docked, already sensing) is
-> ACKed and then quietly does nothing. **Confirm with the status bits**: bit 4
-> for streaming, bit 3 for logging, bit 1 for sensing overall
-> ([§5.3](#53-the-status-bytes)). Because a command-initiated change suppresses
-> the unsolicited push, the host must poll `GET_STATUS_COMMAND` rather than wait
-> for one.
+>
+> - **A log start that cannot be carried out is refused.** `START_LOGGING_COMMAND`
+>   and `START_SDBT_COMMAND` are NACKed when no log is running and
+>   `ShimSens_checkStartLoggingConditions()` will not start one: logging turned
+>   off by configuration byte 232 (CONFIGURATION_INFOMEM §8.3), no card, a bad
+>   file, the card not ready, or docked or on USB. Nothing starts, and
+>   `START_SDBT_COMMAND` does not start the stream either
+>   (`ShimSens_isLogStartRefused`, `Sensing/shimmer_sensing.c`). A start sent
+>   while a log is already running is ACKed, so `START_SDBT_COMMAND` can add a
+>   stream to a log the button started.
+> - **Firmware before DEV-1431 ACKs such a start** and quietly does nothing;
+>   `START_SDBT_COMMAND` then streams alone. A host that has to work with that
+>   firmware cannot take the ACK as a log.
+> - **Otherwise the ACK still does not mean "started".** A stream start that
+>   cannot proceed (not connected for streaming, already streaming) is ACKed and
+>   does nothing. **Confirm with the status bits**: bit 4 for streaming, bit 3
+>   for logging, bit 1 for sensing overall ([§5.3](#53-the-status-bytes)).
+>   Because a command-initiated change suppresses the unsolicited push, the host
+>   must poll `GET_STATUS_COMMAND` rather than wait for one.
 
 The Java driver names 0x92 and 0x93 `START_LOGGING_ONLY_COMMAND` /
 `STOP_LOGGING_ONLY_COMMAND` ([§4.2](#42-sd--trial-configuration)), which is a
@@ -1367,6 +1504,18 @@ inquiry handler calls `ShimSens_configureChannels()` immediately before
 assembling its reply.
 
 > `Comms/shimmer_bt_uart.c:1853-1858`.
+
+While the device is sensing, it does not rebuild the layout. It reports the
+layout the running session started with, which is what the stream and the log
+carry. Configuration writes are refused while sensing, so that layout cannot
+have changed.
+
+> **Up to Shimmer3R v1.01.024 the handler rebuilt the layout even while sensing**
+> (DEV-1363). The rebuild raced the sample gather. About one inquiry in 17 sent
+> during a 1024 Hz log cost ~100 ms of samples: the gather never completed, and
+> the packet ring's fail-safe released it. A host that connects to a unit that
+> is already logging and sends an inquiry, as the Java driver does on connect,
+> could therefore leave a gap in the log.
 
 **A host must therefore re-issue `INQUIRY_COMMAND` after any configuration
 change and before starting a stream.** The channel-ID list in the response is a
@@ -1397,6 +1546,7 @@ is looking at.
 [0x00] [ts u24] [channel data ...] [crc ...]     data packet
 [0xFF] [rspOpcode] [payload ...]   [crc ...]     command response
 [0xFF] [0x8A] [0x71] [status ...]  [crc ...]     unsolicited status push
+       [0x8A] [0xBB] [0x10] [record] [crc16]     event record (§7.15)
 ```
 
 The packet layout, the 3-byte timestamp and its 512-second wrap at 32768 Hz, and
@@ -1449,7 +1599,10 @@ should time out on the link, not on a single reply under load.
 
 The SD file transfer's data frames follow the same rule as data packets
 ([§7.13](#713-sd-file-transfer-shimmer3r)). Its status frames wait while a reply
-is held, so they cannot overtake it. SD sync packets are sent as before,
+is held, so they cannot overtake it. Event record frames
+([§7.15](#715-event-channel)) do both: they leave the reserve free and wait
+behind a held reply. Each carries its own timestamp, so one may arrive after
+data packets sampled later than its edge. SD sync packets are sent as before,
 because they carry the time at which they were stamped and must not go out late
 ([SHIMMER3_SD_SYNC.md](SHIMMER3_SD_SYNC.md)).
 
@@ -1457,6 +1610,39 @@ because they carry the time at which they were stamped and must not go out late
 > on Shimmer3R); `Comms/shimmer_sd_file_transfer.c` (`sdFtEmitPendingStatusFrames`);
 > `shimmer3-firmware` `Shimmer_Driver/RN4X/RN4X.c` (the Shimmer3 write
 > functions). Pinned in "Verified against" above.
+
+**On some Shimmer3 radios a reply could cost one data packet.** With an
+RN4678, the firmware holds data packets back and hands them to the module in
+groups. Over classic a group is two packets at 256 Hz and below and one above
+that; over BLE it is up to `BLE_MTU_SIZE` (157) bytes. A command reply is
+handed over at once. This path serves every RN4678 on BLE, and on classic the
+module firmware without 1 Mbps support (v1.00.5, v1.11.0 and v1.13.5). The
+RN42, the RN4678 from v1.22.0 on classic and the Shimmer3R hand each packet
+over as it is queued.
+
+Firmware up to and including v1.01.011 also refused a data packet whenever a
+transfer to the module was still running. A reply starts a transfer at once,
+and the command task runs ahead of the task that queues data packets. So a
+sample completed while a command was being handled reached the ring while the
+reply was still going out, and was dropped.
+
+- **What a host sees:** packet n, the reply, then packet n + 2. The SD log
+  keeps the sample.
+- **How often:** on the bench, between 5% and 8% of `GET_STATUS_COMMAND` and
+  `GET_VBATT_COMMAND` replies cost a packet, on RN4678 v1.00.5 over classic at
+  256 Hz. Over BLE, where a group is larger, about two replies in three did.
+  Units on RN42 and on RN4678 v1.23.0 lost none.
+
+Later firmware puts the packet in the ring behind the reply. On the bench it
+lost no packet in 690 replies over classic and 690 over BLE, at 256 Hz on
+RN4678 v1.00.5. A reply long enough to fill a group while it is going out, a
+calibration dump for example, can still cost one.
+
+> `shimmer3-firmware` `Shimmer_Driver/RN4X/RN4X.c`: `BT_write_rn4678_with_buf()`
+> for the refusal and the grouping, `calculateClassicBtTxSampleSetBufferSize()`
+> for the classic group, and `updateBtWriteFunctionPtr()` for which module takes
+> which path. Read at the revisions listed for it under "Verified against"
+> above.
 
 A disconnect stops streaming unconditionally, whether or not the host asked
 (`ShimBt_handleBtRfCommStateChange`, `:2608-2609`), and on Shimmer3 records a
@@ -1512,6 +1698,13 @@ A host must therefore know the generation *before* it can find
 `numberOfChannels`, and the only way to know the generation is
 `GET_DEVICE_VERSION_COMMAND` ([§7.2](#72-version-information)). Read the version
 first, then inquire.
+
+> **Shimmer3R before v1.01.026 (DEV-99): one bogus channel with InfoMem byte 4 bit 6 set.** That
+> bit (`chEnMicrophone`) added one to `numberOfChannels` without adding the
+> microphone to the packet, and the IDs are copied from the firmware's channel table
+> for that count, so the list ended in one entry that was not a channel and the
+> packet size worked out from it was one channel too long. The firmware now clears
+> the bit ([SHIMMER3_CONFIGURATION_INFOMEM.md](SHIMMER3_CONFIGURATION_INFOMEM.md) §10.4).
 
 **Normative rules for hosts.**
 
@@ -1626,11 +1819,24 @@ for the unique serial without sending the raw byte. The web SDK covers it.
 
 The string is the Bluetooth module's own firmware banner, captured during module
 bring-up and cached. On Shimmer3 it is the RN41/RN42/RN4678 version response with
-any trailing `CMD>` prompt stripped; on Shimmer3R it is the CYW20820 EZ-Serial
-application version. It is **not** null-terminated on the wire — take the length
+any trailing `CMD>` prompt stripped; on Shimmer3R it is a line the firmware
+composes from the CYW20820's EZ-Serial version record:
+
+```
+CYW20820 app=v01.04.18.18, stack=0x00000000, protocol=0x0104, hardware=0xf1
+```
+
+Every v1.4.18.18 build, the public release and Infineon's test builds alike,
+reports the same `app=` version. So on a test build, Shimmer3R firmware appends
+the build's name from the module's boot banner, as `, build=<name>`. A public
+release adds nothing. The name goes last, so a host matching the earlier fields
+is unaffected.
+
+It is **not** null-terminated on the wire — take the length
 from the length byte. The buffer is 100 bytes
-(`Comms/shimmer_bt_uart.c:53`), which is sized for the longest banner either
-module produces.
+(`Comms/shimmer_bt_uart.c:53`), so the string is at most 99 bytes. That
+covers the longest banner either module produces. On Shimmer3R the firmware
+keeps the composed line within it, `build=` included.
 
 > `Comms/shimmer_bt_uart.c:2160-2168`; the capture and `CMD>` strip are at
 > `:341-464`.
@@ -1828,27 +2034,45 @@ Writing a chunk does considerably more than copy bytes. In order:
 1. The payload is copied into the RAM configuration image at `offset`.
 2. **If `offset == 128`**, the six MAC-address bytes at InfoMem 224-229 are
    overwritten with the module's real MAC, unconditionally — the firmware does
-   not check whether the host's chunk even reached byte 224. Whatever the host
-   supplied for those bytes is discarded.
+   not check whether the host's chunk even reached byte 224.
 3. `ShimConfig_checkAndCorrectConfig()` runs, over the **whole** image, after
    **every** chunk. It clamps out-of-range fields and fills in defaults, so it
    can change bytes the host did not write, and it can change bytes the host
-   *did* write in this very chunk.
-4. The corrected image is flushed to InfoMem in full
-   (`LogAndStream_infomemUpdate()`).
-5. **If `offset == 0`**, the calibration dump's first half is regenerated from
-   configuration bytes 0-127 (`ShimCalib_configBytes0To127ToCalibDumpBytes`) and
-   the on-card calibration file is queued for rewrite.
-6. **On Shimmer3R only, if `offset == 128`**, the dump's second half is
-   likewise regenerated from bytes 128-255.
-7. The SD header mirror is rebuilt and the SD configuration file is queued for
-   rewrite.
+   *did* write in this very chunk. It also writes the module's MAC back into
+   224-229 whenever they differ, so whatever chunk carried those bytes, the
+   host's values for them are discarded.
+4. **Each of the six calibration blocks the chunk covers, even in part**, is
+   copied into the calibration dump under its sensor's current range
+   (`ShimCalib_configBytesWriteToCalibDump`), and the on-card calibration file
+   is queued for rewrite. The blocks are InfoMem 34-117 and 133-174
+   ([SHIMMER3_CONFIGURATION_INFOMEM.md](SHIMMER3_CONFIGURATION_INFOMEM.md) §7).
+   A block that spans two chunks is copied after each, so the dump holds the
+   whole block once its last byte has arrived.
+5. The corrected image, and on Shimmer3R the dump with it, is flushed to
+   InfoMem in full (`LogAndStream_infomemUpdate()`).
+6. The SD header mirror is rebuilt and the SD configuration file is queued for
+   rewrite. Rebuilding it copies the dump back over **every** calibration block
+   in the configuration bytes (`ShimCalib_calibDumpToConfigBytesAndSdHeaderAll`),
+   so a block the chunk did not cover takes the dump's record for its current
+   range.
 
-> The `offset == 0` / `offset == 128` tests are written as
-> `INFOMEM_SEG_D_ADDR_MSP430 - INFOMEM_OFFSET_MSP430` (= 0) and
-> `INFOMEM_SEG_C_ADDR_MSP430 - INFOMEM_OFFSET_MSP430` (= 128) — the MSP430
-> InfoMem segment addresses that the layout is still named after.
-> `shimmer3-firmware` `Shimmer_Driver/5xx_HAL/hal_InfoMem.h:57,62-63`.
+So the chunk size is the host's choice: 64-byte chunks, as Shimmer Capture web
+writes over BLE, leave the same image and the same dump as 128-byte pages.
+
+> **Earlier firmware synced the dump only for a chunk that started at 0 or
+> 128** (`Comms/shimmer_bt_uart.c:1452-1499`). A chunk at offset 0 copied the
+> four blocks in bytes 0-127, and one at 128 the two in 128-255 (on Shimmer3
+> since DEV-996). Step 6 then copied the stale dump back over the chunk at 64,
+> so a host writing 64-byte chunks lost its calibration from byte 64 on: the
+> gyro block (55-75) read back new up to byte 63 and old from 64, and the mag
+> and WR-accel blocks read back old. The next write copied the mixed gyro block
+> into the dump, so it stayed until a write in 128-byte pages (DEV-1562).
+
+> The `offset == 128` test is written as
+> `INFOMEM_SEG_C_ADDR_MSP430 - INFOMEM_OFFSET_MSP430` (= 128), and the earlier
+> `offset == 0` one as `INFOMEM_SEG_D_ADDR_MSP430 - INFOMEM_OFFSET_MSP430`
+> (= 0): the MSP430 InfoMem segment addresses that the layout is still named
+> after. `shimmer3-firmware` `Shimmer_Driver/5xx_HAL/hal_InfoMem.h:57,62-63`.
 
 > **Caution — earlier firmware answers a rejected write with silence.** Before
 > the command-handler fixes, a bounds-check failure executed a bare `return`
@@ -2156,6 +2380,19 @@ MPU before reading them.
 
 > `Comms/shimmer_bt_uart.c:2125-2151`.
 
+✅ **Fixed: an idle unit now answers this command.**
+- **The defect:** the read runs over I2C, which is powered off while nothing is
+  sensing. On earlier firmware an idle unit sent nothing back, not even the ACK,
+  and stopped answering Bluetooth and the dock until it was reset.
+- **The fix:**
+  - The platform (`I2C_readMpu9150MagSensAdj()`, declared in
+    `log_and_stream_externs.h`) now starts the bus and its timeout timer for
+    the read, then stops them again.
+  - While sensing, it leaves the bus running. An MPU that was awake for the
+    gyro or alt accel stays awake, and one that was asleep goes back to sleep.
+- **One cost while sensing:** the read takes the compass through power-down
+  and fuse-ROM mode, so one alt mag sample can be stale.
+
 ✅ **Fixed in the command-handler fixes: on a board without an MPU-9x50 this
 command now NACKs.** The rest of this note describes the earlier behaviour,
 which fielded units may still have and which an unframed host must still guard
@@ -2402,11 +2639,46 @@ carry it (`isSupportedRtcStateInStatus`,
 > across. The dock property being named `CURR_LOCAL_TIME` is the likeliest
 > source of the confusion, and it is a name, not a statement about its base.
 
-`SET_RWC_COMMAND` is **not** blocked while sensing — it is one of the few writes
-permitted mid-recording ([§10](#10-important-boundaries)) — and its handler is
-deliberately reached as early as possible after the argument bytes arrive, to
-minimise the delay between the host reading its own clock and the device
-adopting the value.
+`SET_RWC_COMMAND` is **not** blocked while sensing: it is always ACKed
+([§10](#10-important-boundaries)). Its handler is deliberately reached as early
+as possible after the argument bytes arrive, to minimise the delay between the
+host reading its own clock and the device taking the value.
+
+**While sensing, the set waits for the stop.** When the device is streaming,
+SD logging or both, the clock is not changed:
+
+- **What is kept:** the difference between the time sent and the device's
+  clock when the command arrived.
+- **When it is applied:** once streaming and logging have both stopped, to the
+  clock as it then reads. The result is the time the host asked for, as if it
+  had been set on arrival.
+- **A later set** while still sensing replaces an earlier one.
+- **The side effects above** wait with it, because the `rtcSetByBt` flush is a
+  flash erase.
+- **Until the stop,** `GET_RWC_COMMAND` returns the unchanged clock, and so
+  does the dock's current-time read. That is the clock the session's stamps
+  follow.
+- **The dock's set** (`RTC_CFG_TIME`) behaves the same
+  ([SHIMMER3_DOCK_PROTOCOL.md](SHIMMER3_DOCK_PROTOCOL.md)).
+
+Firmware before this change applied the set at once. On Shimmer3R the stream
+and SD sample stamps *are* the clock
+([SHIMMER3_TIMEKEEPING.md](SHIMMER3_TIMEKEEPING.md) §7.1), so a mid-session set
+stepped every stamp after it by the difference between the value written and
+the clock it replaced. Over Bluetooth that difference is mostly the command's
+transit time, which the device cannot see: one bench unit took sets 19-27 ms
+after the host stamped them on an idle Classic link, and about 3.5 ms after
+while streaming. A step back past a host's reorder window reads as a counter
+wrap, a 512 s jump ([SHIMMER3_STREAMING_DATA_FORMAT.md](SHIMMER3_STREAMING_DATA_FORMAT.md)
+§2.1). Shimmer3's stamps never stepped. A mid-session set still moved its clock
+offset under a running log, so the log's later hourly files were dated on a
+different clock from its earlier ones. The rule is now the same on both. This
+change is later than the pinned revision; see
+[Still unverified](#still-unverified--not-found-in-code).
+
+A host that wants the device's clock right for a session sets it **before**
+starting to stream or log. Once streaming and logging have both stopped, a
+`GET_RWC_COMMAND` shows whether a set made during the session has been applied.
 
 #### `UPD_SDLOG_CFG_COMMAND` (0x9C)
 
@@ -2628,7 +2900,7 @@ card memory* commands address everything above it, with host offset 0 mapping to
 absolute byte 16.
 
 > `EEPROM/shimmer_eeprom.h:15-31`; `CAT24C16_TOTAL_SIZE` 2048 and
-> `CAT24C16_PAGE_SIZE` 16 from the platform `CAT24C16/CAT24C16.h`.
+> `CAT24C16_PAGE_SIZE` 16 from `EEPROM/cat24c16.h`.
 > The `+ 16` offset is applied at `Comms/shimmer_bt_uart.c:2350` (read) and
 > inside `ShimEeprom_writeDaughterCardMem` (write).
 
@@ -2831,14 +3103,23 @@ Send `[0xA4][0x00]` to stop. A disconnect also stops it
 
 | `feature` | Name | Platforms | Effect |
 |---|---|---|---|
-| `0` | `FEATURE_NONE` | both | Disarms a pending reboot-on-disconnect; on Shimmer3 also disables the RN4678 error LEDs. `value` ignored. Earlier firmware left an armed reboot armed, so on Shimmer3R this had no effect |
+| `0` | `FEATURE_NONE` | both | Disarms a pending reboot-on-disconnect and stops the event stream; on Shimmer3 also disables the RN4678 error LEDs. `value` ignored. Earlier firmware left an armed reboot armed, so on Shimmer3R this had no effect |
 | `1` | `FEATURE_RN4678_ERROR_LEDS` | Shimmer3 only | Enables/disables the RN4678 error LEDs per `value`; silently ignored if the fitted module is not an RN4678 |
 | `2` | `FEATURE_REBOOT_ON_DISCONNECT` | both | Arms (`value` non-zero) or disarms a one-shot soft reboot that fires when the host disconnects |
+| `3` | `FEATURE_EVENT_STREAM` | both | Starts (`value` non-zero) or stops sending event channel records to this host ([§7.15](#715-event-channel)). Firmware without the event channel NACKs it |
 
 > `Comms/shimmer_bt_uart.c:1587-1624`; the enum at
 > `Comms/shimmer_bt_uart.h:288-298`. On Shimmer3R, `feature = 1` reaches the
 > final `else` and is **NACKed**, because the RN4678 branch is inside
 > `#if defined(SHIMMER3)`.
+
+> ⚠️ **Older firmware does not NACK it: it runs it.** `SET_FEATURE` came with
+> the shared module (df58877, 2026-01-29): `LogAndStream_Shimmer3R_v1.00.052`
+> and `LogAndStream_Shimmer3_v1.00.017`. Firmware before those drops the
+> unknown 0xB7 byte without answering and takes each byte after it as a command
+> of its own. `feature = 3` is then `GET_SAMPLING_RATE_COMMAND`, which it ACKs,
+> and `value = 1` is `INQUIRY_COMMAND`. So an ACK from older firmware means
+> nothing: gate `SET_FEATURE` on the firmware version before sending it.
 
 `FEATURE_REBOOT_ON_DISCONNECT` exists so that a host can apply settings the
 firmware only reads at boot — principally the EEPROM branding record's
@@ -3250,6 +3531,146 @@ for the flag.
 normally need either — sync is a device-to-device exchange, and a host's only
 involvement is enabling or disabling it in the configuration.
 
+### 7.15 Event channel
+
+The event channel records the user button's and the TTL input's edges with their
+own timestamps, in an event file beside each data file
+([SHIMMER3_EVENT_CHANNEL.md](SHIMMER3_EVENT_CHANNEL.md)). A host can also take
+the records live. It opts in for the connection, and every record is then sent
+to it as well as written to the file.
+
+**Opting in.** `SET_FEATURE` with `FEATURE_EVENT_STREAM`,
+`[0xB7][0x03][value]` ([§7.12](#712-control-and-test)): a non-zero `value`
+starts the stream, zero stops it. It is accepted while sensing.
+
+- **It belongs to the connection.** It is cleared on connect, on disconnect and
+  by `FEATURE_NONE`, so a host opts in again after every reconnection.
+- **It does not enable an input.** The inputs are the ones configuration byte
+  232 enables: button mode 4 or 5 for the button, bit 5 for the TTL input
+  ([SHIMMER3_EVENT_CHANNEL.md](SHIMMER3_EVENT_CHANNEL.md) §1).
+  `GET_EVENT_CHANNEL_STATUS_COMMAND` says which they are.
+- **It arms the TTL input.** While a host is opted in, an enabled TTL input is
+  armed whether or not anything is being logged, so a host that only streams
+  still gets its edges. Button edges need no arming: in button modes 4 and 5
+  they are recorded whether or not anything is being logged.
+
+**Support.** Firmware without the event channel NACKs feature 3, since it is an
+unknown feature id ([§5.2](#52-the-three-nack-preconditions)). Firmware older
+than `SET_FEATURE` itself does not: it runs feature 3 as
+`GET_SAMPLING_RATE_COMMAND` and ACKs it ([§7.12](#712-control-and-test)).
+Neither answers `GET_EVENT_CHANNEL_STATUS_COMMAND`, an unknown byte to them.
+`LogAndStream_Shimmer3R_v1.01.026` is the first Shimmer3R release with the
+event channel, and no Shimmer3 release has it yet
+([Appendix A](#appendix-a-firmware-version-gates)). The development builds
+before a release report the previous release's version. So a host tells in two
+steps:
+
+1. The firmware version is `LogAndStream_Shimmer3R_v1.00.052` or
+   `LogAndStream_Shimmer3_v1.00.017` or later, so it has `SET_FEATURE`.
+   Otherwise there is no event channel, and nothing is sent.
+2. An opt-out, `[0xB7][0x03][0x00]`, is ACKed. It changes nothing, since a
+   connection starts opted out.
+
+Of the hosts in [§9](#9-host-side-implementations), the web SDK's
+`Shimmer3RClient` opts in, decodes the frames and asks for the status, and so
+does this repository's bench script
+([SHIMMER3_EVENT_CHANNEL.md](SHIMMER3_EVENT_CHANNEL.md) §6). The Java and C#
+hosts do not yet.
+
+> **Never parse these frames without opting in.** Released host parsers treat
+> an `0x8A` subtype they do not know as a desync, which is why the firmware
+> sends nothing unasked.
+
+**Record frame** — `EVENT_RECORD_RESPONSE` (0xBB), 21 bytes:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | `0x8A` `INSTREAM_CMD_RESPONSE` |
+| 1 | 1 | `0xBB` |
+| 2 | 1 | Record length, 16 |
+| 3..18 | 16 | The record, laid out as in the event file ([SHIMMER3_EVENT_CHANNEL.md](SHIMMER3_EVENT_CHANNEL.md) §4.2) |
+| 19..20 | 2 | CRC-16, `uint16_le`, over bytes 0..18 |
+
+These frames are framed like the SD file transfer's (§7.13):
+
+- **No leading ACK.**
+- **An unconditional CRC.** It is computed the same way as the session CRC
+  (seed `0xB0CA`, an odd length padded with one `0x00`, §3.3), whatever
+  `SET_CRC_COMMAND` has selected, and the session CRC is not added.
+- **A length.** Take the record length from byte 2, and skip any record bytes
+  beyond the 16 you know.
+
+> `ShimEvtRec_encodeBtFrame`, `Events/shimmer_event_record.c`; the CRC and the
+> send in `btFlush`, `Events/shimmer_events.c`.
+
+The record differs from the file's in two fields:
+
+- **Sequence number.** It is the link's own: 0 at the opt-in, one more for each
+  record. A gap is records the link lost because its queue was full. The event
+  file still has them.
+- **Dropped.** It counts the edges lost since the opt-in, not since the session
+  started.
+
+**Which records.** The first frame after an opt-in is an initial-state record
+(type `0x02`, channel `0xFF`) at the opt-in time, with each input's state then.
+After that, every edge (`0x01`) and overflow (`0x04`) record is sent. The
+file's own initial-state, heartbeat and final records describe the file, so
+they are not sent.
+
+**Time.** A record's time is in RTC ticks, on the same clock as the data
+packets: its low 24 bits line up with a packet's 3-byte timestamp
+([SHIMMER3_STREAMING_DATA_FORMAT.md §2.1](SHIMMER3_STREAMING_DATA_FORMAT.md#21-the-timestamp)).
+
+**Pacing.**
+
+- **A frame never delays a reply.** A record is queued for the link when it is
+  made and sent from `TASK_EVENT_CHANNEL`, the lowest-priority task. A frame
+  goes into the transmit ring only if `BT_TX_REPLY_RESERVE` stays free and no
+  reply is held ([§6.3](#63-interleaving)). Otherwise it waits for the ring's
+  next transmit-complete.
+- **The queue is small.** It holds 4 records on Shimmer3, where the transmit
+  ring is 256 bytes and shared with the data, and 8 on Shimmer3R. Each pass of
+  the task sends at most 1 frame on Shimmer3 and 8 on Shimmer3R.
+- **Frames can arrive out of step with the data.** A frame can arrive after
+  data packets sampled later than its edge. Order events by their time, not by
+  arrival.
+- **On Shimmer3 they go out as command responses, not as data.** The RN4678
+  paths hold data back to group it, which would strand an event while nothing
+  streams.
+
+**Example.** The marker press from the event file's worked example
+([SHIMMER3_EVENT_CHANNEL.md](SHIMMER3_EVENT_CHANNEL.md) §5), as the link's
+second record:
+
+```
+8A BB 10  01 00 01 00 33 53 18 37 72 35 00 00 00 01 00 00  09 20
+          type flags seq   time 0x357237185333     ch st dropped  CRC 0x2009
+```
+
+`Test/host/test_event_record.c` pins the encoder and CRC to these bytes.
+`Extras/python_scripts/Bluetooth commands/test_event_stream.py` is a host that
+opts in, decodes the frames and checks them on the bench
+([SHIMMER3_EVENT_CHANNEL.md](SHIMMER3_EVENT_CHANNEL.md) §6).
+
+#### `GET_EVENT_CHANNEL_STATUS_COMMAND` (0xB9)
+
+- **Request:** `[0xB9]`
+- **Response:** `[ACK][0xBA][status × 9]`
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | Inputs enabled in the configuration: bit 0 button markers, bit 1 TTL |
+| 1 | 1 | Bit 0: the event stream is on for this connection. Bit 1: an event file is open. Bit 2: the event file was stopped by an error, this session or the last. Bit 3: the TTL input is armed. Bit 4: the TTL input is switched off for a second after a flood |
+| 2 | 1 | Each input's state now: bit 0 button, bit 1 TTL |
+| 3..4 | 2 | `uint16_le`: the link's next sequence number |
+| 5..6 | 2 | `uint16_le`: edges lost this session, the event file's dropped count |
+| 7..8 | 2 | `uint16_le`: records the link lost since the opt-in, because its queue was full |
+
+Bit 0 of byte 1 is the opt-in as asked for. The task applies it moments later,
+so the sequence number may still be the previous link's.
+
+> `ShimEvt_buildStatus`, `Events/shimmer_events.c`.
+
 ## 8. Connection session workflow
 
 ### 8.1 What a connect and a disconnect reset
@@ -3259,13 +3680,14 @@ re-establish them every time the link comes up.
 
 | Reset on connect | Reset on disconnect | Detail |
 |---|---|---|
-| Receive parser | Receive parser (Shimmer3) | `gAction` set to an unsupported value, `waitingForArgs` cleared (`ShimBt_resetBtRxVariablesOnConnect`, `Comms/shimmer_bt_uart.c:203-209`). On Shimmer3 the receive DMA is also re-armed for one byte, if it was armed, so a command the old link left half-received does not take the new link's first bytes as its arguments; firmware up to v1.01.006 left it counting. Shimmer3 also does this on a disconnect, because on a classic link with status strings the connect is announced only by a status string, which a DMA still counting would swallow. A status string the module is part-way through is left to finish, since the module sends it without a break |
+| Receive parser | Receive parser (Shimmer3) | `gAction` set to an unsupported value, `waitingForArgs` cleared (`ShimBt_resetBtRxVariablesOnConnect`, `Comms/shimmer_bt_uart.c:203-209`). On Shimmer3 the receive DMA is also re-armed for one byte, if it was armed, so a command the old link left half-received does not take the new link's first bytes as its arguments; firmware up to v1.01.006 left it counting. Shimmer3 also does this on a disconnect, because on a classic link with status strings the connect is announced only by a status string, which a DMA still counting would swallow. A status string the module is part-way through is left to finish, since the module sends it without a break. A byte that completes the armed transfer while the DMA is being stopped is still serviced: firmware up to v1.01.011 masked its interrupt there and left the receive off for good, which on an RN4678 classic link made the device silent to every later connection until reset |
 | — | CRC mode | Forced to `CRC_OFF` (`:2618`) |
 | — | ACK prefix for pushes | Back to on (`ShimBt_resetBtResponseVars`, `:2620`) |
 | — | Streaming | Stopped unconditionally (`:2609`) |
 | — | Data-rate test | Stopped (`:2611`) |
 | — | SD file transfer | Dropped silently (`:2614`) |
 | — | Transmit ring | Cleared (`:2616`) |
+| Event stream opt-in | Event stream opt-in | Off, and its queue dropped (`ShimEvt_setBtStream(0)`; [§7.15](#715-event-channel)). Reset on connect too, so a link the firmware never saw drop does not carry it over |
 
 The two columns are the two branches of `ShimBt_handleBtRfCommStateChange`
 (`Comms/shimmer_bt_uart.c:2547-2653`), which each platform calls when its
@@ -3402,6 +3824,14 @@ reach its SD card while docked. Shimmer3R can, so the read proceeds there.
   after writing it.** A connection-parameter status string from the radio that
   arrives during the flash write desynchronises the parser
   ([§2.1](#21-classic-bluetooth-spp)).
+- **A command that timed out may still have run (Shimmer3 with an RN4678).**
+  A connection whose `%RFCOMM_OPEN%` the firmware missed carries out the host's
+  commands but sends no replies ([§2.1](#21-classic-bluetooth-spp)). It
+  happens up to v1.01.011, mostly while the device is logging. Before
+  repeating a command that changes state, such as `START_LOGGING_COMMAND` or
+  `STOP_LOGGING_COMMAND`, reconnect and read `GET_STATUS_COMMAND`. Firmware
+  that refuses a log start it cannot carry out NACKs a repeated start that has
+  already run.
 - **Correlate replies by response opcode, not by counting ACKs.** Unsolicited
   status pushes carry a leading `0xFF` by default
   ([§5.4](#54-in-stream-responses)), and 0x5D on unsupported hardware emits a
@@ -3539,8 +3969,10 @@ Grouped by what they would have changed:
 **Everything not on that list is permitted while sensing** — every `GET`, the
 start/stop commands, `SET_CRC_COMMAND`, `SET_INSTREAM_RESPONSE_ACK_PREFIX_STATE`,
 `SET_FEATURE`, `SET_CHARGE_STATUS_LED_COMMAND`, `RESET_BT_ERROR_COUNTS`,
-`TOGGLE_LED_COMMAND` and, notably, **`SET_RWC_COMMAND`**. The clock can be set
-mid-recording.
+`TOGGLE_LED_COMMAND` and, notably, **`SET_RWC_COMMAND`**. A clock set is
+accepted mid-recording, but it takes effect only when streaming and logging
+have both stopped, so it never moves a running session's timeline
+([§7.7](#77-sd-logging-and-trial-configuration)).
 
 The Shimmer3R SD file-transfer commands are not on the blocked list either, but
 they are gated separately and in band: their access check reports
@@ -3584,6 +4016,7 @@ exist nowhere else, which are exactly the ones added after the extraction.
 | Status response | status bit 7 carries the red-LED toggle state | `isSupportedRedLedStateInStatus`<br>LogAndStream 0.7.10 | `toggleLedRedCmd` | Shimmer3: `LogAndStream_Shimmer3_BLE_v0.16.011`, `LogAndStream_Shimmer3_v1.00.003` (introducing commit c42e0f6, 2024-10-07)<br>Shimmer3R: ≤ `LogAndStream_Shimmer3R_v0.00.002` (introducing commit 65aa6176, 2023-11-09) |
 | Status response | status bits 6 and 5 carry SD bad-file / SD-inserted | `isSupportedSdInfoInStatus`<br>LogAndStream 0.7.12 | `sdBadFile` | Shimmer3: `LogAndStream_Shimmer3_BLE_v0.16.012`, `LogAndStream_Shimmer3_v1.00.003` (introducing commit ed662e8, 2024-11-05)<br>Shimmer3R: ≤ `LogAndStream_Shimmer3R_v0.00.002` (introducing commit 42a86589, 2024-11-05) |
 | Status response | status bit 2 carries "real-world clock has been set" | `isSupportedRtcStateInStatus`<br>LogAndStream 0.7.14 | `RTC_isRwcTimeSet` | Shimmer3: `LogAndStream_Shimmer3_BLE_v1.00.000`, `LogAndStream_Shimmer3_v1.00.003` (introducing commit e501346, 2025-06-30)<br>Shimmer3R: `LogAndStream_Shimmer3R_v1.00.027` (introducing commit b4964c95, 2025-06-30) |
+| Status response | status byte 1 bits 1-2 carry audio recording and audio fault | _no Java predicate_; web SDK `shimmer3RRecordsAudio`<br>LogAndStream 1.1.26 (Shimmer3R); a build reporting 1.1.25 is asked with `GET_AUDIO_STATUS_COMMAND` | `ShimAudio_statusBits` | shared module: `LogAndStream_Shimmer3R_v1.01.026` (introducing commit e3cedf1, 2026-11-02) |
 | Status response | a SECOND status byte carrying USB-plugged-in | `isSupportedUSBPluggedInStatus`<br>LogAndStream 1.0.24 (Shimmer3R) | `ShimBt_assembleStatusBytes` | shared module: `LogAndStream_Shimmer3R_v1.00.024` (introducing commit 8377afc, 2025-06-04) |
 | Commands | GET_BT_VERSION_STR_COMMAND (Bluetooth module firmware string) | `isSupportedBtFwVerRequest`<br>_no version threshold (hardware-keyed or unconditional)_ | `GET_BT_VERSION_STR_COMMAND` | Shimmer3: ≤ `LogAndStream_Shimmer3_BLE_v0.15.003`, ≤ `LogAndStream_Shimmer3_v0.15.000` (introducing commit 372a4de, 2023-02-08)<br>Shimmer3R: ≤ `LogAndStream_Shimmer3R_v0.00.002` (introducing commit 39041ebe, 2023-11-01) |
 | Commands | GET_STATUS_COMMAND | `isSupportedBtStatusRequest`<br>LogAndStream 0.5.2 (Shimmer3) | `GET_STATUS_COMMAND` | Shimmer3: ≤ `LogAndStream_Shimmer3_BLE_v0.15.003`, ≤ `LogAndStream_Shimmer3_v0.15.000`, ≤ `LogAndStream_v0.8.0` (introducing commit 8b7e616, 2014-07-22)<br>Shimmer3R: ≤ `LogAndStream_Shimmer3R_v0.00.002` (introducing commit 39041ebe, 2023-11-01) |
@@ -3596,12 +4029,15 @@ exist nowhere else, which are exactly the ones added after the extraction.
 | InfoMem | the MPL/9-DoF fusion calibration block | `isSupportedMpl`<br>_no version threshold (hardware-keyed or unconditional)_ | `NV_MPL_GYRO_CALIBRATION` | Shimmer3: ≤ `LogAndStream_Shimmer3_BLE_v0.15.003`, ≤ `LogAndStream_Shimmer3_v0.15.000`, ≤ `LogAndStream_v0.8.0` (introducing commit 00425d6, 2015-03-30)<br>Shimmer3R: ≤ `LogAndStream_Shimmer3R_v0.00.002` (introducing commit 39041ebe, 2023-11-01) |
 | InfoMem | derived-channel bytes 3..7 at InfoMem 118-122 (8 bytes total, not 3) | `isSupportedEightByteDerivedSensors`<br>LogAndStream 0.7.1 | `NV_DERIVED_CHANNELS_3` | Shimmer3: ≤ `LogAndStream_Shimmer3_BLE_v0.15.003`, ≤ `LogAndStream_Shimmer3_v0.15.000`, ≤ `LogAndStream_v0.8.0` (introducing commit d97bbd6, 2017-05-24)<br>Shimmer3R: ≤ `LogAndStream_Shimmer3R_v0.00.002` (introducing commit 39041ebe, 2023-11-01) |
 | SD header | the expansion-board id in the SD file header | `isSupportedExpansionBrdIdInSdHeader`<br>LogAndStream 0.6.13 | — | _no firmware symbol identified_ |
-| Commands | SET_FEATURE (runtime feature toggles) | — | `SET_FEATURE` | Shimmer3R: ≤ `LogAndStream_Shimmer3R_v0.00.002` (introducing commit 52bb8f0e, 2024-03-27) |
+| Commands | SET_FEATURE (runtime feature toggles) | — | `SET_FEATURE` | shared module: `LogAndStream_Shimmer3R_v1.00.052`, `LogAndStream_Shimmer3_v1.00.017` (introducing commit df58877, 2026-01-29). The earlier Shimmer3R match, 52bb8f0e, is the USB stack's `USB_REQ_SET_FEATURE` |
 | Commands | SET_INSTREAM_RESPONSE_ACK_PREFIX_STATE | — | `SET_INSTREAM_RESPONSE_ACK_PREFIX_STATE` | Shimmer3: `LogAndStream_Shimmer3_BLE_v0.16.001`, `LogAndStream_Shimmer3_v0.15.004` (introducing commit 25ae95d, 2023-02-17)<br>Shimmer3R: ≤ `LogAndStream_Shimmer3R_v0.00.002` (introducing commit 39041ebe, 2023-11-01) |
 | Commands | SET_CRC_COMMAND (response CRC modes) | — | `SET_CRC_COMMAND` | Shimmer3: ≤ `LogAndStream_Shimmer3_BLE_v0.15.003`, ≤ `LogAndStream_Shimmer3_v0.15.000`, ≤ `LogAndStream_v0.8.0` (introducing commit 392f693, 2015-03-30)<br>Shimmer3R: ≤ `LogAndStream_Shimmer3R_v0.00.002` (introducing commit 39041ebe, 2023-11-01) |
 | Calibration | GET_PRESSURE_CALIBRATION_COEFFICIENTS_COMMAND (sensor-agnostic pressure coefficients) | — | `GET_PRESSURE_CALIBRATION_COEFFICIENTS_COMMAND` | Shimmer3: `LogAndStream_Shimmer3_BLE_v0.16.006`, `LogAndStream_Shimmer3_v1.00.003` (introducing commit a5151db, 2024-07-08)<br>Shimmer3R: ≤ `LogAndStream_Shimmer3R_v0.00.002` (introducing commit 707d1387, 2024-07-01) |
 | Calibration | alternative accel / alternative mag calibration commands | — | `SET_ALT_ACCEL_CALIBRATION_COMMAND` | Shimmer3: `LogAndStream_Shimmer3_BLE_v0.16.013`, `LogAndStream_Shimmer3_v1.00.003` (introducing commit 6459f66, 2024-12-12)<br>Shimmer3R: `LogAndStream_Shimmer3R_v1.00.005` (introducing commit 15947690, 2024-11-28) |
 | SD transfer | SD file transfer over Bluetooth (Shimmer3R) | — | `SD_FILE_READ_COMMAND` | shared module: `LogAndStream_Shimmer3R_v1.01.009` (introducing commit 71d283f, 2026-08-18) |
+| Event channel | `FEATURE_EVENT_STREAM`, `GET_EVENT_CHANNEL_STATUS_COMMAND` and the event record frame | — | `GET_EVENT_CHANNEL_STATUS_COMMAND` | shared module: `LogAndStream_Shimmer3R_v1.01.026` (introducing commit 692bbab, 2026-10-30)<br>Shimmer3: _not yet released_ |
+| Audio | `GET_AUDIO_STATUS_COMMAND` and configuration byte 233 bits 0-3 (audio recording) | _no Java predicate_; web SDK `shimmer3RRecordsAudio`<br>LogAndStream 1.1.26 (Shimmer3R); a build reporting 1.1.25 is asked with `GET_AUDIO_STATUS_COMMAND` | `GET_AUDIO_STATUS_COMMAND` | shared module: `LogAndStream_Shimmer3R_v1.01.026` (introducing commit e3cedf1, 2026-11-02) |
+| Audio | the `SOUND_LEVEL` channel (0x38), configuration byte 233 bit 4 | _no version gate_: write bit 4 and read it back ([SHIMMER3R_AUDIO.md](SHIMMER3R_AUDIO.md) §8) | `AUDIO_SOUND_LEVEL` | shared module: `LogAndStream_Shimmer3R_v1.01.026` (introducing commit f49ccc8, 2026-11-11) |
 | InfoMem | configuration setup bytes 4-6 at InfoMem 130-132 | — | `NV_CONFIG_SETUP_BYTE4` | Shimmer3: ≤ `LogAndStream_Shimmer3_BLE_v0.15.003`, ≤ `LogAndStream_Shimmer3_v0.15.000`, ≤ `LogAndStream_v0.8.0` (introducing commit 00425d6, 2015-03-30)<br>Shimmer3R: ≤ `LogAndStream_Shimmer3R_v0.00.002` (introducing commit 39041ebe, 2023-11-01) |
 | InfoMem | the Bluetooth PIN byte at InfoMem 231 | — | `NV_BT_SET_PIN` | Shimmer3: ≤ `LogAndStream_Shimmer3_BLE_v0.15.003`, ≤ `LogAndStream_Shimmer3_v0.15.000`, `LogAndStream_v0.9.0` (introducing commit 87ff27c, 2017-08-18)<br>Shimmer3R: ≤ `LogAndStream_Shimmer3R_v0.00.002` (introducing commit 39041ebe, 2023-11-01) |
 | Commands | RESET_BT_ERROR_COUNTS | — | `RESET_BT_ERROR_COUNTS` | shared module: `LogAndStream_Shimmer3R_v1.00.049`, `LogAndStream_Shimmer3_v1.00.015` (introducing commit 039dbbd, 2025-11-27) |
@@ -3693,13 +4129,16 @@ them.
 
 **Transport and framing**
 
-- **The Shimmer3R classic data path, SPP MTU repair and link-role flags
-  ([§2.1](#21-classic-bluetooth-spp)) are not yet in a pinned revision.** They
-  describe `shimmer3r-firmware` changes that were in review when written:
-  `BT_selectDataPath()`, `btSppMtuRepairStep()` and the `SPP_MTU_*` boot stages,
-  and `SBTP` flags `0x03` on v1.4.17+. None of them is present at `a8f105e5`. The
-  behaviour was bench-tested on IF820 v1.4.16.16, the v1.4.18.18 release and two
-  Infineon test builds of it. **To do:** once the changes are on
+- **The Shimmer3R classic data path, module configuration and link-role and
+  latency flags ([§2.1](#21-classic-bluetooth-spp)), and the Shimmer3R
+  `build=` suffix of `GET_BT_VERSION_STR_COMMAND`
+  ([§7.2](#72-version-information)), are not yet in a pinned revision.**
+  They describe `shimmer3r-firmware` changes that were in review when written:
+  `BT_selectDataPath()`, the configuration repairs that were later removed,
+  `SBTP` flags `0x07` on v1.4.17+ (`0x03` where F=4 is refused), and the
+  build name. None of them is present at `a8f105e5`. The behaviour was bench-tested
+  on IF820 v1.4.16.16, the v1.4.18.18 release and three Infineon test builds of
+  it. **To do:** once the changes are on
   `shimmer3r-firmware`'s main branch, move the **Verified against** pin to that
   commit, add line ranges to the §2.1 citations, and remove this entry.
 - **The Shimmer3R 300-byte transmit hand-off is a measured module limit.**
@@ -3752,6 +4191,12 @@ them.
   the push, and whether two pushes can be queued back to back (dock immediately
   followed by a logging stop, say), are not derivable from source. **Needs bench
   observation.**
+- **The event stream ([§7.15](#715-event-channel)) has not been run on
+  hardware.** Its framing, pacing and resets are from source and the host tests,
+  and the hosts that take it have been run only against simulated firmware.
+  How late a frame arrives while a fast stream fills the transmit
+  ring, on Shimmer3 above all, where the queue is 4 and the ring 256 bytes, is
+  not derivable from source. **Needs bench observation.**
 - **The Shimmer3R two-byte status over BLE.** The second byte is compiled in
   under `#if defined(SHIMMER3R)` and carries `usbPluggedIn`. That it survives BLE
   fragmentation intact — i.e. that no host stack truncates a 4- or 5-byte
@@ -3806,6 +4251,24 @@ them.
 
 **Firmware provenance**
 
+- **`SET_INFOMEM_COMMAND` syncs every calibration block a chunk covers.** Step
+  4 of [§7.5](#75-infomem) (`ShimCalib_configBytesWriteToCalibDump` in
+  `Calibration/shimmer_calibration.c`, `ShimUtil_rangesOverlap` in
+  `Util/shimmer_util.c`) is in a `log-and-stream-common` change later than the
+  `f3cf73e` pin (DEV-1562). At the pin the dump was synced only for a chunk that
+  started at 0 or 128. The mixed gyro block this caused was seen on one
+  Shimmer3R on LogAndStream v1.01.027 over BLE. **Move under Verified against**
+  once the change is on `main` and the pin is bumped.
+- **`SET_RWC_COMMAND` waits for the end of sensing.** The deferral in
+  [§7.7](#77-sd-logging-and-trial-configuration) (`ShimRtc_setRwc` and
+  `ShimRtc_applyDeferredRwc` in `RTC/shimmer_rtc.c`, applied from
+  `ShimSens_stopSensing`) is in a `log-and-stream-common` change later than the
+  `f3cf73e` pin (DEV-1539). The dock's `RTC_CFG_TIME` set uses the same path.
+  Before it, a set was applied at once, even while sensing. The transit times
+  quoted there were measured on one Shimmer3R on LogAndStream v1.01.027 over
+  Classic SPP. A dock set landed 14-16 ticks behind the host and held there, so
+  the device's own set loses no time. **Move under Verified against** once the
+  change is on `main` and the pin is bumped.
 - **`SET_RWC_COMMAND` flushes `rtcSetByBt` only when it changes.** The
   conditional flush in [§7.7](#77-sd-logging-and-trial-configuration) (`ShimRtc_setRtcSetByBt`,
   `RTC/shimmer_rtc.c`) is in a `log-and-stream-common` change later than the

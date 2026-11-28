@@ -8,6 +8,9 @@ port.
 """
 
 import asyncio
+import json
+import os
+import subprocess
 import sys
 import threading
 import time
@@ -23,7 +26,9 @@ sys.path.insert(0, str(HERE))
 try:
     import serial  # noqa: F401
     from serial.tools import list_ports  # noqa: F401
+    HAVE_PYSERIAL = True
 except ImportError:
+    HAVE_PYSERIAL = False
     _serial = types.ModuleType("serial")
     _tools = types.ModuleType("serial.tools")
     _lp = types.ModuleType("serial.tools.list_ports")
@@ -34,7 +39,7 @@ except ImportError:
     _serial.SerialException = type("SerialException", (OSError,), {})
     sys.modules.update({"serial": _serial, "serial.tools": _tools, "serial.tools.list_ports": _lp})
 
-from rig import ble, bt, config, dock, flash, power, sdfile, throughput  # noqa: E402
+from rig import base6, ble, bt, config, dock, flash, power, s3_config, s3_flash, s3r_usb, sdfile, throughput  # noqa: E402
 import run_rc  # noqa: E402
 
 
@@ -176,9 +181,10 @@ class FlashEveryUnitOrNone(unittest.TestCase):
                 mock.patch.object(run_rc.rig_config, "load", lambda p: rig), \
                 mock.patch.object(run_rc, "fetch", lambda tag, out: ({"commit": "0" * 40}, Path("img.hex"))), \
                 mock.patch.object(run_rc.subprocess, "Popen", Proc):
-            run_rc.main(["LogAndStream_Shimmer3R_v1.01.022", "--no-flash", "--manual-power",
+            run_rc.main(["LogAndStream_Shimmer3R_v1.01.022", "--no-flash", "--manual-power", "--attended",
                          "--waive", "smoke.sd_log=ABC-1"])
         self.assertIn("--manual-power", cmds[0])
+        self.assertIn("--attended", cmds[0])
         self.assertIn("--waive=smoke.sd_log=ABC-1", cmds[0])
 
     def test_a_report_from_a_run_that_stopped_early_is_not_uploaded(self):
@@ -221,6 +227,242 @@ class SessionDirs(unittest.TestCase):
             (Path(d2) / "data" / "exp" / "default-0002").mkdir()
             new = sdfile.session_dirs(Path(d2)) - sdfile.session_dirs(Path(d1))
         self.assertEqual(new, {Path("data/exp/default-0002")})
+
+
+class DriveLookup(unittest.TestCase):
+    """Get-Disk first, Win32_DiskDrive when Get-Disk does not list the unit.
+    On the bench laptop Get-Disk has listed no disks at all for minutes, and
+    listed a unit back from a long log minutes late, while Win32 listed both."""
+
+    UNIT = {"number": 7, "name": "Shimmer Shimmer 10E0 USB Device", "serial": "205036654236", "letters": ["I"]}
+    OTHER = {"number": 5, "name": "Shimmer Shimmer 15BC", "serial": "203C33795842", "letters": ["H"]}
+
+    @contextmanager
+    def powershell(self, get_disk, win32):
+        """subprocess.run answering each query with what PowerShell prints:
+        nothing for no disks, an object for one, a list for more."""
+        asked = []
+
+        def run(cmd, **kw):
+            which = {s3r_usb.GET_DISK: "get_disk", s3r_usb.WIN32_DISKS: "win32"}[cmd[-1]]
+            asked.append(which)
+            disks = get_disk if which == "get_disk" else win32
+            out = json.dumps(disks[0] if len(disks) == 1 else disks) if disks else ""
+            return subprocess.CompletedProcess(cmd, 0, stdout=out + "\r\n", stderr="")
+        with mock.patch.object(s3r_usb.subprocess, "run", run):
+            yield asked
+
+    def test_get_disk_empty_gives_the_drive_from_win32(self):
+        with self.powershell(get_disk=[], win32=[self.UNIT]):
+            self.assertEqual(s3r_usb.drive("205036654236"), Path("I:/"))
+            self.assertEqual(s3r_usb.usb_disks(), [self.UNIT])
+
+    def test_get_disk_missing_only_this_unit_asks_win32(self):
+        with self.powershell(get_disk=[self.OTHER], win32=[self.OTHER, self.UNIT]) as asked:
+            self.assertEqual(s3r_usb.drive("205036654236"), Path("I:/"))
+        self.assertEqual(asked, ["get_disk", "win32"])
+
+    def test_get_disk_listing_the_unit_without_a_letter_asks_win32(self):
+        with self.powershell(get_disk=[dict(self.UNIT, letters=[])], win32=[self.UNIT]):
+            self.assertEqual(s3r_usb.drive("205036654236"), Path("I:/"))
+
+    def test_win32_is_not_asked_when_get_disk_has_the_unit(self):
+        with self.powershell(get_disk=[self.OTHER, self.UNIT], win32=[]) as asked:
+            self.assertEqual(s3r_usb.drive("205036654236"), Path("I:/"))
+            self.assertEqual(s3r_usb.usb_disks(), [self.OTHER, self.UNIT])
+        self.assertEqual(asked, ["get_disk", "get_disk"])
+
+    def test_no_drive_when_neither_lists_the_unit(self):
+        with self.powershell(get_disk=[self.OTHER], win32=[self.OTHER]):
+            self.assertIsNone(s3r_usb.drive("205036654236"))
+
+
+class UsbSettled(unittest.TestCase):
+    """wait_usb_settled: a unit's CDC port and drive both back before a dock
+    exchange. Sensing with USB-C in takes the whole USB device away and the stop
+    re-enumerates it; the port alone can be up part-way through (DEV-1368)."""
+
+    @contextmanager
+    def unit(self, port_at=None, drive_at=None, port_gone=None):
+        """A unit whose port is up from port_at s, except within the (from, to)
+        window port_gone, and whose drive is mounted from drive_at, on a clock
+        that only sleep advances. None: never."""
+        clock = {"t": 0.0}
+
+        def cdc_port(serial):
+            t = clock["t"]
+            up = port_at is not None and t >= port_at and not (port_gone and port_gone[0] <= t < port_gone[1])
+            return "COM9" if up else None
+
+        def drive(serial):
+            return HERE if drive_at is not None and clock["t"] >= drive_at else None
+
+        def sleep(s):
+            clock["t"] += s
+        fake_time = types.SimpleNamespace(monotonic=lambda: clock["t"], sleep=sleep)
+        with mock.patch.object(s3r_usb, "cdc_port", cdc_port), \
+                mock.patch.object(s3r_usb, "drive", drive), \
+                mock.patch.object(s3r_usb, "time", fake_time):
+            yield clock
+
+    def test_a_port_without_its_drive_is_not_enough(self):
+        with self.unit(port_at=1, drive_at=6) as clock:
+            self.assertEqual(s3r_usb.wait_usb_settled("A", 60), "COM9")
+            self.assertGreaterEqual(clock["t"], 6)
+
+    def test_returns_at_once_when_both_are_back(self):
+        with self.unit(port_at=0, drive_at=0) as clock:
+            self.assertEqual(s3r_usb.wait_usb_settled("A", 60), "COM9")
+            self.assertEqual(clock["t"], 0)
+
+    def test_no_drive_times_out_on_one_deadline_naming_the_port(self):
+        with self.unit(port_at=15) as clock:
+            with self.assertRaises(TimeoutError) as cm:
+                s3r_usb.wait_usb_settled("A", 20)
+            self.assertLessEqual(clock["t"], 21)
+        self.assertIn("did not mount", str(cm.exception))
+        self.assertIn("COM9", str(cm.exception))
+
+    def test_no_port_times_out(self):
+        with self.unit(drive_at=0):
+            with self.assertRaises(TimeoutError) as cm:
+                s3r_usb.wait_usb_settled("A", 10)
+        self.assertIn("CDC port", str(cm.exception))
+
+    def test_a_port_that_goes_again_is_raised_not_waited_out(self):
+        # Gone while the drive mounts and back later: a second enumeration, a
+        # fault to see rather than absorb.
+        with self.unit(port_at=0, drive_at=5, port_gone=(3, 8)) as clock:
+            with self.assertRaises(OSError) as cm:
+                s3r_usb.wait_usb_settled("A", 60)
+            self.assertLess(clock["t"], 8)
+        self.assertNotIsInstance(cm.exception, TimeoutError)
+        self.assertIn("went away again", str(cm.exception))
+
+
+class HostStall(unittest.TestCase):
+    """stall_named: a dock exchange that fails soon after the unit's USB arrival
+    names any host service stall it fell inside (System event 7011), and is
+    still a failure (DEV-1368)."""
+
+    ARRIVED = 1_000_000.0
+
+    @contextmanager
+    def host(self, arrived=ARRIVED, timeouts=(), now=None):
+        """A unit that arrived at `arrived` (None: no record), a System log with
+        these (time, service) 7011s, each readable once logged, and a clock that
+        only sleep advances, from `now` (default 3 s after the arrival)."""
+        clock = {"t": now if now is not None else (arrived or 0) + 3, "reads": 0}
+
+        def sleep(s):
+            clock["t"] += s
+
+        def service_timeouts(since):
+            clock["reads"] += 1
+            clock["read_at"] = clock["t"]
+            return sorted((t, s) for t, s in timeouts if since <= t <= clock["t"])
+        fake_time = types.SimpleNamespace(time=lambda: clock["t"], sleep=sleep)
+        with mock.patch.object(s3r_usb, "last_arrival", lambda serial: arrived), \
+                mock.patch.object(s3r_usb, "service_timeouts", service_timeouts), \
+                mock.patch.object(s3r_usb, "time", fake_time):
+            yield clock
+
+    def fail_with(self, error):
+        with s3r_usb.stall_named("A"):
+            raise error
+
+    def test_a_failure_inside_a_stall_names_it_and_still_fails(self):
+        a = self.ARRIVED
+        cause = dock.serial.SerialException("Cannot configure port, something went wrong (995)")
+        with self.host(timeouts=[(a + 30.2, "WSearch"), (a + 30.2, "Sense")]) as clock:
+            with self.assertRaises(s3r_usb.HostServiceStall) as cm:
+                self.fail_with(cause)
+            # The stall shows only when the SCM gives up on it, 30 s after it began.
+            self.assertGreaterEqual(clock["read_at"], a + 3 + s3r_usb.SCM_TIMEOUT_S)
+        e = cm.exception
+        self.assertIs(e.__cause__, cause)
+        self.assertIsInstance(e, OSError)       # still caught where a SerialException is
+        self.assertIn("Cannot configure port", str(e))
+        self.assertIn("System event 7011 for Sense, WSearch at", str(e))
+        self.assertIn("known_issues", str(e))
+
+    def test_a_dock_error_inside_a_stall_is_named_too(self):
+        with self.host(timeouts=[(self.ARRIVED + 30, "Sense")]):
+            with self.assertRaises(s3r_usb.HostServiceStall) as cm:
+                self.fail_with(dock.DockError("no reply to 2403"))
+        self.assertIn("DockError: no reply", str(cm.exception))
+
+    def test_with_no_stall_logged_the_failure_goes_on_as_it_was(self):
+        cause = dock.DockError("no reply to 2403")
+        with self.host() as clock:
+            with self.assertRaises(dock.DockError) as cm:
+                self.fail_with(cause)
+            self.assertEqual(clock["reads"], 1)
+        self.assertIs(cm.exception, cause)
+
+    def test_a_stall_logged_before_the_arrival_is_not_this_one(self):
+        cause = dock.DockError("no reply to 2403")
+        with self.host(timeouts=[(self.ARRIVED - 5, "Sense")]):
+            with self.assertRaises(dock.DockError) as cm:
+                self.fail_with(cause)
+        self.assertIs(cm.exception, cause)
+
+    def test_a_failure_long_after_the_arrival_is_raised_at_once(self):
+        cause = dock.DockError("no reply to 2403")
+        with self.host(now=self.ARRIVED + 60) as clock:
+            with self.assertRaises(dock.DockError) as cm:
+                self.fail_with(cause)
+            self.assertEqual((clock["t"], clock["reads"]), (self.ARRIVED + 60, 0))
+        self.assertIs(cm.exception, cause)
+
+    def test_no_arrival_on_record_is_raised_at_once(self):
+        with self.host(arrived=None) as clock:
+            with self.assertRaises(dock.DockError):
+                self.fail_with(dock.DockError("no reply"))
+            self.assertEqual(clock["reads"], 0)
+
+    def test_other_errors_are_not_looked_into(self):
+        with self.host(timeouts=[(self.ARRIVED + 30, "Sense")]) as clock:
+            for error in (ValueError("bad row"), AssertionError("configuration: divider")):
+                with self.subTest(error=error), self.assertRaises(type(error)):
+                    self.fail_with(error)
+            self.assertEqual(clock["reads"], 0)
+
+    def test_a_named_stall_is_not_named_again(self):
+        inner = s3r_usb.HostServiceStall("already named")
+        with self.host(timeouts=[(self.ARRIVED + 30, "Sense")]) as clock:
+            with self.assertRaises(s3r_usb.HostServiceStall) as cm:
+                self.fail_with(inner)
+            self.assertEqual(clock["reads"], 0)
+        self.assertIs(cm.exception, inner)
+
+    def test_a_failed_lookup_leaves_the_failure_itself(self):
+        def broken(since):
+            raise subprocess.TimeoutExpired("powershell", 60)
+        cause = dock.DockError("no reply")
+        with self.host(), mock.patch.object(s3r_usb, "service_timeouts", broken):
+            with self.assertRaises(dock.DockError) as cm:
+                self.fail_with(cause)
+        self.assertIs(cm.exception, cause)
+
+    def test_last_arrival_reads_the_composite_device(self):
+        with mock.patch.object(s3r_usb, "_powershell", return_value="1793262028007") as ps:
+            self.assertEqual(s3r_usb.last_arrival("204e36594236"), 1793262028.007)
+        self.assertIn(r"'USB\VID_0483&PID_5710\204E36594236'", ps.call_args[0][0])
+        with mock.patch.object(s3r_usb, "_powershell", return_value=""):
+            self.assertIsNone(s3r_usb.last_arrival("204E36594236"))
+
+    def test_service_timeouts_are_parsed_filtered_and_ordered(self):
+        one = '{"ms":1793262058007,"service":"Sense"}'
+        many = ('[{"ms":1793262058007,"service":"WSearch"},{"ms":1793262058007,"service":"Sense"},'
+                '{"ms":1793224246170,"service":"Sense"}]')
+        with mock.patch.object(s3r_usb, "_powershell", return_value=one):
+            self.assertEqual(s3r_usb.service_timeouts(1793262000), [(1793262058.007, "Sense")])
+        with mock.patch.object(s3r_usb, "_powershell", return_value=many):
+            self.assertEqual(s3r_usb.service_timeouts(1793262000),
+                             [(1793262058.007, "Sense"), (1793262058.007, "WSearch")])
+        with mock.patch.object(s3r_usb, "_powershell", return_value=""):
+            self.assertEqual(s3r_usb.service_timeouts(1793262000), [])
 
 
 class FakeHub:
@@ -651,6 +893,116 @@ class BtMode(unittest.TestCase):
         d.write_infomem = write_setting_flag
         self.assertEqual(mode.restore(), [])
 
+    # --- with a baseline (DEV-1463) ---
+
+    def with_baseline(self, byte217):
+        from rig import baseline
+        mode, d, original, resets = self.bench(byte217)
+        mode.baseline = lambda unit, im: baseline.image("shimmer3r", im)
+        return mode, d, original, resets, baseline.image("shimmer3r", original)
+
+    def test_the_baseline_is_written_whole_without_a_reset(self):
+        mode, d, original, resets, want = self.with_baseline(0x11)
+        mode.enable(self.Unit("s3r"))
+        self.assertEqual(bytes(d.im), want)
+        self.assertEqual(resets, [])                       # Bluetooth was on: nothing waits for a boot
+        self.assertEqual(mode.restore(), [])
+        self.assertEqual(bytes(d.im), original)
+        self.assertEqual(resets, [])
+
+    def test_a_unit_with_bluetooth_blocked_is_reset_both_ways(self):
+        mode, d, original, resets, want = self.with_baseline(0x15)
+        mode.enable(self.Unit("s3r"))
+        self.assertEqual(bytes(d.im), want)
+        self.assertEqual(d.im[217], 0x31)
+        self.assertEqual(mode.restore(), [])
+        self.assertEqual(bytes(d.im), original)
+        self.assertEqual(resets, ["s3r", "s3r"])
+
+    def test_a_baseline_the_firmware_corrects_stops_the_run_and_is_still_restored(self):
+        from rig import btmode
+        mode, d, original, _, _ = self.with_baseline(0x11)
+        real = d.write_infomem
+
+        def write_correcting(data, offset=0):
+            real(data, offset)
+            d.im[233] = 0x00 if len(data) == 1 else 0x55   # not the 0 written
+        d.write_infomem = write_correcting
+        with self.assertRaises(btmode.BtModeError) as e:
+            mode.enable(self.Unit("s3r"))
+        self.assertIn("233", str(e.exception))
+        d.write_infomem = real
+        self.assertEqual(mode.restore(), [])
+        self.assertEqual(bytes(d.im), original)
+
+    def test_a_platform_without_a_baseline_keeps_its_own_configuration(self):
+        mode, d, original, resets = self.bench(0x11)
+        from rig import baseline
+        mode.baseline = lambda unit, im: baseline.image("shimmer3", im)
+        mode.enable(self.Unit("s3"))
+        self.assertEqual(bytes(d.im), original)
+        self.assertEqual(resets, [])
+
+
+class Baseline(unittest.TestCase):
+    """rig/baseline.py: the configuration every Shimmer3R starts a run from (DEV-1463)."""
+
+    def unit_image(self):
+        im = bytearray(range(256)) * 2
+        im[218] = 0x11                                     # tcxo and lowBatteryAutoStop
+        im[232], im[233] = 0x35, 0x12                      # what a bench session leaves behind
+        return bytes(im)
+
+    def test_the_unit_keeps_its_identity_and_calibration(self):
+        from rig import baseline
+        u = self.unit_image()
+        b = baseline.image("shimmer3r", u)
+        for start, end in [(30, 31), (34, 118), (133, 175), (187, 199), (224, 230), (231, 232), (384, 512)]:
+            self.assertEqual(b[start:end], u[start:end], f"{start}-{end - 1}")
+        self.assertEqual(b[218], 0x10)                     # tcxo kept, auto-stop on low battery not
+
+    def test_everything_else_is_the_firmwares_default(self):
+        from rig import baseline
+        b = baseline.image("shimmer3r", self.unit_image())
+        self.assertEqual(int.from_bytes(b[0:2], "little"), 640)        # 51.2 Hz
+        self.assertEqual(bytes(b[3:6]), bytes([0xE0, 0x20, 0x00]))     # LN accel, gyro, mag, VBatt
+        self.assertEqual(bytes(b[6:10]), bytes([0x51, 0x05, 0x0E, 0x08]))
+        self.assertEqual(bytes(b[10:20]), bytes([0x02, 0x80, 0x10, 0, 0, 0, 0, 0, 0, 0x02]))
+        self.assertEqual(bytes(b[20:30]), bytes(b[10:20]))
+        self.assertEqual(bytes(b[199:215]), b"DefaultTrial\0\0\0\0")
+        self.assertEqual((b[217], b[219]), (0x31, 54))
+        self.assertEqual(bytes(b[220:224]), bytes([0, 1, 0, 0]))      # estimated 1 s, auto-stop off
+        self.assertEqual((b[232], b[233]), (0, 0))                     # no triggers, audio or sound level
+        self.assertEqual(set(b[234:384]), {0xFF})
+
+    def test_the_same_bytes_whichever_unit(self):
+        from rig import baseline
+        a = baseline.image("shimmer3r", self.unit_image())
+        b = baseline.image("shimmer3r", bytes(512))
+        kept = {i for s, e in baseline.KEEP for i in range(s, e)} | {218}
+        self.assertEqual([i for i in range(512) if a[i] != b[i] and i not in kept], [])
+
+    def test_firmware_owned_bytes_are_not_differences(self):
+        from rig import baseline
+        b = baseline.image("shimmer3r", self.unit_image())
+        back = bytearray(b)
+        back[61] ^= 0xFF                                   # gyro calibration, rewritten for the range
+        back[230] |= 0x01                                  # flagWriteCfgToSd
+        self.assertEqual(baseline.differences(b, bytes(back)), [])
+        back[232] = 0x24
+        self.assertEqual(baseline.differences(b, bytes(back)), [232])
+
+    def test_a_short_image_is_refused(self):
+        from rig import baseline
+        with self.assertRaises(ValueError):
+            baseline.image("shimmer3r", bytes(300))
+
+    def test_only_shimmer3r_has_one(self):
+        from rig import baseline
+        self.assertIsNone(baseline.image("shimmer3", bytes(512)))
+        self.assertIsNone(baseline.name("shimmer3"))
+        self.assertTrue(baseline.name("shimmer3r").startswith("shimmer3r-defaults-v1.01.026 sha256:"))
+
 
 class PushedStatusFrame(unittest.TestCase):
     """A status frame the firmware pushes as a query goes out lands where the
@@ -715,6 +1067,45 @@ class StatusLength(unittest.TestCase):
         link = bt_link(bt.HW_SHIMMER3, None, sent=1)
         self.assertEqual(link.status(timeout_s=0.2), 0x20)
         self.assertEqual(link.asked, 0)
+
+
+class WaitStatus(unittest.TestCase):
+    """A Shimmer3R starting a log after a configuration write left status queries
+    unanswered for 3.6-4 s (bench, 2026-11-08): wait_status asks again until its
+    own deadline, and says how long the unit was silent."""
+
+    class BusySpp(FakeSpp):
+        def __init__(self, silent):
+            super().__init__(2)
+            self.silent = silent
+
+        def write(self, data):
+            if data != bytes([bt.GET_STATUS]):
+                return
+            if self.silent:
+                self.silent -= 1
+                return
+            self.buf += bytes([bt.ACK, bt.INSTREAM, bt.STATUS_RSP, bt.STATUS_LOGGING, 0])
+
+    def link(self, silent):
+        link = bt_link(bt.HW_SHIMMER3R, (3, 1, 1, 0), sent=2)
+        link.ser = self.BusySpp(silent)
+        link.silent_s = 0.0
+        quick = bt.BtLink.status
+        link.status = lambda timeout_s=3.0: quick(link, 0.05)
+        return link
+
+    def test_it_waits_through_a_silent_spell(self):
+        link = self.link(silent=3)
+        with mock.patch.object(bt.time, "sleep", lambda s: None):
+            self.assertEqual(link.wait_status(bt.STATUS_LOGGING, True, 5), bt.STATUS_LOGGING)
+        self.assertGreaterEqual(link.silent_s, 0.1)
+
+    def test_a_unit_silent_throughout_still_fails(self):
+        link = self.link(silent=10 ** 6)
+        with mock.patch.object(bt.time, "sleep", lambda s: None):
+            with self.assertRaisesRegex(bt.BtError, "no status for"):
+                link.wait_status(bt.STATUS_LOGGING, True, 0.3)
 
 
 class TagVersion(unittest.TestCase):
@@ -794,15 +1185,18 @@ class TimestampSteps(unittest.TestCase):
                 self.assertEqual((st.dupes, st.gaps, st.missing), want)
 
 
-def sd_file(tmp, n_records, tail=b""):
-    """A Shimmer3R SD file with SD sync on, timestamp-only records, `tail` appended."""
+def sd_file(tmp, n_records, tail=b"", stamps=None, name="000"):
+    """A Shimmer3R SD file with SD sync on, timestamp-only records, `tail` appended.
+    The records are stamped one period (128) apart from 1, or with `stamps`."""
     head = bytearray(sdfile.HEAD_S3R)
     head[0:2] = (128).to_bytes(2, "little")
     head[30:32] = sdfile.HW_SHIMMER3R.to_bytes(2, "big")
     head[sdfile.SDH_TRIAL_CONFIG0] = sdfile.SDH_TIME_SYNC
     head[sdfile.SDH_NUM_ENABLED_CHANNELS] = 0
-    body = bytes(sdfile.SYNC_HEAD) + b"".join((1 + 128 * i).to_bytes(3, "little") for i in range(n_records))
-    p = Path(tmp) / "000"
+    if stamps is None:
+        stamps = [1 + 128 * i for i in range(n_records)]
+    body = bytes(sdfile.SYNC_HEAD) + b"".join(s.to_bytes(3, "little") for s in stamps)
+    p = Path(tmp) / name
     p.write_bytes(bytes(head) + body + tail)
     return p
 
@@ -849,6 +1243,18 @@ class SdFileTrailing(unittest.TestCase):
         self.assertEqual((sc.records, sc.missing, sc.dupes), (10, 0, 0))
         self.assertEqual(sc.joins, [("001", 128)])
 
+    def test_a_record_three_quarters_late_is_jitter_with_no_gap_time(self):
+        import tempfile
+        stamps = [1 + 128 * i for i in range(8)]
+        stamps[3] += 96                                      # 3/4 of the 128-tick period late
+        del stamps[5]                                        # and a real loss: slot 5 skipped
+        with tempfile.TemporaryDirectory() as d:
+            sd_file(d, 0, stamps=stamps)
+            sc = sdfile.check_session(Path(d))
+        self.assertEqual((sc.records, sc.gaps, sc.missing, sc.dupes), (7, 1, 1, 0))
+        self.assertEqual((sc.jitter, sc.max_jitter_ticks), (1, 96))
+        self.assertEqual(sc.gap_times_s, [round(128 * 6 / 32768, 1)])
+
     def test_a_header_claiming_more_channels_than_a_shimmer3r_has_is_refused(self):
         raw = bytearray(sdfile.HEAD_S3R)
         raw[30:32] = sdfile.HW_SHIMMER3R.to_bytes(2, "big")
@@ -857,6 +1263,44 @@ class SdFileTrailing(unittest.TestCase):
         raw[sdfile.SDH_NUM_ENABLED_CHANNELS] = sdfile.S3R_MAX_CHANNELS + 1
         with self.assertRaisesRegex(sdfile.SdFileError, "at most"):
             sdfile.read_header(bytes(raw))
+
+
+class SdFileZeroStamp(unittest.TestCase):
+    # The stamp is the RTC's low 24 bits, so a log whose stamps are multiples of
+    # the divider stamps the sample at each 512 s wrap 00 00 00 (DEV-1361).
+    WRAP = bt.TS_WRAP
+
+    def check(self, stamps):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            return sdfile.check(sd_file(d, 0, stamps=stamps))
+
+    def test_a_zero_at_the_wrap_is_a_sample(self):
+        fc = self.check([self.WRAP - 256, self.WRAP - 128, 0, 128, 256])
+        self.assertEqual((fc.records, fc.zero_ts, fc.missing, fc.dupes, fc.jitter), (5, 0, 0, 0, 0))
+        self.assertEqual(fc.span_ticks, 4 * 128)
+
+    def test_a_zero_mid_range_is_an_unstamped_record(self):
+        # DEV-1023's: an extra record, never stamped, between two real ones.
+        fc = self.check([1000, 1128, 0, 1256, 1384])
+        self.assertEqual((fc.records, fc.zero_ts, fc.missing, fc.dupes), (5, 1, 0, 0))
+
+    def test_a_zero_more_than_a_second_before_the_wrap_is_unstamped(self):
+        fc = self.check([self.WRAP - 32768 - 128, 0, self.WRAP - 32768])
+        self.assertEqual(fc.zero_ts, 1)
+
+    def test_a_first_record_stamped_zero_is_a_sample(self):
+        fc = self.check([0, 128, 256])
+        self.assertEqual((fc.zero_ts, fc.missing, fc.span_ticks), (0, 0, 256))
+
+    def test_a_zero_at_the_wrap_across_a_file_split_is_a_sample(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            sd_file(d, 0, stamps=[self.WRAP - 256, self.WRAP - 128], name="000")
+            sd_file(d, 0, stamps=[0, 128], name="001")
+            sc = sdfile.check_session(Path(d))
+        self.assertEqual((sc.records, sc.zero_ts, sc.missing, sc.dupes), (4, 0, 0, 0))
+        self.assertEqual(sc.joins, [("001", 128)])
 
 
 class BuildInfoBinding(unittest.TestCase):
@@ -945,6 +1389,54 @@ class DockOpenRetries(unittest.TestCase):
         self.assertEqual(len(made), 2)
         self.assertTrue(made[0].closed, "the first link was left open")
         self.assertIs(link, made[1])
+
+
+class DockReplyTimeout(unittest.TestCase):
+    """read_reply reconfigures the port only for a timeout it is asked to change.
+    pyserial reconfigures at every assignment, which on the Shimmer3R's CDC port
+    sends the unit control requests, and that call was the one aborted with
+    WinError 995 inside a host service stall (DEV-1368)."""
+
+    class Port:
+        def __init__(self, reply=b""):
+            self._timeout, self.assigned, self.reply = 1.0, [], bytearray(reply)
+
+        @property
+        def timeout(self):
+            return self._timeout
+
+        @timeout.setter
+        def timeout(self, t):
+            self.assigned.append(t)
+            self._timeout = t
+
+        def read(self, n):
+            out = bytes(self.reply[:n])
+            del self.reply[:n]
+            return out
+
+    def link(self, reply=b""):
+        d = dock.DockLink.__new__(dock.DockLink)
+        d.ser = self.Port(reply)
+        return d
+
+    def test_the_port_keeps_the_timeout_it_has(self):
+        for t in (None, 1.0):
+            with self.subTest(timeout_s=t):
+                d = self.link()
+                self.assertIsNone(d.read_reply(t))
+                self.assertEqual(d.ser.assigned, [])
+
+    def test_a_different_timeout_is_set_and_put_back(self):
+        d = self.link()
+        self.assertIsNone(d.read_reply(5.0))
+        self.assertEqual(d.ser.assigned, [5.0, 1.0])
+
+    def test_a_reply_is_read_without_touching_the_port(self):
+        ack = bytes([dock.START, dock.ACK])
+        d = self.link(ack + dock.crc16(ack).to_bytes(2, "little"))
+        self.assertEqual(d.read_reply().code, dock.ACK)
+        self.assertEqual(d.ser.assigned, [])
 
 
 def rate_packets(counters) -> bytes:
@@ -1282,14 +1774,76 @@ class ThroughputByRadio(unittest.TestCase):
         self.assertEqual(len(short), 1)
 
     def test_the_module_version_must_match_the_named_build(self):
-        self.assertIsNone(throughput.radio_mismatch("IF820 v1.4.18.18 test build", "1.4.18.18"))
+        self.assertEqual(throughput.radio_check("IF820 v1.4.18.18 test build", "1.4.18.18"), (None, None))
         # What the Shimmer3R dock reports, zero-padded.
         reported = "CYW20820 app=v01.04.18.18, stack=0x00000000, protocol=0x0104, hardware=0xf1"
-        self.assertIsNone(throughput.radio_mismatch("IF820 v1.4.18.18", reported))
-        self.assertIn("update its radio", throughput.radio_mismatch("IF820 v1.4.16.16", reported))
-        self.assertIn("update its radio", throughput.radio_mismatch("IF820 v1.4.16.16", "v1.4.18.18"))
-        self.assertIsNone(throughput.radio_mismatch(None, "1.4.18.18"))
-        self.assertIsNone(throughput.radio_mismatch("IF820 v1.4.16.16", "unreadable"))
+        self.assertEqual(throughput.radio_check("IF820 v1.4.18.18", reported), (None, None))
+        self.assertIn("update its radio", throughput.radio_check("IF820 v1.4.16.16", reported)[0])
+        self.assertIn("update its radio", throughput.radio_check("IF820 v1.4.16.16", "v1.4.18.18")[0])
+        self.assertEqual(throughput.radio_check(None, "1.4.18.18"), (None, None))
+        self.assertEqual(throughput.radio_check("IF820 v1.4.16.16", "unreadable"), (None, None))
+
+
+class RadioBuild(unittest.TestCase):
+    """The module build a radio key names, against the build= the Shimmer3R reports from v1.01.027."""
+
+    # What the dock reported on 20 Nov 2026 (COMP_BLUETOOTH / PROP_BT_VER, v1.01.027).
+    TEST_254 = "CYW20820 app=v01.04.18.18, stack=0x00000000, protocol=0x0104, hardware=0xf1, build=test_254"
+    TEST_251 = "CYW20820 app=v01.04.18.18, stack=0x00000000, protocol=0x0104, hardware=0xf1, build=test_251"
+    V1_4_16_16 = "CYW20820 app=v01.04.16.16, stack=0x00000000, protocol=0x0104, hardware=0xf1"
+    # A v1.4.18.18 module behind firmware older than v1.01.027, or the public release.
+    V1_4_18_18 = "CYW20820 app=v01.04.18.18, stack=0x00000000, protocol=0x0104, hardware=0xf1"
+
+    def test_the_reported_build_is_the_value_after_build_equals(self):
+        self.assertEqual(throughput.reported_build(self.TEST_254), "test_254")
+        self.assertEqual(throughput.reported_build(self.TEST_251), "test_251")
+        self.assertIsNone(throughput.reported_build(self.V1_4_16_16))
+        self.assertIsNone(throughput.reported_build("Ver 6.15 04/26/2013\n\r(c) Roving Networks"))
+        self.assertIsNone(throughput.reported_build(None))
+
+    def test_a_key_names_a_build_with_one_word_after_its_version(self):
+        self.assertEqual(throughput.named_build("IF820 v1.4.18.18 test_254"), "test_254")
+        self.assertIsNone(throughput.named_build("IF820 v1.4.16.16"))
+        self.assertIsNone(throughput.named_build("IF820 v1.4.18.18 test build"))
+        self.assertIsNone(throughput.named_build("IF820"))
+        self.assertIsNone(throughput.named_build(None))
+        self.assertIsNone(throughput.named_build("RN4678 V1.00.5"))
+
+    def test_the_named_build_must_be_the_reported_one(self):
+        self.assertEqual(throughput.radio_check("IF820 v1.4.18.18 test_254", self.TEST_254), (None, None))
+        self.assertEqual(throughput.radio_check("IF820 v1.4.18.18 TEST_254", self.TEST_254), (None, None))
+        self.assertEqual(throughput.radio_check("IF820 v1.4.18.18 test_251", self.TEST_251), (None, None))
+        for named, reported in (("IF820 v1.4.18.18 test_254", self.TEST_251),
+                                ("IF820 v1.4.18.18 test_251", self.TEST_254)):
+            mismatch, remark = throughput.radio_check(named, reported)
+            self.assertIn("update its radio", mismatch)
+            self.assertIn(f"build={throughput.reported_build(reported)}", mismatch)
+            self.assertIsNone(remark)
+
+    def test_a_production_module_matches_its_key_and_no_test_builds(self):
+        self.assertEqual(throughput.radio_check("IF820 v1.4.16.16", self.V1_4_16_16), (None, None))
+        self.assertIn("update its radio", throughput.radio_check("IF820 v1.4.16.16", self.TEST_254)[0])
+        self.assertIn("update its radio", throughput.radio_check("IF820 v1.4.18.18 test_254", self.V1_4_16_16)[0])
+
+    def test_a_reported_build_the_key_does_not_name_is_remarked_on(self):
+        # 10E0 on 20 Nov 2026: rig.toml said only "IF820", and the module ran test_251.
+        for named in ("IF820", "IF820 v1.4.18.18", "IF820 v1.4.18.18 test build", None):
+            mismatch, remark = throughput.radio_check(named, self.TEST_251)
+            self.assertIsNone(mismatch, named)
+            self.assertIn("build=test_251", remark)
+
+    def test_a_named_build_the_module_does_not_report_is_remarked_on(self):
+        mismatch, remark = throughput.radio_check("IF820 v1.4.18.18 test_254", self.V1_4_18_18)
+        self.assertIsNone(mismatch)
+        self.assertIn("reports no build", remark)
+        # A module that could not be read says nothing either way.
+        self.assertEqual(throughput.radio_check("IF820 v1.4.18.18 test_254", ""), (None, None))
+
+    def test_a_shimmer3_banner_matches_its_key(self):
+        self.assertEqual(throughput.radio_check("RN42 Ver 6.15", "Ver 6.15 04/26/2013\n\r(c) Roving Networks"),
+                         (None, None))
+        self.assertEqual(throughput.radio_check("RN4678 V1.23", "RN4678 V1.23 06/30/2021"), (None, None))
+        self.assertIn("update its radio", throughput.radio_check("RN4678 V1.00.5", "RN4678 V1.23 06/30/2021")[0])
 
 
 class BleBaselineConfig(unittest.TestCase):
@@ -1543,6 +2097,1184 @@ class BleSerialReads(unittest.TestCase):
         self.assertEqual(link.hw, bt.HW_SHIMMER3R)
         self.assertEqual(written[0], bytes([bt.SET_CRC, 0]))
         self.assertIs(link.ser, s)
+
+
+# --- configuration over Bluetooth (DEV-1366) -------------------------------------
+
+class ConfigSpp(FakeSpp):
+    """The configuration side of a unit's Bluetooth command handler: GET/SET_INFOMEM,
+    GET/SET_CALIB_DUMP, the sampling rate and the per-setting commands
+    (BT_COMMUNICATION_PROTOCOL §7.5, §7.6, §7.8)."""
+
+    def __init__(self, dump=b""):
+        super().__init__(1)
+        self.im = bytearray(bytes(range(256)) * 2)
+        self.dump = bytearray(dump)
+        self.settings = {name: 0 for name in bt.SETTINGS}
+        self.divider = 640
+        self.writes = []
+        self.nack_sets = False
+
+    def write(self, data):
+        data = bytes(data)
+        self.writes.append(data)
+        op, args = data[0], data[1:]
+        n, at = (args[0], int.from_bytes(args[1:3], "little")) if len(args) >= 3 else (0, 0)
+        if op == bt.GET_INFOMEM:
+            self.buf += bytes([bt.ACK, bt.INFOMEM_RSP, n]) + self.im[at:at + n]
+        elif op == bt.SET_INFOMEM:
+            if self.nack_sets:
+                self.buf += bytes([bt.NACK])
+                return
+            self.im[at:at + n] = args[3:3 + n]
+            self.buf += bytes([bt.ACK])
+        elif op == bt.GET_CALIB_DUMP:
+            self.buf += bytes([bt.ACK, bt.CALIB_DUMP_RSP, n]) + args[1:3] + bytes(self.dump[at:at + n]).ljust(n, b"\0")
+        elif op == bt.SET_CALIB_DUMP:
+            if at == 0:
+                self.dump = bytearray(1024)
+            self.dump[at:at + n] = args[3:3 + n]
+            self.buf += bytes([bt.ACK])
+        elif op == bt.SET_SAMPLING_RATE:
+            self.divider = int.from_bytes(args[:2], "little")
+            self.buf += bytes([bt.ACK])
+        elif op == bt.SET_SENSORS:
+            self.im[3:6] = args[:3]
+            self.buf += bytes([bt.ACK])
+        elif op == bt.GET_SAMPLING_RATE:
+            self.buf += bytes([bt.ACK, bt.SAMPLING_RATE_RSP]) + self.divider.to_bytes(2, "little")
+        else:
+            for name, (set_op, rsp, get_op) in bt.SETTINGS.items():
+                if op == set_op:
+                    self.settings[name] = args[0]
+                    self.buf += bytes([bt.ACK])
+                elif op == get_op:
+                    self.buf += bytes([bt.ACK, rsp, self.settings[name]])
+
+
+def config_link(dump=b""):
+    link = bt.BtLink.__new__(bt.BtLink)
+    link.hw, link._nstatus, link.crc_mode = bt.HW_SHIMMER3, 1, 0
+    link.ser = ConfigSpp(dump)
+    return link
+
+
+def calib_dump(records):
+    """A calibration dump (CALIBRATION §2): records of (id, range, ts, 21-byte data)."""
+    body = bytes(8) + b"".join(sid.to_bytes(2, "little") + bytes([rng, len(data)]) + ts + data
+                               for sid, rng, ts, data in records)
+    return len(body).to_bytes(2, "little") + body
+
+
+def block(n):
+    return bytes([n]) * s3_config.BLOCK_LEN
+
+
+class BtConfiguration(unittest.TestCase):
+    def test_infomem_is_read_in_128_byte_pages(self):
+        link = config_link()
+        self.assertEqual(link.read_infomem(), bytes(link.ser.im[:384]))
+        self.assertEqual([w[:4] for w in link.ser.writes],
+                         [bytes([bt.GET_INFOMEM, 128, 0, 0]), bytes([bt.GET_INFOMEM, 128, 128, 0]),
+                          bytes([bt.GET_INFOMEM, 128, 0, 1])])
+
+    def test_a_write_goes_up_in_ascending_pages(self):
+        link = config_link()
+        image = bytes(range(128)) * 3
+        link.write_infomem(image)
+        self.assertEqual([(w[0], w[1], int.from_bytes(w[2:4], "little")) for w in link.ser.writes],
+                         [(bt.SET_INFOMEM, 128, 0), (bt.SET_INFOMEM, 128, 128), (bt.SET_INFOMEM, 128, 256)])
+        self.assertEqual(bytes(link.ser.im[:384]), image)
+
+    def test_a_request_outside_the_window_is_refused_before_it_is_sent(self):
+        # The firmware ACKs a read out of bounds with no response (§7.5): a host
+        # waiting for one would hang, so it is never asked.
+        link = config_link()
+        for offset, length in ((500, 20), (0, 0), (-1, 4)):
+            with self.subTest(offset=offset, length=length), self.assertRaises(bt.BtError):
+                link.read_infomem(offset, length)
+        self.assertEqual(link.ser.writes, [])
+
+    def test_a_nacked_write_raises(self):
+        link = config_link()
+        link.ser.nack_sets = True
+        with self.assertRaises(bt.BtError):
+            link.write_infomem(bytes(128))
+
+    def test_the_calibration_dump_is_read_to_its_own_length(self):
+        dump = calib_dump([(30, r, bytes(8), block(r)) for r in range(16)])       # 538 bytes, as a fresh Shimmer3
+        link = config_link(dump)
+        self.assertEqual(len(dump), 538)
+        self.assertEqual(link.read_calib_dump(), dump)
+        self.assertEqual([int.from_bytes(w[2:4], "little") for w in link.ser.writes], [0, 128, 256, 384, 512])
+        self.assertEqual(link.ser.writes[-1][1], 538 - 512)
+
+    def test_a_dump_goes_back_from_offset_0_up(self):
+        dump = calib_dump([(30, r, bytes(8), block(r)) for r in range(5)])
+        link = config_link()
+        link.write_calib_dump(dump)
+        self.assertEqual([int.from_bytes(w[2:4], "little") for w in link.ser.writes], [0, 128])
+        self.assertEqual(bytes(link.ser.dump[:len(dump)]), dump)
+
+    def test_a_blob_whose_length_field_disagrees_is_not_written(self):
+        link = config_link()
+        with self.assertRaises(bt.BtError):
+            link.write_calib_dump(calib_dump([(30, 0, bytes(8), block(0))]) + b"\0")
+        self.assertEqual(link.ser.writes, [])
+
+    def test_each_setting_round_trips_through_its_own_opcodes(self):
+        link = config_link()
+        for i, name in enumerate(bt.SETTINGS):
+            link.set_setting(name, i + 1)
+        self.assertEqual({name: link.get_setting(name) for name in bt.SETTINGS},
+                         {name: i + 1 for i, name in enumerate(bt.SETTINGS)})
+
+    def test_the_sampling_divider_round_trips_and_zero_is_refused(self):
+        link = config_link()
+        link.set_sampling_divider(32)
+        self.assertEqual(link.get_sampling_divider(), 32)
+        with self.assertRaises(bt.BtError):
+            link.set_sampling_divider(0)
+
+
+class S3ConfigFields(unittest.TestCase):
+    def config(self):
+        return s3_config.S3Config(bytes(384))
+
+    def test_the_load_sensors_are_the_throughput_loads_bits(self):
+        cfg = self.config()
+        cfg.set_sensors({"ln_accel", "gyro", "mag", "vbatt", "wr_accel"})
+        self.assertEqual(cfg.sensor_bytes(), throughput.LOAD_SENSORS)
+        self.assertEqual(cfg.enabled(), {"ln_accel", "gyro", "mag", "vbatt", "wr_accel"})
+
+    def test_a_field_leaves_its_neighbours_alone(self):
+        cfg = self.config()
+        cfg.put("mag_range", 1)
+        cfg.put("mag_rate", 7)
+        cfg.put("gyro_range", 3)
+        self.assertEqual(cfg.b[8], (1 << 5) | (7 << 2) | 3)
+        cfg.put("mag_rate", 0)
+        self.assertEqual((cfg.get("mag_range"), cfg.get("gyro_range")), (1, 3))
+
+    def test_51p2hz_derives_the_firmwares_own_defaults(self):
+        # ShimConfig_setDefaultConfig: LSM303 100 Hz, MPU9x50 divider 0x9B.
+        codes = s3_config.odr_codes(51.2)
+        self.assertEqual((codes["wr_accel_rate"], codes["gyro_rate"]), (5, 0x9B))
+
+    def test_each_odr_covers_the_rate_on_every_part(self):
+        for rate in (51.2, 102.4, 128, 256, 512, 1024):
+            with self.subTest(rate=rate):
+                codes = s3_config.odr_codes(rate)
+                dlhc, ah = next((d, a) for c, d, a in s3_config.WR_ACCEL_CODES if c == codes["wr_accel_rate"])
+                self.assertGreaterEqual(min(dlhc, ah), rate)
+                div = codes["gyro_rate"]
+                self.assertGreaterEqual(8000 / (1 + div), rate)
+                self.assertLess(8000 / (2 + div), rate, "the largest divider that covers it")
+                self.assertEqual(codes["wr_accel_lp_mode"], 0)
+
+    def test_the_mag_goes_fast_above_75hz_but_not_through_its_command(self):
+        self.assertEqual(s3_config.odr_codes(51.2)["mag_rate"], s3_config.MAG_SLOW)
+        self.assertEqual(s3_config.odr_codes(128)["mag_rate"], s3_config.MAG_FAST)
+        self.assertEqual(s3_config.odr_codes(128, via_commands=True)["mag_rate"], s3_config.MAG_SLOW)
+
+    def test_channels_follow_the_firmwares_order(self):
+        full = {"ln_accel", "gyro", "mag", "vbatt", "wr_accel", "alt_accel", "alt_mag", "pressure"}
+        self.assertEqual(s3_config.expected_channels(full, dlhc=False),
+                         [0x00, 0x01, 0x02, 0x03, 0x0A, 0x0B, 0x0C, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+                          0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B])
+        self.assertEqual(s3_config.expected_channels({"mag"}, dlhc=True), [0x07, 0x09, 0x08])
+
+    def test_packet_bytes(self):
+        full = {"ln_accel", "gyro", "mag", "vbatt", "wr_accel", "alt_accel", "alt_mag", "pressure"}
+        self.assertEqual(s3_config.packet_bytes(full), 47)
+        self.assertEqual(s3_config.packet_bytes(full, crc=2), 49)
+        self.assertEqual(s3_config.packet_bytes({"ln_accel"}), 10)
+
+    def dump(self):
+        stamped = (12345).to_bytes(8, "little")
+        return calib_dump([(2, 0, stamped, block(1))]
+                          + [(30, r, stamped if r == 1 else bytes(8), block(30 + r)) for r in range(4)]
+                          + [(31, r, bytes(8), block(40 + r)) for r in range(4)])
+
+    def test_the_dumps_block_for_each_range_goes_into_infomem(self):
+        cfg = self.config()
+        cfg.put("gyro_range", 1)
+        cfg.put("wr_accel_range", 2)
+        missing = cfg.with_calibration(s3_config.calib_records(self.dump()))
+        self.assertEqual(bytes(cfg.b[34:55]), block(1))
+        self.assertEqual(bytes(cfg.b[55:76]), block(31))
+        self.assertEqual(bytes(cfg.b[97:118]), block(42))
+        # No mag record at all: zeros, what GET_ALL_CALIBRATION reports (CALIBRATION §8.2).
+        self.assertEqual(missing, ["mag"])
+        self.assertEqual(bytes(cfg.b[76:97]), bytes(21))
+
+    def test_a_zero_timestamp_is_a_default_seed(self):
+        cfg = self.config()
+        records = s3_config.calib_records(self.dump())
+        cfg.put("gyro_range", 1)
+        self.assertEqual(cfg.default_calibrations(records), {"wr_accel", "mag"})
+        cfg.put("gyro_range", 2)
+        self.assertEqual(cfg.default_calibrations(records), {"gyro", "wr_accel", "mag"})
+
+
+try:
+    import tomllib as _toml
+except ModuleNotFoundError:
+    try:
+        import tomli as _toml
+    except ModuleNotFoundError:
+        _toml = None
+
+# The slowest shipped radio's saturated stream on the bench: RN42 v4.77, 517.9
+# samples/s of the 30-byte load (hil/rig-shim-lap-023.toml in bench-tools).
+SLOWEST_RADIO_B_PER_S = 517.9 * 30
+S3_LINK_FIT = 0.75              # test_s3_release.LINK_FIT
+
+
+@unittest.skipIf(_toml is None, "needs tomllib (3.11+) or tomli")
+class S3ReleaseMatrix(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with open(HERE / "matrix" / "s3_release.toml", "rb") as f:
+            cls.m = _toml.load(f)
+        cls.sets = {k: set(v) for k, v in cls.m["sets"].items()}
+        cls.rows = cls.m["row"]
+
+    def test_it_is_marked_for_shimmer3(self):
+        # So HIL_MATRIX and render.py --matrix tell it from the Shimmer3R matrix.
+        self.assertEqual(self.m["platform"], "shimmer3")
+
+    def test_rows_are_well_formed(self):
+        ids = [r["id"] for r in self.rows]
+        self.assertEqual(len(ids), len(set(ids)))
+        for s in self.sets.values():
+            self.assertLessEqual(s, s3_config.STREAMABLE)
+        for r in self.rows:
+            with self.subTest(row=r["id"]):
+                self.assertIn(r["sensors"], self.sets)
+                self.assertIn(r["configure"], ("infomem", "commands"))
+                self.assertIn(r["crc"], (0, 1, 2))
+                for f in ("gyro_range", "wr_accel_range", "alt_accel_range"):
+                    self.assertIn(r[f], range(4))
+
+    def test_every_pair_is_covered(self):
+        rows = self.rows
+        self.assertEqual({(r["configure"], r["crc"]) for r in rows},
+                         {(c, k) for c in ("infomem", "commands") for k in (0, 1, 2)})
+        for key in ("rate_hz", "sensors"):
+            for v in {r[key] for r in rows}:
+                with self.subTest(**{key: v}):
+                    self.assertEqual({r["configure"] for r in rows if r[key] == v}, {"infomem", "commands"})
+
+    def test_every_range_code_runs_with_its_sensor_on(self):
+        for field, sensor in (("gyro_range", "gyro"), ("wr_accel_range", "wr_accel"),
+                              ("alt_accel_range", "alt_accel")):
+            with self.subTest(field=field):
+                self.assertEqual({r[field] for r in self.rows if sensor in self.sets[r["sensors"]]}, set(range(4)))
+
+    def test_every_row_fits_the_slowest_radio(self):
+        for r in self.rows:
+            with self.subTest(row=r["id"]):
+                need = r["rate_hz"] * s3_config.packet_bytes(self.sets[r["sensors"]], r["crc"])
+                self.assertLessEqual(need, S3_LINK_FIT * SLOWEST_RADIO_B_PER_S)
+
+    def test_1024hz_rows_keep_to_the_mcus_adc(self):
+        # 13 channels at 1024 Hz deliver about 950 Hz with no radio involved (DEV-1308).
+        for r in self.rows:
+            if r["rate_hz"] >= 1024:
+                with self.subTest(row=r["id"]):
+                    self.assertLessEqual(self.sets[r["sensors"]], {"ln_accel", "vbatt"})
+
+
+def _release_module():
+    """tests/test_s3_release.py, which imports pytest; None without it."""
+    import importlib.util
+    if "_s3_release" in sys.modules:
+        return sys.modules["_s3_release"]
+    if importlib.util.find_spec("pytest") is None or _toml is None:
+        return None
+    spec = importlib.util.spec_from_file_location("_s3_release", HERE / "tests" / "test_s3_release.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod                     # its dataclass looks itself up there
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("HIL_MATRIX", None)
+        spec.loader.exec_module(mod)
+    return mod
+
+
+@unittest.skipIf(_release_module() is None, "needs pytest and a TOML reader")
+class S3ReleaseConfigure(unittest.TestCase):
+    """What test_s3_release writes over Bluetooth, and how it reads the result back."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rel = _release_module()
+        cls.row = next(r for r in cls.rel.ROWS if r["id"] == "imu_wr_128hz")
+
+    def base(self):
+        cfg = s3_config.S3Config(bytes(384))
+        cfg.divider = 640
+        cfg.put("gyro_rate", 0x9B)
+        return cfg
+
+    def test_the_meant_image_carries_the_row_and_the_derived_odrs(self):
+        want = self.rel._intended(self.base(), self.row)
+        self.assertEqual(want.divider, 256)
+        self.assertEqual(want.enabled(), self.rel.SETS["imu_wr"])
+        self.assertEqual((want.get("gyro_range"), want.get("wr_accel_range")), (3, 2))
+        codes = s3_config.odr_codes(128, via_commands=True)
+        self.assertEqual({f: want.get(f) for f in codes}, codes)
+
+    def test_commands_send_every_field_and_read_each_back(self):
+        want = self.rel._intended(self.base(), self.row)
+        link = config_link()
+        self.assertEqual(self.rel._by_commands(link, want), [])
+        self.assertEqual(link.ser.divider, 256)
+        self.assertEqual(link.ser.writes[0], bytes([bt.SET_SENSORS]) + want.sensor_bytes())
+        self.assertEqual({k: link.ser.settings[k] for k in link.ser.settings},
+                         {k: want.get(k) for k in bt.SETTINGS})
+
+    def test_a_setting_the_firmware_clamped_is_named(self):
+        want = self.rel._intended(self.base(), self.row)
+        link = config_link()
+        real_write = link.ser.write
+
+        def clamping(data):
+            real_write(data)
+            if data[0] == bt.SETTINGS["mag_rate"][0]:
+                link.ser.settings["mag_rate"] = 6 if data[1] > 6 else data[1]
+        link.ser.write = clamping
+        want.put("mag_rate", 7)
+        self.assertEqual(self.rel._by_commands(link, want), ["GET mag_rate 6, set 7"])
+
+    def test_a_read_back_names_the_fields_that_differ(self):
+        want = self.rel._intended(self.base(), self.row)
+        back = s3_config.S3Config(want.bytes())
+        back.put("gyro_rate", 4)
+        back.b[230] |= 0x01                          # flagWriteCfgToSd: the firmware's own
+        self.assertEqual(self.rel._differences(want, back), ["gyro_rate 4, meant 61"])
+        back.b[9] ^= 0x02                            # GSR range, not a field the row sets
+        self.assertIn("other bytes differ at offsets [9]", self.rel._differences(want, back))
+
+    def open_failing(self, error, base6):
+        """_open_bt against a link that always fails with `error`; returns (failure text, slots reset)."""
+        unit = types.SimpleNamespace(mac="44B7D02FA615", base6_slot=1)
+        resets = []
+
+        def link(*a, **k):
+            raise error
+        with mock.patch.object(self.rel.bt, "spp_port", lambda mac: "COM9"), \
+                mock.patch.object(self.rel.bt, "BtLink", link), \
+                mock.patch.object(self.rel, "reset_slot", lambda b, slot: resets.append(slot)), \
+                mock.patch.object(self.rel.time, "sleep", lambda s: None):
+            with self.assertRaises(self.rel.pytest.fail.Exception) as cm:
+                self.rel._open_bt(unit, base6)
+        return str(cm.exception), resets
+
+    def test_a_unit_silent_over_bluetooth_is_reset_through_its_slot(self):
+        # Seen 29 Oct 2026: RN4678 V1.23 took the link and answered nothing until reset (DEV-1136).
+        text, resets = self.open_failing(bt.BtError("timed out: wanted 1 bytes, got 0"), base6=object())
+        self.assertEqual(resets, [1])
+        self.assertIn("slot 1 reset", text)
+
+    def test_a_link_that_never_opens_resets_nothing(self):
+        # A page that fails is not known to be the unit's: Windows, the radio's pairing, range.
+        text, resets = self.open_failing(OSError(22, "The semaphore timeout period has expired."), base6=object())
+        self.assertEqual(resets, [])
+        self.assertIn("no Bluetooth connection", text)
+
+    def test_without_the_base6_nothing_is_reset(self):
+        _, resets = self.open_failing(bt.BtError("timed out"), base6=None)
+        self.assertEqual(resets, [])
+
+
+def _can_collect():
+    # Not find_spec("serial"): where pyserial is missing, the stand-in above is
+    # in sys.modules with no __spec__, and find_spec raises ValueError for it.
+    import importlib.util
+    return (HAVE_PYSERIAL and all(importlib.util.find_spec(m) for m in ("pytest", "numpy"))
+            and _toml is not None)
+
+
+@unittest.skipUnless(_can_collect(), "needs pytest, pyserial, numpy and a TOML reader")
+class ReleaseTierPicksThePlatform(unittest.TestCase):
+    """run_rc.py --tier release runs `pytest -m release` with the candidate's
+    build-info: a Shimmer3 candidate must get the Shimmer3 matrix, and only it."""
+
+    RIG = ('bench = "b"\n[base6]\nserial = "X"\n'
+           '[[unit]]\nname = "s3"\nplatform = "shimmer3"\nmac = "000666000001"\nbase6_slot = 1\n'
+           '[[unit]]\nname = "s3r"\nplatform = "shimmer3r"\nmac = "000666000002"\nusb_serial = "ABC"\n')
+
+    def collect(self, platform):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            rig, info = Path(d) / "rig.toml", Path(d) / "build-info.json"
+            rig.write_text(self.RIG, encoding="utf-8")
+            info.write_text(json.dumps({"platform": platform, "commit": "0" * 40, "firmware_version": "1.01.009"}),
+                            encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if k not in ("HIL_MATRIX", "HIL_RIG")}
+            p = subprocess.run([sys.executable, "-m", "pytest", str(HERE / "tests"), "--collect-only", "-q",
+                                "-m", "release", "--rig", str(rig), "--candidate", str(info),
+                                "-p", "no:cacheprovider"],
+                               capture_output=True, text=True, env=env, cwd=d)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return p.stdout
+
+    def test_a_shimmer3_candidate_gets_the_shimmer3_matrix(self):
+        out = self.collect("shimmer3")
+        self.assertIn("test_s3_release.py::test_row[s3-imu_51p2hz]", out)
+        self.assertNotIn("test_s3r_release.py", out)
+
+    def test_a_shimmer3r_candidate_gets_its_own(self):
+        out = self.collect("shimmer3r")
+        self.assertIn("test_s3r_release.py::test_row[", out)
+        self.assertNotIn("test_s3_release.py", out)
+
+
+def _crc(frame: bytes, n: int) -> bytes:
+    c = dock.crc16(frame)
+    return bytes([c & 0xFF, c >> 8])[:n]
+
+
+class InStreamReplies(unittest.TestCase):
+    """A battery read answered mid-stream is ACK 0x8A 0x94 and three bytes. It
+    frames as a reply between two packets, not as stray bytes, and its place
+    in the stream is kept (st.instream) so a lost sample can be laid at its door."""
+
+    CHANNELS = [0x00, 0x01, 0x02]               # LN accel: 10-byte packets
+    DIVIDER = 128
+
+    class Spp(FakeSpp):
+        def __init__(self, stream, crc):
+            super().__init__(1)
+            self.stream, self.crc = stream, crc
+
+        def write(self, data):
+            ack = bytes([bt.ACK])
+            if data in (bytes([bt.START_STREAMING]), bytes([bt.STOP_STREAMING])):
+                self.buf += ack + _crc(ack, self.crc)
+                if data == bytes([bt.START_STREAMING]):
+                    self.buf += self.stream
+
+    def run_stream(self, reply: bytes, crc: int = 0, skip_after_reply: bool = False):
+        pkts = []
+        for i in range(10):
+            if skip_after_reply and i >= 5:
+                i += 1
+            body = bytes([0]) + (1000 + self.DIVIDER * i).to_bytes(3, "little") + bytes(6)
+            pkts.append(body + _crc(body, crc))
+        frame = reply + _crc(reply, crc) if reply else b""
+        link = bt.BtLink.__new__(bt.BtLink)
+        link.hw, link._nstatus, link.crc_mode = bt.HW_SHIMMER3, 1, crc
+        link.ser = self.Spp(b"".join(pkts[:5]) + frame + b"".join(pkts[5:]), crc)
+        link.ser.timeout = 0.0
+        return link.stream(0.0, bt.Inquiry(self.DIVIDER, self.CHANNELS, 0, b""), keep=True)
+
+    VBATT = bytes([bt.ACK, bt.INSTREAM, bt.VBATT_RSP, 0x10, 0x0A, 0x00])
+    STATUS = bytes([bt.ACK, bt.INSTREAM, bt.STATUS_RSP, 0x20])
+
+    def test_a_battery_reply_frames_between_packets(self):
+        for crc in (0, 1, 2):
+            st = self.run_stream(self.VBATT, crc)
+            self.assertEqual((st.packets, st.resyncs, st.crc_errors), (10, 0, 0), f"CRC mode {crc}")
+            self.assertEqual(st.instream, [(bt.VBATT_RSP, 5)])
+            self.assertEqual((st.status_pushes, st.pushed), (0, []), "a battery reply is not a status frame")
+
+    def test_a_status_frame_is_still_a_status_frame(self):
+        st = self.run_stream(self.STATUS, 1)
+        self.assertEqual((st.packets, st.resyncs, st.status_pushes, st.pushed), (10, 0, 1, [0x20]))
+        self.assertEqual(st.instream, [(bt.STATUS_RSP, 5)])
+
+    def test_the_sample_skipped_at_a_reply_is_laid_at_its_door(self):
+        st = self.run_stream(self.VBATT, 0, skip_after_reply=True)
+        gaps = bt.gap_positions(st.ts, self.DIVIDER)
+        self.assertEqual(gaps, [(5, 1)])
+        mod = _fleet_module()
+        if mod is None:
+            self.skipTest("needs pytest")
+        lost = mod.losses_by_reply(gaps, st.instream)
+        self.assertEqual(lost, {bt.VBATT_RSP: 1, bt.STATUS_RSP: 0, None: 0})
+
+    def test_a_gap_away_from_any_reply_is_elsewhere(self):
+        mod = _fleet_module()
+        if mod is None:
+            self.skipTest("needs pytest")
+        self.assertEqual(mod.losses_by_reply([(40, 2)], [(bt.VBATT_RSP, 5), (bt.STATUS_RSP, 20)]),
+                         {bt.VBATT_RSP: 0, bt.STATUS_RSP: 0, None: 2})
+
+
+class GapPositions(unittest.TestCase):
+    def test_a_late_stamp_is_not_a_gap(self):
+        ts = [0, 32, 64 + 20, 96, 128]
+        self.assertEqual(bt.gap_positions(ts, 32), [])
+
+    def test_a_skipped_slot_is_found_at_the_packet_after_it(self):
+        ts = [0, 32, 64, 128, 160, 288]
+        self.assertEqual(bt.gap_positions(ts, 32), [(3, 1), (5, 3)])
+
+    def test_a_stamp_three_quarters_late_is_not_a_gap(self):
+        # 4096 Hz: 22 is the slot of 16, 6 ticks late, as the stamp at 24 shows.
+        self.assertEqual(bt.gap_positions([0, 8, 22, 24, 32], 8), [])
+        self.assertEqual(bt.gap_positions([0, 8, 24, 32, 46, 48], 8), [(2, 1)])
+
+
+class DockArgLengths(unittest.TestCase):
+    """dock_protocol.arg_lengths: which frames it sends, and how it judges the replies."""
+
+    class Link:
+        """Answers as firmware with the DEV-1279 check does, or with data to everything."""
+
+        def __init__(self, checks):
+            self.checks, self.sent = checks, []
+
+        def exchange(self, raw, timeout_s=None):
+            self.sent.append(raw)
+            pyshimmer_card_id = (raw[3], raw[4], raw[2]) == (dock.COMP_DAUGHTER_CARD, dock.PROP_CARD_ID, 5)
+            if self.checks and not pyshimmer_card_id:
+                return dock.Reply(dock.BAD_ARG)
+            return dock.Reply(dock.CMD_RSP, raw[3], raw[4], b"\x00")
+
+        def request(self, cmd, comp, prop, data=b""):
+            return dock.Reply(dock.CMD_RSP, comp, prop, bytes(7))
+
+    def walk(self, checks):
+        from rig import dock_protocol
+        w = dock_protocol.Walk(self.Link(checks), dock_protocol.S3)
+        dock_protocol.arg_lengths(w)
+        return w
+
+    def test_each_variable_length_get_is_sent_short_and_long(self):
+        w = self.walk(checks=True)
+        lens = [(f[2], f[3], f[4]) for f in w.link.sent]
+        self.assertEqual(lens, [(2, dock.COMP_SHIMMER, dock.PROP_INFOMEM), (4, dock.COMP_SHIMMER, dock.PROP_INFOMEM),
+                                (6, dock.COMP_SHIMMER, dock.PROP_INFOMEM),
+                                (2, dock.COMP_DAUGHTER_CARD, dock.PROP_CARD_ID),
+                                (3, dock.COMP_DAUGHTER_CARD, dock.PROP_CARD_ID),
+                                (6, dock.COMP_DAUGHTER_CARD, dock.PROP_CARD_ID),
+                                (2, dock.COMP_DAUGHTER_CARD, dock.PROP_CARD_MEM),
+                                (4, dock.COMP_DAUGHTER_CARD, dock.PROP_CARD_MEM),
+                                (6, dock.COMP_DAUGHTER_CARD, dock.PROP_CARD_MEM),
+                                (5, dock.COMP_DAUGHTER_CARD, dock.PROP_CARD_ID)])
+        self.assertTrue(all(f[1] == dock.CMD_GET for f in w.link.sent), "only GETs: a short SET writes stale bytes")
+        self.assertEqual(w.failures, [])
+
+    def test_pyshimmer_s_card_id_read_is_sent_as_pyshimmer_sends_it(self):
+        w = self.walk(checks=True)
+        self.assertEqual(w.link.sent[-1][:8], b"\x24\x03\x05\x03\x02\x00\x00\x00")
+
+    def test_an_answer_with_data_is_a_failure(self):
+        w = self.walk(checks=False)
+        self.assertEqual(len(w.failures), 9)
+        self.assertIn("GET INFOMEM with no arguments (LEN 2): RSP, expected BAD_ARG", w.failures[0])
+
+
+def _fleet_module():
+    """tests/test_s3_fleet.py, which imports pytest; None without it."""
+    import importlib.util
+    if "_s3_fleet" in sys.modules:
+        return sys.modules["_s3_fleet"]
+    if importlib.util.find_spec("pytest") is None:
+        return None
+    spec = importlib.util.spec_from_file_location("_s3_fleet", HERE / "tests" / "test_s3_fleet.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@unittest.skipIf(_fleet_module() is None, "needs pytest")
+class S3FleetSeeds(unittest.TestCase):
+    """fleet.mag_seeds and fleet.wr_accel_seeds: which part they assume, and
+    what they make of the record in use."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fleet = _fleet_module()
+
+    def cfg(self, mag_range):
+        c = s3_config.S3Config(bytes(384))
+        c.put("mag_range", mag_range)
+        return c
+
+    def test_the_inquiry_s_mag_order_names_the_part(self):
+        part = self.fleet.lsm303_part
+        self.assertEqual(part(self.cfg(0), [0x00, 0x07, 0x09, 0x08])[::2], ("LSM303DLHC", True))
+        self.assertEqual(part(self.cfg(0), [0x07, 0x08, 0x09])[::2], ("LSM303AH", True))
+
+    def test_without_the_mag_only_a_range_other_than_0_is_proof(self):
+        part = self.fleet.lsm303_part
+        self.assertEqual(part(self.cfg(1), [0x00, 0x01, 0x02])[::2], ("LSM303DLHC", True))
+        self.assertEqual(part(self.cfg(0), [0x00, 0x01, 0x02])[::2], ("LSM303AH", False))
+
+    class Link:
+        def __init__(self, infomem, dump):
+            self.infomem, self.dump = infomem, dump
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read_infomem(self):
+            return self.infomem
+
+        def read_calib_dump(self):
+            return self.dump
+
+    def mag_dump(self, range0: bytes, range0_ts: bytes = bytes(8)) -> bytes:
+        import struct
+        body = b"".join(struct.pack("<HBB", 32, r, 21) + (range0_ts if r == 0 else bytes(8))
+                        + (range0 if r == 0 else self.fleet.mag_seed_block(r)) for r in range(8))
+        return (len(body) + 8).to_bytes(2, "little") + bytes(8) + body
+
+    def run_mag_seeds(self, range0: bytes, range0_ts: bytes = bytes(8)):
+        notes = []
+        link = self.Link(self.cfg(0).bytes(), self.mag_dump(range0, range0_ts))
+        with mock.patch.object(self.fleet, "open_bt", lambda unit: link):
+            self.fleet.test_mag_seeds(None, None, notes.append)
+        return notes
+
+    def test_range_0_in_use_may_not_be_the_old_default(self):
+        with self.assertRaises(AssertionError) as cm:
+            self.run_mag_seeds(self.fleet.OLD_MAG_RANGE0)
+        self.assertIn("range 0, in use, still holds the default", str(cm.exception))
+
+    def test_a_timestamp_does_not_excuse_the_old_default(self):
+        with self.assertRaises(AssertionError) as cm:
+            self.run_mag_seeds(self.fleet.OLD_MAG_RANGE0, bytes([0x11] * 8))
+        self.assertIn("range 0, in use, still holds the default", str(cm.exception))
+
+    def test_range_0_in_use_may_be_anyone_s_block(self):
+        self.assertIn("0 (in use: not the old default)", self.run_mag_seeds(self.fleet.mag_seed_block(0))[0])
+        self.run_mag_seeds(bytes(range(21)))
+
+
+class S3FlashFake:
+    """flash_slot against a faked Base6, BSL and dock, for the tests below."""
+
+    OLD = bytes([0x11] * 217 + [0x25, 0x01] + [0x22] * 13 + [0xFF, 0xFF] + [0x33] * 150)
+
+    def flash(self, firmware, clock=lambda ticks: ticks):
+        """flash_slot with the Base6, BSL and dock faked. `firmware(written)` is
+        what the new firmware makes of the restore write; `clock(set_ticks)` is
+        what the unit's clock reads after a set, or raises. The dock calls, in
+        order, are in self.calls."""
+        stored = {"im": self.OLD, "ticks": 0}
+        self.calls = calls = []
+
+        class Dock:
+            def version(self):
+                return types.SimpleNamespace(text="1.01.010")
+
+            def mac(self):
+                return "000666AABBCC"
+
+            def read_infomem(self):
+                calls.append("read_infomem")
+                return stored["im"]
+
+            def write_infomem(self, im):
+                calls.append("write_infomem")
+                stored["im"] = firmware(bytes(im))
+
+            def set_rwc(self, ticks):
+                calls.append("set_rwc")
+                stored["ticks"] = clock(ticks)
+
+            def current_ticks(self):
+                return stored["ticks"]
+
+        @contextmanager
+        def open_when_ready(port, **kw):
+            yield Dock()
+
+        b6 = types.SimpleNamespace(select=lambda s: None, uart_port="COM1", bsl_port="COM2",
+                                   shimmer_bsl_lines=lambda on: None)
+        lines = []
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(s3_flash.dock, "open_when_ready", open_when_ready), \
+                mock.patch.object(s3_flash.msp430_bsl, "program", lambda port, image, log=print: {"bytes": 1, "seconds": 1}), \
+                mock.patch.object(s3_flash.time, "sleep", lambda s: None):
+            res = s3_flash.flash_slot(b6, 1, Path("img.txt"), Path(tmp), log=lines.append)
+            self.assertEqual(Path(res["backup"]).read_bytes(), self.OLD, "the backup is what was read")
+        return res, lines
+
+    @staticmethod
+    def setting(im, offset, value):
+        b = bytearray(im)
+        b[offset] = value
+        return bytes(b)
+
+
+class S3FlashRestoreCheck(S3FlashFake, unittest.TestCase):
+    """DEV-1511: flash_slot writes the saved InfoMem back after the flash. Firmware
+    newer than v1.01.009 corrects bytes 232 and 233 (and the two bits that follow
+    byte 232) on that write, which is not a failed restore."""
+
+    def test_the_audio_mode_correction_is_reported_not_raised(self):
+        # 67A0, 18 Nov 2026: v1.01.009 -> main, byte 233 0xFF read back as 0x00
+        res, lines = self.flash(lambda im: self.setting(im, 233, 0x00))
+        self.assertEqual(res["corrected"], [{"offset": 233, "written": 0xFF, "read_back": 0x00}])
+        self.assertIn("corrected InfoMem byte 233 0xff -> 0x00", "\n".join(lines))
+        self.assertIn("InfoMem restored", lines[-2])
+
+    def test_the_button_mode_and_the_bits_that_follow_it(self):
+        def firmware(im):
+            im = self.setting(im, 232, 0x02)
+            im = self.setting(im, 217, im[217] ^ 0x20)   # userButtonEnable
+            return self.setting(im, 218, im[218] | 0x80)  # singleTouchStart
+        res, _ = self.flash(firmware)
+        self.assertEqual([c["offset"] for c in res["corrected"]], [217, 218, 232])
+
+    def test_a_clean_restore_reports_nothing(self):
+        res, _ = self.flash(lambda im: im)
+        self.assertEqual(res["corrected"], [])
+
+    def test_the_firmware_s_own_write_flag_is_neither_a_difference_nor_a_correction(self):
+        res, _ = self.flash(lambda im: self.setting(im, 230, im[230] | 0x01))
+        self.assertEqual(res["corrected"], [])
+
+    def test_any_other_byte_still_fails_the_restore(self):
+        with self.assertRaisesRegex(s3_flash.S3FlashError, r"differs at offsets \[0\]"):
+            self.flash(lambda im: self.setting(im, 0, 0x00))
+
+    def test_another_bit_of_a_corrected_byte_still_fails_it(self):
+        # byte 217 bit 2 is syncEnable, which no newer rule changes
+        with self.assertRaisesRegex(s3_flash.S3FlashError, r"differs at offsets \[217\]"):
+            self.flash(lambda im: self.setting(im, 217, im[217] ^ 0x04))
+
+    def test_a_correction_beside_a_real_difference_still_fails(self):
+        with self.assertRaisesRegex(s3_flash.S3FlashError, r"differs at offsets \[5\]"):
+            self.flash(lambda im: self.setting(self.setting(im, 233, 0x00), 5, 0x00))
+
+
+class S3FlashSetsTheClock(S3FlashFake, unittest.TestCase):
+    """The flash resets the MCU, which clears a Shimmer3's real-world clock, and
+    nothing else on the bench sets it again. flash_slot sets it to the PC's time
+    once InfoMem is back."""
+
+    def test_the_clock_is_set_to_the_pc_s_time_after_the_infomem_check(self):
+        t0 = time.time()
+        res, lines = self.flash(lambda im: im)
+        # A dock clock set clears rtcSetByBt (byte 217 bit 7), so it must come
+        # after the read-back the restore check judges.
+        self.assertEqual(self.calls, ["read_infomem", "write_infomem", "read_infomem", "set_rwc"])
+        self.assertIsNone(res["clock_problem"])
+        self.assertLess(abs(res["clock_offset_s"]), 1.0)
+        self.assertGreaterEqual(res["clock_offset_s"] + time.time(), t0 - 1.0)
+        self.assertIn("clock set to the PC's time", lines[-1])
+
+    def test_a_clock_that_does_not_take_is_logged_not_raised(self):
+        res, lines = self.flash(lambda im: im, clock=lambda ticks: 0)
+        self.assertIn("from the PC's time just after the set", res["clock_problem"])
+        self.assertIn("clock NOT set", lines[-1])
+        self.assertIn("InfoMem restored", lines[-2])
+
+    def test_a_dock_that_fails_the_set_is_logged_not_raised(self):
+        def clock(ticks):
+            raise s3_flash.dock.DockError("no reply")
+        res, lines = self.flash(lambda im: im, clock=clock)
+        self.assertIsNone(res["clock_offset_s"])
+        self.assertIn("the dock failed: no reply", res["clock_problem"])
+        self.assertIn("clock NOT set", lines[-1])
+
+    def test_a_failed_restore_sets_no_clock(self):
+        with self.assertRaises(s3_flash.S3FlashError):
+            self.flash(lambda im: self.setting(im, 0, 0x00))
+        self.assertNotIn("set_rwc", self.calls)
+
+
+class S3RestorePartOfInfoMem(unittest.TestCase):
+    """fleet.sd_start_midstream and the fleet item before it put back only the
+    sampling divider, InfoMem bytes 0-1. From DEV-1366 (28 Oct 2026) the read-back
+    check masked byte 230 of those two bytes and raised IndexError after the write,
+    so the item never reached its verdict (found on the bench, DEV-1431)."""
+
+    def restore(self, write_takes: bool):
+        stored = bytearray(b"\x40\x00" + bytes(510))
+
+        class Dock:
+            def write_infomem(self, data, offset=0):
+                if write_takes:
+                    stored[offset:offset + len(data)] = data
+
+            def read_infomem(self, offset=0, length=512):
+                return bytes(stored[offset:offset + length])
+
+        @contextmanager
+        def open_when_ready(port, **kw):
+            yield Dock()
+
+        b6 = types.SimpleNamespace(uart_port="COM1")
+        with mock.patch.object(s3_flash.dock, "open_when_ready", open_when_ready), \
+                mock.patch.object(s3_flash.time, "sleep", lambda s: None):
+            seen = s3_flash.restore_infomem(b6, b"\x80\x02", None)
+        return seen, bytes(stored[:2])
+
+    def test_the_divider_alone_is_put_back_and_checked(self):
+        self.assertEqual(self.restore(write_takes=True), ([], b"\x80\x02"))
+
+    def test_a_divider_that_does_not_take_is_still_caught(self):
+        with self.assertRaisesRegex(s3_flash.dock.DockError, "read back differs"):
+            self.restore(write_takes=False)
+
+    def test_masking_leaves_bytes_it_was_not_given(self):
+        self.assertEqual(s3_flash._masked(b"\x80\x02"), b"\x80\x02")
+        self.assertEqual(s3_flash._masked(bytes(230) + b"\x01" + bytes(281))[230], 0)
+
+
+class Base6SlotReplies(unittest.TestCase):
+    """A Base6 slot change answers only once it is done: SDC,0n$ took 1.44-1.47 s
+    on the bench and SDD$ 1.17 s. Read with the 1 s every command had, SDC's
+    answer came back empty and the card read raised "SDC answered ''"
+    (24 Nov 2026, DEV-1533)."""
+
+    class Mux:
+        """Channel B: each command's reply arrives after its delay; readline
+        gives it only if the port's timeout reaches that far. A list of
+        (reply, delay) answers successive sends in turn, its last repeating."""
+
+        def __init__(self, replies):
+            self.replies, self._timeout, self.assigned, self.read_with = replies, base6.REPLY_S, [], []
+            self.pending, self.sent = None, []
+
+        @property
+        def timeout(self):
+            return self._timeout
+
+        @timeout.setter
+        def timeout(self, t):
+            self.assigned.append(t)
+            self._timeout = t
+
+        def reset_input_buffer(self):
+            self.pending = None
+
+        def write(self, data):
+            text = data.decode("ascii")
+            self.sent.append(text)
+            reply = self.replies[text]
+            if isinstance(reply, list):
+                reply = reply.pop(0) if len(reply) > 1 else reply[0]
+            self.pending = reply
+
+        def readline(self):
+            self.read_with.append(self._timeout)
+            reply, delay_s = self.pending
+            return reply if self._timeout >= delay_s else b""
+
+    def dock(self, **replies):
+        b = base6.Base6.__new__(base6.Base6)
+        b.mux, b.selected = self.Mux(replies), None
+        return b
+
+    def test_a_card_switch_answering_after_one_second_is_read(self):
+        b = self.dock(**{"SDC,01$": (b"C,01\r\n", 1.47)})
+        with mock.patch.object(base6.time, "sleep", lambda s: None):
+            b.card_to_pc(1)
+        self.assertEqual(b.mux.read_with, [base6.SLOT_REPLY_S])
+        self.assertEqual(b.mux.timeout, base6.REPLY_S)
+
+    def test_slot_select_and_disconnect_wait_for_their_answers(self):
+        b = self.dock(**{"SDP,02$": (b"P,02\r\n", 0.44), "SDD$": (b"D\r\n", 1.17)})
+        with mock.patch.object(base6.time, "sleep", lambda s: None):
+            b.select(2)
+            b.disconnect()
+        self.assertEqual(b.mux.read_with, [base6.SLOT_REPLY_S, base6.SLOT_REPLY_S])
+        self.assertEqual(b.mux.timeout, base6.REPLY_S)
+
+    def test_other_commands_keep_the_short_timeout_untouched(self):
+        b = self.dock(**{"SDQ$": (b"Q,110010\r\n", 0.23)})
+        self.assertEqual(b.occupied(), [1, 2, 5])
+        self.assertEqual(b.mux.read_with, [base6.REPLY_S])
+        self.assertEqual(b.mux.assigned, [])
+
+
+class Base6Refusals(unittest.TestCase):
+    """From one moment on 24 Nov 2026, and through a power cycle, a Base6
+    answered most slot commands with an instant E, or not at all. Sent again
+    every 2 s, SDC got through within 6 tries and the hand-back within 3
+    (DEV-1533)."""
+
+    E, NONE = (b"E\r\n", 0.01), (b"", 0.0)
+
+    def dock(self, **replies):
+        b = base6.Base6.__new__(base6.Base6)
+        b.mux, b.selected = Base6SlotReplies.Mux(replies), None
+        self.slept = []
+        patcher = mock.patch.object(base6.time, "sleep", self.slept.append)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return b
+
+    def test_a_refused_card_switch_is_sent_again_until_it_takes(self):
+        b = self.dock(**{"SDC,01$": [self.E] * 5 + [(b"C,01\r\n", 1.47)]})
+        b.card_to_pc(1)
+        self.assertEqual(b.mux.sent, ["SDC,01$"] * 6)
+        self.assertEqual(self.slept, [base6.RETRY_S] * 5 + [base6.CARD_CHANGEOVER_S])
+
+    def test_an_unanswered_command_is_sent_again_too(self):
+        b = self.dock(**{"SDP,02$": [self.NONE, (b"P,02\r\n", 0.44)]})
+        b.select(2)
+        self.assertEqual(b.mux.sent, ["SDP,02$"] * 2)
+        self.assertEqual(b.selected, 2)
+
+    def test_a_card_switch_refused_every_time_raises_after_the_last_try(self):
+        b = self.dock(**{"SDC,03$": [self.E]})
+        with self.assertRaisesRegex(base6.RigError, rf"SDC,03\$ answered 'E' after {base6.TRIES} tries"):
+            b.card_to_pc(3)
+        self.assertEqual(len(b.mux.sent), base6.TRIES)
+        self.assertIsNone(b.selected)
+
+    def test_a_select_that_never_takes_raises_and_forgets_the_slot(self):
+        """Left connected to slot 2, the dock UART answered for slot 3 with
+        slot 2's unit (bench, 24 Nov 2026): carrying on would talk to the
+        wrong Shimmer."""
+        b = self.dock(**{"SDP,02$": (b"P,02\r\n", 0.44), "SDP,03$": [self.E]})
+        b.select(2)
+        with self.assertRaisesRegex(base6.RigError, r"SDP,03\$ answered 'E'"):
+            b.select(3)
+        self.assertIsNone(b.selected)
+
+    def test_an_answer_for_another_slot_is_not_taken_for_this_one(self):
+        b = self.dock(**{"SDP,03$": [(b"P,02\r\n", 0.4), (b"P,03\r\n", 0.4)]})
+        b.select(3)
+        self.assertEqual(b.mux.sent, ["SDP,03$"] * 2)
+
+    def test_a_disconnect_refused_every_time_does_not_raise(self):
+        b = self.dock(**{"SDD$": [self.E]})
+        b.selected = 4
+        self.assertFalse(b.disconnect())
+        self.assertEqual(len(b.mux.sent), base6.TRIES)
+        self.assertIsNone(b.selected)
+
+    def test_a_refused_bsl_mask_is_sent_again(self):
+        b = self.dock(**{"SDS,1$": [self.E, (b"S,1\r\n", 0.02)]})
+        b.shimmer_bsl_lines(False)
+        self.assertEqual(b.mux.sent, ["SDS,1$"] * 2)
+
+    def test_a_query_that_goes_unanswered_is_asked_again(self):
+        b = self.dock(**{"SDQ$": [self.NONE, (b"Q,111100\r\n", 0.2)]})
+        self.assertEqual(b.occupied(), [1, 2, 3, 4])
+
+
+# --- the Shimmer3R release matrix's aside items -------------------------------------------
+
+def _s3r_release_module():
+    """tests/test_s3r_release.py, which imports pytest; None without it."""
+    import importlib.util
+    if "_s3r_release" in sys.modules:
+        return sys.modules["_s3r_release"]
+    if importlib.util.find_spec("pytest") is None or _toml is None:
+        return None
+    spec = importlib.util.spec_from_file_location("_s3r_release", HERE / "tests" / "test_s3r_release.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("HIL_MATRIX", None)
+        spec.loader.exec_module(mod)
+    return mod
+
+
+@unittest.skipIf(_s3r_release_module() is None, "needs pytest and a TOML reader")
+class S3rReleaseAsideNamesTheUnit(unittest.TestCase):
+    """release.sd_log_start and release.stop_ack collect notes from every unit
+    into one item, so each note says which unit and row it came from."""
+
+    def aside(self):
+        recorded = []
+        col = types.SimpleNamespace(record=lambda *a: recorded.append(a))
+        request = types.SimpleNamespace(config=types.SimpleNamespace(_hil_collector=col))
+        return _s3r_release_module()._Aside(request, "audio_fp_1024hz_both", "s3r-7a62"), recorded
+
+    def test_a_start_of_log_loss_names_the_unit_and_the_row(self):
+        aside, recorded = self.aside()
+        aside.log_start(79)
+        self.assertEqual(recorded, [("release.sd_log_start", "fail",
+                                     "s3r-7a62: audio_fp_1024hz_both: 79 samples lost in the first 1 s")])
+
+    def test_an_unacked_stop_names_the_unit_and_the_row(self):
+        aside, recorded = self.aside()
+        aside.stop(types.SimpleNamespace(stop_ack=False, after_stop=0), hung=True)
+        self.assertEqual(recorded[0][2], "s3r-7a62: audio_fp_1024hz_both: no ACK, link silent afterwards, "
+                                         "reconnected (0 packets after the stop)")
+
+    def test_a_clean_row_adds_no_note(self):
+        aside, recorded = self.aside()
+        aside.log_start(0)
+        aside.stop(types.SimpleNamespace(stop_ack=True, after_stop=0), hung=False)
+        self.assertEqual(recorded, [("release.sd_log_start", "pass", None), ("release.stop_ack", "pass", None)])
+
+
+# --- the session setup: one unit out of reach -----------------------------------------------
+
+def _have_pytest() -> bool:
+    import importlib.util
+    return importlib.util.find_spec("pytest") is not None
+
+
+@unittest.skipUnless(_have_pytest(), "conftest.py needs pytest")
+class OneUnitOutOfReach(unittest.TestCase):
+    """A unit whose dock does not answer when the session sets the units up fails
+    its own items, and the other units run. It used to error the whole session."""
+
+    def setUp(self):
+        import conftest
+        self.conftest = conftest
+        self.units = [types.SimpleNamespace(name=n) for n in ("s3-a", "s3-b", "s3-c")]
+
+    def item(self, unit, item_id="fleet.bt_stream"):
+        marker = types.SimpleNamespace(args=(item_id,), kwargs={}) if item_id else None
+        return types.SimpleNamespace(callspec=types.SimpleNamespace(params={"unit": unit}),
+                                     get_closest_marker=lambda name, m=marker: m if name == "hil" else None)
+
+    def test_the_other_units_are_still_set_up(self):
+        enabled, said = [], []
+
+        class Mode:
+            def enable(self, unit):
+                if unit.name == "s3-b":
+                    raise dock.DockError("COM14: no answer after 10 attempts")
+                enabled.append(unit.name)
+
+        failed = self.conftest._enable_units(Mode(), self.units, said.append)
+        self.assertEqual(enabled, ["s3-a", "s3-c"])
+        self.assertEqual(list(failed), ["s3-b"])
+        self.assertIn("DockError: COM14: no answer", failed["s3-b"])
+        self.assertEqual(len(said), 1)
+        self.assertTrue(said[0].startswith("s3-b: session setup could not reach it"))
+
+    def test_a_port_or_drive_that_never_came_is_out_of_reach_too(self):
+        class Mode:
+            def enable(self, unit):
+                if unit.name == "s3-a":
+                    raise TimeoutError("USB CDC port for 204E did not appear within 90 s")
+
+        failed = self.conftest._enable_units(Mode(), self.units, lambda text: None)
+        self.assertEqual(list(failed), ["s3-a"])
+
+    def test_anything_else_still_stops_the_run(self):
+        """A configuration that reads back changed is a finding, not a unit out of reach."""
+        from rig.btmode import BtModeError
+
+        class Mode:
+            def enable(self, unit):
+                raise BtModeError("s3-a: InfoMem read back differs at byte 9")
+
+        with self.assertRaises(BtModeError):
+            self.conftest._enable_units(Mode(), self.units, lambda text: None)
+
+    def test_only_the_unreached_units_items_fail_at_setup(self):
+        config = types.SimpleNamespace(_hil_setup_failed={"s3-b": "session setup could not reach it: x"})
+        a, b, _ = self.units
+        self.assertIsNone(self.conftest._setup_failure(config, self.item(a)))
+        self.assertEqual(self.conftest._setup_failure(config, self.item(b)), "session setup could not reach it: x")
+        self.assertIsNone(self.conftest._setup_failure(config, self.item(b, item_id=None)))
+
+    def test_shared_work_leaves_the_unreached_unit_out(self):
+        a, b, c = self.units
+        config = types.SimpleNamespace(_hil_setup_failed={"s3-b": "x"}, getoption=lambda name: None)
+        session = types.SimpleNamespace(items=[self.item(u, "soak.long_log") for u in (a, b, c)])
+        request = types.SimpleNamespace(config=config, session=session)
+        with mock.patch.object(self.conftest, "_missing", lambda cfg, unit, needs: set()):
+            units = self.conftest.hil_units.__wrapped__(request)("soak.long_log")
+        self.assertEqual([u.name for u in units], ["s3-a", "s3-c"])
+
+
+# --- smoke.sd_clock_set_midlog: a clock step judged from the stamps -----------------------
+
+def _s3r_smoke_module():
+    """tests/test_s3r_smoke.py, which imports pytest; None without it."""
+    import importlib.util
+    if "_s3r_smoke" in sys.modules:
+        return sys.modules["_s3r_smoke"]
+    if importlib.util.find_spec("pytest") is None:
+        return None
+    spec = importlib.util.spec_from_file_location("_s3r_smoke", HERE / "tests" / "test_s3r_smoke.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@unittest.skipIf(_s3r_smoke_module() is None, "needs pytest")
+class ClockSetMidlogLog(unittest.TestCase):
+    """The log's stamps say whether a clock set reached it and whether its end
+    is missing. Its length said neither, and against the host's open time it
+    also counted the start, which grows with the trial folder."""
+
+    PERIOD = 640                    # 51.2 Hz
+    PROBE = 3 * 32768               # midstream.PROBE_S
+
+    def log(self, records, step=0):
+        span = (records - 1) * self.PERIOD + step if records else 0
+        return types.SimpleNamespace(header=types.SimpleNamespace(divider=self.PERIOD), records=records,
+                                     span_ticks=span, max_gap_ticks=self.PERIOD + step if step else 0)
+
+    def problems(self, fc, end_s, open_s):
+        return _s3r_smoke_module()._clock_set_log_problems(fc, end_s, open_s)
+
+    def test_a_clean_log_that_ran_long_passes(self):
+        """The bench's case: 597 records on one grid, 11.64 s, read as a step before."""
+        self.assertEqual(self.problems(self.log(597), end_s=0.02, open_s=11.70), [])
+
+    def test_a_set_that_reached_the_log_shows_as_one_step_of_its_size(self):
+        got = self.problems(self.log(512, step=self.PROBE), end_s=0.02, open_s=10.40)
+        self.assertEqual(len(got), 1)
+        self.assertIn("one step of 3.02 s", got[0])
+        self.assertIn("the set stepped the log's stamps", got[0])
+
+    def test_a_gap_unlike_the_set_is_left_to_the_timing_checks(self):
+        self.assertEqual(self.problems(self.log(512, step=10 * self.PERIOD), end_s=0.02, open_s=10.40), [])
+
+    def test_a_log_that_stopped_early_has_its_end_missing(self):
+        got = self.problems(self.log(1), end_s=10.32, open_s=10.40)
+        self.assertEqual(got, ["the last record is 10.32 s before the STOP_LOGGING ACK, of a log the host held "
+                               "open 10.40 s: the end is missing"])
+
+    def test_a_log_with_no_records_is_reported(self):
+        got = self.problems(self.log(0), end_s=None, open_s=10.40)
+        self.assertEqual(got, ["the log holds no records, though the host held it open 10.40 s"])
+
+    def test_a_slow_start_from_a_full_trial_folder_is_not_a_missing_end(self):
+        """The bench's case: 517 records over 10.10 s of an 11.05 s open, the first
+        0.87 s after the START ACK (782 sessions in the trial folder), the last
+        0.01 s before the STOP ACK."""
+        self.assertEqual(self.problems(self.log(517), end_s=0.01, open_s=11.05), [])
+
+    def test_unplaced_records_leave_the_end_unjudged(self):
+        """A clock read too far off is a problem of its own; it does not also fail the end."""
+        self.assertEqual(self.problems(self.log(517), end_s=None, open_s=11.05), [])
+
+
+@unittest.skipIf(_s3r_smoke_module() is None, "needs pytest")
+class ClockSetMidlogStamps(unittest.TestCase):
+    """A record's stamp, the low 24 bits of the device's clock, against the host's clock."""
+
+    T = 32768
+
+    def to_host(self, stamp, host_ticks, offset_s=0.0):
+        return _s3r_smoke_module()._stamp_to_host_s(stamp, host_ticks, offset_s)
+
+    def test_a_record_before_the_host_time_is_positive(self):
+        host = 1_795_000_000 * self.T
+        self.assertAlmostEqual(self.to_host((host - self.T // 2) % (1 << 24), host), 0.5)
+
+    def test_a_record_after_the_host_time_is_negative(self):
+        host = 1_795_000_000 * self.T
+        self.assertAlmostEqual(self.to_host((host + self.T) % (1 << 24), host), -1.0)
+
+    def test_the_24_bit_wrap_between_them(self):
+        host = (1 << 24) * 1000 + 100           # the host just past a wrap, the record 200 ticks before it
+        self.assertAlmostEqual(self.to_host((1 << 24) - 100, host), 200 / self.T)
+
+    def test_the_device_offset_is_allowed_for(self):
+        """A device clock 40 ms behind the host's stamps its records 40 ms early."""
+        host = 1_795_000_000 * self.T
+        stamp = (host - round(0.04 * self.T) - self.T // 4) % (1 << 24)
+        self.assertAlmostEqual(self.to_host(stamp, host, offset_s=-0.04), 0.25, places=3)
 
 
 if __name__ == "__main__":

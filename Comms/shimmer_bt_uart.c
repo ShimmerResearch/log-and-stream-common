@@ -20,6 +20,7 @@
 #include "5xx_HAL/hal_RTC.h"
 #include "RN4X/RN4678.h"
 #include "RN4X/RN4X.h"
+#include "shimmer_bt_stale_str.h"
 
 #elif defined(SHIMMER3R) || defined(SHIMMER4_SDK)
 #include "BMP3/BMP3_SensorAPI/bmp3_defs.h"
@@ -182,6 +183,10 @@ void ShimBt_stopCommon(uint8_t isCalledFromMain)
   ShimTask_clear(TASK_BT_RESPOND);
   ShimTask_clear(TASK_RCCENTERR1);
   ShimTask_clear(TASK_RCNODER10);
+#if defined(SHIMMER3)
+  /* A set-up or connect step for the module being stopped */
+  ShimTask_clear(TASK_BT_CMD_STEP);
+#endif
 
   ShimBt_clearBtTxBuf(isCalledFromMain);
   ShimBt_resetBtRxBuffs();
@@ -205,6 +210,8 @@ void ShimBt_resetBtResponseVars(void)
   sendNack = 0;
   getCmdWaitingResponse = 0;
   useAckPrefixForInstreamResponses = 1;
+  /* The event stream is for the host that asked for it, on this connection */
+  ShimEvt_setBtStream(0);
 
 #if defined(SHIMMER4_SDK)
   i2cvBattBtRsp = 0;
@@ -245,11 +252,25 @@ void ShimBt_resetBtRxVariablesOnConnect(void)
    * ran out. Re-arm it for one byte at the buffer start. Only a
    * DMA that is armed is touched; one that is off stays off, for the caller
    * to arm as before. If a transfer has just completed, the channel is off
-   * and its ISR is pending, and that re-arms from the reset state itself. */
+   * and its ISR is pending, and that re-arms from the reset state itself.
+   *
+   * A transfer can also complete after the DMAEN test and before the disable,
+   * when the module is sending as this runs - on a disconnect the connection
+   * pin reports, it is often in the middle of its status strings. The
+   * disable masks the channel's interrupt (DMA2_disable() clears DMAIE), so
+   * that completion would never be serviced: the DMA would stay off, with CTS
+   * holding the module, for good, since on an RN4678 classic link only a
+   * status string on this same path announces the next connect. Unmask it
+   * instead, and its ISR takes the byte from the reset state, as when the
+   * byte lands before the test. */
   if (!isStatusStrInProgress && (DMA2CTL & DMAEN))
   {
     DMA2AndCtsDisable();
-    if (!(DMA2CTL & DMAIFG))
+    if (DMA2CTL & DMAIFG)
+    {
+      DMA2CTL |= DMAIE;
+    }
+    else
     {
       DMA2_repeatTransfer((uint16_t *) &UCA1RXBUF, (uint16_t *) btRxBuff, 1U);
       setDmaWaitingForResponse(1U);
@@ -257,6 +278,53 @@ void ShimBt_resetBtRxVariablesOnConnect(void)
   }
 #endif
 }
+
+#if defined(SHIMMER3)
+/* Drop a status string the module has stopped sending. One left open (see
+ * shimmer_bt_stale_str.h) takes the start of the module's next status string,
+ * the connect's "%RFCOMM_OPEN%" for one, or the host's next command. The rest
+ * of that string is then parsed as commands, and its closing '%' opens the
+ * next such string, so the parser can stay out of step with the module, and
+ * the device silent, across every later connection until it is reset. The
+ * receive DMA stays armed throughout, waiting for bytes that are not coming.
+ *
+ * Called from the 10 Hz blink timer interrupt. The module is held off with CTS
+ * for the last look, so no byte lands while the string is dropped; one already
+ * in flight is left in UCA1RXBUF and taken as the first byte of the re-armed
+ * receive. Only status strings are dropped: a host's command arguments come
+ * over the air and can pause. Returns 1 if it dropped one. */
+uint8_t ShimBt_rxDropStaleStatusString(void)
+{
+  static ShimBtStaleStr_t watch;
+  uint16_t dmaCtl = DMA2CTL;
+  uint16_t remaining = DMA2SZ;
+  uint8_t isOpen = (gAction == RN4678_STATUS_STRING_SEPARATOR) && waitingForArgs
+      && (dmaCtl & DMAEN) && !(dmaCtl & DMAIFG) && !areBtSetupCommandsRunning();
+  uint8_t wasClearToSend;
+
+  if (!ShimBt_staleStatusStrTick(&watch, isOpen, remaining, RN4678_getStatusStrIndex()))
+  {
+    return 0;
+  }
+
+  wasClearToSend = BT_rxPause();
+  if (DMA2SZ != remaining || (DMA2CTL & (DMAIFG | DMAEN)) != DMAEN)
+  {
+    /* A byte arrived after all: the string is live */
+    BT_rxResume(wasClearToSend);
+    return 0;
+  }
+
+  DMA2_disable();
+  gAction = ACK_COMMAND_PROCESSED - 1U;
+  waitingForArgs = 0;
+  waitingForArgsLength = 0;
+  RN4678_dropStatusString();
+  DMA2_repeatTransfer((uint16_t *) &UCA1RXBUF, (uint16_t *) btRxBuff, 1U);
+  setDmaWaitingForResponse(1U);
+  return 1;
+}
+#endif
 
 void ShimBt_resetBtRxBuffs(void)
 {
@@ -761,8 +829,10 @@ uint8_t ShimBt_dmaConversionDone(uint8_t *rxBuff)
           case GET_ALT_ACCEL_SAMPLING_RATE_COMMAND:
           case GET_ALT_MAG_CALIBRATION_COMMAND:
           case GET_ALT_MAG_SAMPLING_RATE_COMMAND:
+          case GET_EVENT_CHANNEL_STATUS_COMMAND:
           case RESET_BT_ERROR_COUNTS:
 #if defined(SHIMMER3R)
+          case GET_AUDIO_STATUS_COMMAND:
           case SD_TRANSFER_ABORT_COMMAND:
           case SD_FREE_SPACE_COMMAND:
 #endif
@@ -902,6 +972,19 @@ uint8_t ShimBt_dmaConversionDone(uint8_t *rxBuff)
     }
   }
 
+  /* A reply above that completed a set-up or connect step has queued the next
+   * step (TASK_BT_CMD_STEP) rather than running it here (DEV-1486). In this
+   * interrupt the step armed the DMA for its own reply on a stopped channel
+   * (disabled on entry above), and only then did the line below run. Keep that
+   * order: leave the DMA off, with CTS holding the module, until the step
+   * runs. Arming it here for one status-string byte would start the channel
+   * first, for one byte, and the step's arm would then only rewrite DMA2SZ of
+   * a running channel. Wake the main loop for the step. */
+  if (ShimTask_getList() & TASK_BT_CMD_STEP)
+  {
+    return 1U;
+  }
+
   setDmaWaitingForResponseIfStatusStrEnabled();
 #endif
   return 0;
@@ -1016,6 +1099,10 @@ void ShimBt_processCmd(void)
       case GET_ALT_ACCEL_SAMPLING_RATE_COMMAND:
       case GET_ALT_MAG_CALIBRATION_COMMAND:
       case GET_ALT_MAG_SAMPLING_RATE_COMMAND:
+      case GET_EVENT_CHANNEL_STATUS_COMMAND:
+#if defined(SHIMMER3R)
+      case GET_AUDIO_STATUS_COMMAND:
+#endif
       {
         getCmdWaitingResponse = gAction;
         break;
@@ -1037,12 +1124,24 @@ void ShimBt_processCmd(void)
       }
       case START_SDBT_COMMAND:
       {
+        /* Refused, not ACKed and dropped, when no log is running and none can
+         * start: nothing starts, not even the stream (DEV-1431). */
+        if (ShimSens_isLogStartRefused())
+        {
+          sendNack = 1;
+          break;
+        }
         sensingStateChangeFromBtCmd = 1;
         ShimTask_setStartStreamingAndLoggingIfReady();
         break;
       }
       case START_LOGGING_COMMAND:
       {
+        if (ShimSens_isLogStartRefused())
+        {
+          sendNack = 1;
+          break;
+        }
         sensingStateChangeFromBtCmd = 1;
         ShimTask_setStartLoggingIfReady();
         break;
@@ -1593,23 +1692,19 @@ void ShimBt_processCmd(void)
 
           ShimConfig_checkAndCorrectConfig();
 
+          /* Save each calibration block this write touched, at any offset, to
+           * the calib dump in memory. ShimSdHead_config2SdHead() below copies
+           * the dump back over every block, so a block left out here is reset
+           * to its old value (DEV-1562). Done before the InfoMem update, which
+           * on Shimmer3R stores the dump too. */
+          if (ShimCalib_configBytesWriteToCalibDump(infomemOffset, infomemLength, 0))
+          {
+            update_calib_dump_file = 1;
+          }
+
           LogAndStream_infomemUpdate();
           //InfoMem_write(infomemOffset, &args[3], infomemLength);
           //InfoMem_read(infomemOffset, &storedConfigPtr->rawBytes[infomemOffset], infomemLength);
-
-          /* Save from infomem to calib dump in memory */
-          if (infomemOffset == (INFOMEM_SEG_D_ADDR_MSP430 - INFOMEM_OFFSET_MSP430))
-          {
-            ShimCalib_configBytes0To127ToCalibDumpBytes(0);
-            update_calib_dump_file = 1;
-          }
-#if defined(SHIMMER3R)
-          else if (infomemOffset == (INFOMEM_SEG_C_ADDR_MSP430 - INFOMEM_OFFSET_MSP430))
-          {
-            ShimCalib_configBytes128To255ToCalibDumpBytes(0);
-            update_calib_dump_file = 1;
-          }
-#endif
 
           ShimSdHead_config2SdHead();
           update_sdconfig = 1;
@@ -1625,16 +1720,11 @@ void ShimBt_processCmd(void)
       }
       case SET_RWC_COMMAND:
       {
-        /* Flushes InfoMem only if the flag changes; see the helper. */
-        ShimRtc_setRtcSetByBt(1);
-        ShimSdHead_sdHeadTextSetByte(
-            SDH_TRIAL_CONFIG0, storedConfigPtr->rawBytes[NV_SD_TRIAL_CONFIG0]);
-
-        RTC_setTimeFromTicksPtr((uint8_t *) &args[0]);
-        ShimRtc_rwcErrorCheck();
-#if defined(SHIMMER3R)
-        RTC_setAlarmBattRead(); //configure RTC alarm after time set from BT.
-#endif
+        /* Applied now, or when sensing stops if it arrived while sensing
+         * (DEV-1539): see ShimRtc_setRwc(). ACKed either way. */
+        uint64_t rwcTicks;
+        memcpy((uint8_t *) &rwcTicks, (uint8_t *) &args[0], 8);
+        ShimRtc_setRwc(rwcTicks, 1);
         break;
       }
       case SET_ALT_ACCEL_CALIBRATION_COMMAND:
@@ -1720,6 +1810,7 @@ void ShimBt_processCmd(void)
            * back. Disarming through FEATURE_REBOOT_ON_DISCONNECT with a zero
            * value still works; this makes the blanket form work too. */
           ShimBt_setRebootOnDisconnect(0);
+          ShimEvt_setBtStream(0);
 #if defined(SHIMMER3)
           RN4678_setErrorLedsEnabled(0);
 #endif
@@ -1727,6 +1818,10 @@ void ShimBt_processCmd(void)
         else if (args[0] == FEATURE_REBOOT_ON_DISCONNECT)
         {
           ShimBt_setRebootOnDisconnect(args[1]);
+        }
+        else if (args[0] == FEATURE_EVENT_STREAM)
+        {
+          ShimEvt_setBtStream(args[1]);
         }
 #if defined(SHIMMER3)
         else if (args[0] == FEATURE_RN4678_ERROR_LEDS)
@@ -1977,8 +2072,25 @@ void ShimBt_sendRsp(void)
       }
       case INQUIRY_COMMAND:
       {
-        /* Channel order/packet structure need to be assembled before sending the inquiry response so that the information is correct. */
-        ShimSens_configureChannels();
+        /* Channel order/packet structure need to be assembled before sending
+         * the inquiry response so that the information is correct.
+         *
+         * Not while sensing (DEV-1363). The running session's layout was
+         * built when it started, and it is what the stream and the log carry
+         * until sensing stops; Bluetooth refuses configuration writes while
+         * sensing (ShimBt_isCmdBlockedWhileSensing). Rebuilding it here races
+         * the gather. On Shimmer3R the gather runs in the RTC interrupt, and
+         * the rebuild zeroes each bus's channel count before restoring it,
+         * and clears i2c1Sens. A gather that starts in that window skips a
+         * bus, and a magnetometer read in flight has its completion dropped
+         * as stale. Either way the gather never completes, and the packet
+         * ring's fail-safe releases it 100 ms later, losing every sample in
+         * between. A host that connects to a unit that is already logging
+         * sends exactly this inquiry. */
+        if (!shimmerStatus.sensing)
+        {
+          ShimSens_configureChannels();
+        }
 
         *(resPacket + packet_length++) = INQUIRY_RESPONSE;
         *(uint16_t *) (resPacket + packet_length) = storedConfig->samplingRateTicks; //ADC sampling rate
@@ -2253,11 +2365,11 @@ void ShimBt_sendRsp(void)
         //Mag sensitivity adj feature is not present in ICM-20948
         if (ShimBrd_isGyroInUseMpu9x50())
         {
-          MPU9150_init();
-          MPU9150_wake(1);
-          MPU9150_wake(0);
+          /* The platform powers the I2C bus for the read when nothing is
+           * sensing. Reading with the bus off never completes, and the unit
+           * stops answering. */
           *(resPacket + packet_length++) = MPU9150_MAG_SENS_ADJ_VALS_RESPONSE;
-          MPU9150_getMagSensitivityAdj(resPacket + packet_length);
+          I2C_readMpu9150MagSensAdj(resPacket + packet_length);
           packet_length += 3;
         }
         else
@@ -2418,6 +2530,20 @@ void ShimBt_sendRsp(void)
         *(resPacket + packet_length++) = ShimConfig_configByteAltMagRateGet();
         break;
       }
+      case GET_EVENT_CHANNEL_STATUS_COMMAND:
+      {
+        *(resPacket + packet_length++) = EVENT_CHANNEL_STATUS_RESPONSE;
+        packet_length += ShimEvt_buildStatus(resPacket + packet_length);
+        break;
+      }
+#if defined(SHIMMER3R)
+      case GET_AUDIO_STATUS_COMMAND:
+      {
+        *(resPacket + packet_length++) = AUDIO_STATUS_RESPONSE;
+        packet_length += ShimAudio_buildStatus(resPacket + packet_length);
+        break;
+      }
+#endif
       case GET_EXG_REGS_COMMAND:
       {
         *(resPacket + packet_length++) = EXG_REGS_RESPONSE;
@@ -2681,6 +2807,9 @@ void ShimBt_handleBtRfCommStateChange(uint8_t isConnected)
   if (isConnected)
   { //BT is connected
     ShimBt_resetBtRxVariablesOnConnect();
+    /* Also on connect, in case the last disconnect was never seen: a host
+     * that has not opted in must never receive an event frame */
+    ShimEvt_setBtStream(0);
 #if defined(SHIMMER3)
     //Reset BT errors upon new connections
     resetLatestBtError();
@@ -2953,6 +3082,8 @@ void ShimBt_TxCpltCallback(void)
    * ShimTask_set() is ISR-safe; the transfer itself runs in task context. */
   ShimSdFileTransfer_txSpaceAvailableEvent();
 #endif
+  /* Likewise an event frame waiting for room */
+  ShimEvt_btTxSpaceAvailable();
 
 #if defined(SHIMMER3)
   /* On SHIMMER3R the next transfer is triggered by the firmware once the BT
@@ -3225,7 +3356,8 @@ uint8_t ShimBt_assembleStatusBytes(uint8_t *bufPtr)
       | (shimmerStatus.sensing << 1) | shimmerStatus.docked;
 
 #if defined(SHIMMER3R)
-  *(bufPtr + 1) = shimmerStatus.usbPluggedIn;
+  /* Bits 1-2: audio recording and audio fault (Audio/shimmer_audio.h) */
+  *(bufPtr + 1) = shimmerStatus.usbPluggedIn | ShimAudio_statusBits();
 #endif /* SHIMMER3R */
 
   return STATUS_BYTE_COUNT;
