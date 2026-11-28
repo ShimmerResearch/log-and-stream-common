@@ -3277,5 +3277,63 @@ class ClockSetMidlogStamps(unittest.TestCase):
         self.assertAlmostEqual(self.to_host(stamp, host, offset_s=-0.04), 0.25, places=3)
 
 
+# --- soak.long_log: the Shimmer3's allowance for card write stalls ---------------------
+
+def _soak_module():
+    """tests/test_soak.py, which imports pytest; None without it."""
+    import importlib.util
+    if "_soak" in sys.modules:
+        return sys.modules["_soak"]
+    if importlib.util.find_spec("pytest") is None:
+        return None
+    spec = importlib.util.spec_from_file_location("_soak", HERE / "tests" / "test_soak.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@unittest.skipIf(_soak_module() is None, "needs pytest")
+class LongLogAllowance(unittest.TestCase):
+    """A Shimmer3 long log passes a little loss to card stalls; the Shimmer3R none."""
+
+    RECORDS = 1_160_000                # about 75 min at 256 Hz
+
+    def session(self, missing=0, gaps=0, stall_ms=0, dupes=0):
+        expected = self.RECORDS + missing
+        return types.SimpleNamespace(
+            header_mismatches=[], joins=[("001", 128)], header=types.SimpleNamespace(divider=128), zero_ts=0,
+            missing=missing, gaps=gaps, dupes=dupes, max_gap_ticks=round(stall_ms * 32.768), hours=1.26,
+            loss_fraction=lambda: missing / expected, gap_times_s=[475.2])
+
+    def s3(self, sc):
+        m = _soak_module()
+        return m._session_problems(sc, m.S3_LOG_MAX_LOSS, m.S3_LOG_MAX_STALL_S)
+
+    def test_the_v1_01_013_bench_sessions_pass_on_shimmer3(self):
+        """28 Nov 2026: A615, B8B6, D1E8."""
+        for missing, gaps, stall in ((121, 18, 55), (332, 19, 523), (160, 15, 250)):
+            self.assertEqual(self.s3(self.session(missing, gaps, stall)), [], (missing, stall))
+
+    def test_the_old_steady_loss_still_fails(self):
+        """0.10-0.13 % at 256 Hz, as on v1.01.010 before the gather-during-SD-wait fix."""
+        got = self.s3(self.session(1300, 900, 105))
+        self.assertEqual(len(got), 1)
+        self.assertIn("allowed: 0.050%", got[0])
+
+    def test_one_gap_longer_than_a_card_stall_fails(self):
+        self.assertEqual(len(self.s3(self.session(300, 1, 1170))), 1)
+
+    def test_duplicates_fail_whatever_the_allowance(self):
+        self.assertEqual(len(self.s3(self.session(0, 0, 0, dupes=1))), 1)
+
+    def test_the_shimmer3r_allows_no_loss(self):
+        self.assertEqual(len(_soak_module()._session_problems(self.session(121, 18, 55))), 1)
+
+    def test_a_clean_session_passes_either_way(self):
+        self.assertEqual(self.s3(self.session()), [])
+        self.assertEqual(_soak_module()._session_problems(self.session()), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
