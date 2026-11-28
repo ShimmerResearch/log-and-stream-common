@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #include "log_and_stream_includes.h"
+#include "shimmer_channel_rules.h"
 
 uint8_t ShimChannelRules_correct(gConfigBytes *cfg)
 {

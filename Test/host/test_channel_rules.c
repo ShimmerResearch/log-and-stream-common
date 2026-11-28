@@ -40,6 +40,9 @@
 #include "host_test.h"
 #include "log_and_stream_includes.h"
 
+/* After the aggregate: see shimmer_channel_rules.h */
+#include "Configuration/shimmer_channel_rules.h"
+
 /* The ADC channels each rule names, as lvalues. SHARED_ADC is the input GSR,
  * ExG and the skin-temperature force-on all name; EXG_ADC2 is ExG's second
  * one, which the bridge amplifier also takes; BRIDGE_ADC1 is the bridge

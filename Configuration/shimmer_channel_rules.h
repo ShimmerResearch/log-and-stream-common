@@ -8,6 +8,11 @@
  * from the rest of that function so that it can be host-tested on both
  * platforms (Test/host/test_channel_rules.c), because nothing else here can
  * be.
+ *
+ * Not in log_and_stream_includes.h, on purpose: shimmer_config.h reaches that
+ * aggregate through the platform's shimmer_include.h before gConfigBytes is
+ * defined, so a declaration that names gConfigBytes cannot be in it. Include
+ * this header directly, after shimmer_config.h.
  */
 
 #ifndef LOG_AND_STREAM_COMMON_CONFIGURATION_SHIMMER_CHANNEL_RULES_H_
