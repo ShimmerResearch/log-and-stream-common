@@ -208,6 +208,7 @@ What the suites cover today:
 | `test_leds` | `LEDs/shimmer_leds.c` | ×2 | The lower LED's priority order (button, host override, SD-card error, battery or charging), drawn through a recording LED driver; the SD-card error shown only out of the dock and off USB |
 | `test_util` | `Util/shimmer_util.c` | ×1 | SD directory naming, config-file 64-bit values, config-file sample rate round trip (every divider), BT response lengths, MAC byte order |
 | `test_sd_cfg_file` | `SDCard/shimmer_sd_cfg_file.c` | ×2 | `sdlog.cfg` written and read back through a fake card: the alternative accel and mag enables survive the round trip; the older `accel_mpu`/`mag_mpu` names still load on Shimmer3 and are ignored on Shimmer3R; range and rate keys are not taken for enables (DEV-1326) |
+| `test_channel_rules` | `Configuration/shimmer_channel_rules.c` | ×2 | The sensor-enable rules of the correction pass, at every combination of the eleven bits they read: no shared input left with two owners, the skin-temperature force-on yields to GSR and ExG, the return value says exactly whether a bit changed, and one pass settles (DEV-997) |
 | `test_rtc` | `RTC/shimmer_rtc.c` | ×2 | Every day from 2000 to 2099 round-trips; leap years; date validation |
 | `test_battery` | `Battery/shimmer_battery.c` | ×2 | Charge-band hysteresis, charger states, LED colours, low-battery auto-stop |
 | `test_boards` | `Boards/shimmer_boards.c` | ×2 | Every revision gate, across 25 board revisions |
@@ -661,7 +662,7 @@ and a bench unit is the only place the whole chain runs:
 | 5.4.4c | Configure each supported sampling rate with `samplingRate.py`, then stream at each | The divider reads back as written. The rate measured from the packet timestamps is `32768 / samplingRateTicks`, or on Shimmer3R with an odd `samplingRateTicks` `32768 / (2 × floor(samplingRateTicks / 2))`, one tick fast by design ([streaming](SHIMMER3_STREAMING_DATA_FORMAT.md) §2.1). Shimmer3 v1.01.006 and earlier re-arm from the counter, so their measured rate reads slightly low under load; record it rather than fail on it. `samplingRate.py` only sets and reads the divider and prints the configured rate, so it cannot show the measured one |
 | 5.4.4d | GSR boards with reversed control pins (SR48-4-1) | The reversal flag applied — values not out by a large constant factor ([GSR](SHIMMER3_GSR_AUTORANGE.md) §2) |
 | 5.4.4e | Set an illegal channel combination | Silently corrected, and corrected the same way the InfoMem document says ([InfoMem](SHIMMER3_CONFIGURATION_INFOMEM.md) §10) |
-| 5.4.4f | Enable skin temperature alongside GSR | GSR wins the shared ADC input — documented, and the config read-back should show it (§10.2) |
+| 5.4.4f | Enable skin temperature alongside GSR | GSR wins the shared ADC input, and the config read-back shows it: `chEnGsr` set, the internal ADC channel clear, `chEnSkinTemp` still set (§10.2, DEV-997). Firmware before DEV-997 reads back the ADC channel set, and on Shimmer3 also streams it |
 | 5.4.4g | Clear the expansion-power bit with GSR/PPG enabled | Those channels read as unpowered noise. No firmware rule derives this bit — confirm the behaviour rather than expecting a correction (§10.7) |
 
 **Existing scripts, worth using rather than rewriting**, all under
@@ -1197,6 +1198,7 @@ case earns a permanent place here.
 | SD error on USB | A Shimmer3R on USB-C, out of the dock and with no card, flashed the SD-card error instead of its charging colour: the error was gated on the dock alone | `test_leds` |
 | DEV-1494, DEV-1495 | A factory EEPROM self-test that failed part-way left test data in daughter-card bytes 0-127, which a host may have stored data in | `test_cat24c16` |
 | DEV-1326 | A Shimmer3 reading back its own `sdlog.cfg` turned the alternative accel and mag off: the file says `accel_alt`/`mag_alt`, and the Shimmer3 parser read only `accel_mpu`/`mag_mpu`. Seen on a unit on 20 Nov 2026 | `test_sd_cfg_file` |
+| DEV-997 | Skin temperature's force-on undid the GSR and ExG exclusions: both bits stored, a correction reported on every pass, and on Shimmer3 GSR and `INTERNAL_ADC_1` packed together with the GSR input never converted | `test_channel_rules` — plus 5.4.4f |
 
 **When a fault escapes, add its case here and a test for it in the same PR.** A
 regression list that only grows by hand stops growing.
