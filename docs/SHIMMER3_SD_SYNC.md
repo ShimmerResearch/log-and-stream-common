@@ -34,6 +34,12 @@ firmware's only use of it is to phase its LEDs with the centre's (§7).
 >   and connect steps on Shimmer3 (DEV-1486) were read from the DEV-1486
 >   branches: `Shimmer_Driver/RN4X/RN4X.c` in `shimmer3-firmware`, and
 >   `ShimBt_dmaConversionDone` and `ShimBt_stopCommon` here.
+> - **Where a host reads the offset (§7) and single-touch start (§4.2):**
+>   `log-and-stream-common` @ `e689112` — `ShimSdDataFile_writeToBuff` in
+>   `SDCard/shimmer_sd_data_file.c`, `ShimSdHead_config2SdHead` in
+>   `SDCard/shimmer_sd_header.c`, `IS_SUPPORTED_SINGLE_TOUCH` in
+>   `log_and_stream_definitions.h`, `ShimSdSync_nodeR10`. Only those claims
+>   were checked at this revision; both were already so at `f3cf73e`.
 
 > **How to read this document.** **S3** = Shimmer3 (MSP430); **S3R** =
 > Shimmer3R (STM32U5). LogAndStream only. All times are in 32768 Hz ticks
@@ -200,11 +206,15 @@ else                                    { flag = 1; diff = centre - local; }
 
 **Flag 0 means the node is ahead of the centre; flag 1 means behind.**
 
-> **The centre's `sensing` flag in byte 1 is what makes single-touch start
-> work.** A node with `singleTouchStart` set, not currently sensing, that
-> receives a packet whose flag byte is set, calls
-> `ShimTask_setStartLoggingIfNotAlready`. So starting the centre starts every
-> node it reaches. This is inside `#if IS_SUPPORTED_SINGLE_TOUCH`.
+> **The centre's `sensing` flag in byte 1 was meant for single-touch start, and
+> no build acts on it.** The node-side handler — a node with
+> `singleTouchStart` set, not sensing, that receives a set flag byte calls
+> `ShimTask_setStartLoggingIfNotAlready` — is inside
+> `#if IS_SUPPORTED_SINGLE_TOUCH`, and `log_and_stream_definitions.h` defines
+> that as 0 on both platforms. Starting the centre does not start the nodes.
+> The centre still sends the byte, and the configuration correction clears
+> `singleTouchStart` ([CONFIGURATION_INFOMEM](SHIMMER3_CONFIGURATION_INFOMEM.md)
+> §8.3).
 
 ### 4.3 The first result is discarded
 
@@ -385,8 +395,14 @@ The radio is not handled the same way in both directions:
 
 ## 7. What a host must do
 
-1. Read each node's 9-byte offset (§5) — over Bluetooth, or from the
-   `SDH_RTC_DIFF` field in the file header on Shimmer3.
+1. Read each node's 9-byte offset (§5) from its SD data file. While the trial
+   has sync enabled, the firmware writes the node's current offset at the
+   start of every block, before its first record, and then resets it to all
+   `0xFF` until the next sync round publishes a new one
+   ([SD_CARD_FORMAT](SHIMMER3_SD_CARD_FORMAT.md) §2.1). An all-`0xFF` head
+   means no new offset since the previous block. No Bluetooth command returns
+   the offset, and the header's `SDH_RTC_DIFF` bytes hold the real-world-clock
+   offset ([TIMEKEEPING](SHIMMER3_TIMEKEEPING.md)), not the sync offset.
 2. Convert: `offsetTicks = magnitude`, negated when the sign flag is 0
    (node ahead).
 3. Add the offset to that node's timestamps to place them on the centre's
