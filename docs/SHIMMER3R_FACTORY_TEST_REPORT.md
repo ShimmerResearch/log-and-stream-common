@@ -12,6 +12,11 @@ the result bitmask.
 > - **Platform firmware:** `shimmer3r-firmware` @ `a8f105e5` —
 >   `Shimmer_Driver/hal_FactoryTest.{h,c}` (the test bodies, the
 >   `S3R_TEST_*` bitmask and the report strings).
+> - **Re-read at `shimmer3r-firmware` @ `a1ca4cb9` (v1.01.029):** the report
+>   line prefix and the VRef example (§2), `S3R_TEST_0028`'s report lines and
+>   the `lse_meas_result_t` codes (§5.3), and the Bluetooth module version
+>   check (Appendix A), from `Shimmer_Driver/hal_FactoryTest.{h,c}` and
+>   `hal_Board.h`. Only these claims were checked at this revision.
 
 > **Shimmer3R focus.** The shared harness in `Test/shimmer_test.c` builds for
 > both generations, but the test bodies and the `S3R_TEST_*` registry are in
@@ -65,8 +70,8 @@ The report is **plain text**, not a structured response:
 ```
 //**************************** TEST START ************************************//
 Firmware version: <FW_VERSION_STRING>
-S3R_TEST_0003 - PASS: <daughter card id>
-S3R_TEST_0007 - PASS: VRef = 1650mV (1600-1700mV)
+ - S3R_TEST_0003 - PASS: <daughter card id> (SRx-y-z)
+ - S3R_TEST_0007 - PASS: VRef = 3001mV (2920-3080mV)
 ...
 Overall Result = PASS
 //***************************** TEST END *************************************//
@@ -75,7 +80,8 @@ Overall Result = PASS
 The firmware version is emitted first, deliberately, so a captured report
 records which build produced it.
 
-Per-line format is `S3R_TEST_nnnn - <PASS|FAIL|WARNING>: <detail>`, and where a
+Per-line format is ` - S3R_TEST_nnnn - <PASS|FAIL|WARNING>: <detail>`, with a
+leading space and dash, and where a
 measurement is involved the detail carries the value **and the accepted range**,
 so a marginal result is visible without consulting a spec.
 
@@ -219,26 +225,37 @@ high-speed external reference and reports the error in **tenths of a ppm**,
 alongside the limit and which load-capacitor revision the board carries:
 
 ```
-S3R_TEST_0028 - PASS: 32k LSE vs 16M HSE error = -1.4 ppm (limit +/-20.0 ppm, 22pF caps rev...)
+ - S3R_TEST_0028 - PASS: 32k LSE vs 16M HSE error = -21.4 ppm (limit +/-35.0 ppm, HSE-fixed caps rev)
 ```
 
-When the measurement cannot be made it reports a distinct failure with a
-diagnostic code:
+The limit is 35.0 ppm on boards with the HSE capacitor fix ("`HSE-fixed`") and
+100.0 ppm on the deployed fleet before it ("`pre-fix`"), as Appendix A lists.
+The sign is always printed. When the capture had to bridge gaps, `, rec L<n>
+H<n>` follows the revision word.
 
-| Code | Meaning |
-|---|---|
-| `LSE_MEAS_OK` | Measured |
-| `LSE_MEAS_ERR_LSE_NOT_READY` | LSE oscillator not running |
-| `LSE_MEAS_ERR_HSE_NOT_READY` | 16 MHz reference not running |
-| `LSE_MEAS_ERR_TIMEOUT` | Capture stream never delivered |
-| `LSE_MEAS_ERR_GAP` | Capture gap too long to reconstruct |
+When the measurement cannot be made it reports a distinct failure, naming the
+cause and the captures seen per channel:
+
+```
+ - S3R_TEST_0028 - FAIL: 32k LSE vs 16M HSE error not measurable (LSE not ready, L 0/<n> H <n>/<n>)
+```
+
+| Code | Meaning | Text in the report |
+|---|---|---|
+| `LSE_MEAS_OK` | Measured | |
+| `LSE_MEAS_ERR_LSE_NOT_READY` | LSE oscillator not running | `LSE not ready` |
+| `LSE_MEAS_ERR_HSE_NOT_READY` | 16 MHz reference not running | `HSE not ready` |
+| `LSE_MEAS_ERR_TIMEOUT` | Capture stream never delivered | `timeout` |
+| `LSE_MEAS_ERR_GAP` | Capture gap too long to reconstruct | `capture gap` |
+| `LSE_MEAS_ERR_RANGE` | Implausible result, beyond ±10,000 ppm | `result out of range` |
+| `LSE_MEAS_ERR_PARAM` | NULL output pointer (a firmware fault) | `bad parameter` |
 
 > **This test exists because a real drift problem was traced to under-specified
 > load capacitors**, and the report names the capacitor revision so a marginal
 > result can be attributed to the board build rather than the crystal. See
 > [SHIMMER3_TIMEKEEPING.md](SHIMMER3_TIMEKEEPING.md) §8.
 
-> **"Not measurable" is not the same as "out of tolerance".** The four error
+> **"Not measurable" is not the same as "out of tolerance".** The six error
 > codes distinguish a crystal that is running badly from one that is not
 > running at all, or a reference that is missing — different faults with
 > different fixes.
@@ -445,7 +462,7 @@ self-describing; this table is for reading the source or planning a change.
 | LSE (32.768 kHz) error, HSE-cap-fixed boards | | 35.0 ppm | stored ×10 (`350`) |
 | LSE error, deployed-fleet boards | | 100.0 ppm | stored ×10 (`1000`); applies below the HSE-cap-fix revision |
 | GSR test-rig resistors | ±7 % / ±8 % | | two tolerance bands selected per range |
-| Bluetooth module firmware | `"v01.04.18.18"` | | exact string match |
+| Bluetooth module firmware | `"v01.04.18.18"` (`TEST_BT_MODULE_FW`) or `"v01.04.16.16"` (`TEST_BT_MODULE_FW_LEGACY`) | | substring match (`strstr`) in the module's version string; either passes |
 | LED step delay | 2000 ms | | visual check pacing, not a limit |
 
 The GSR and alternate-EEPROM tests talk to the test rig over `I2C4`
