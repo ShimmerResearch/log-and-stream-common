@@ -429,7 +429,7 @@ class OperatorAsk(unittest.TestCase):
         input() failed at once there."""
         import conftest
         said = []
-        op = self.operator(Keys(), said, on_sleep=lambda s: self.answer.write_text(""))
+        op = self.operator(Keys(), said, on_sleep=lambda s: self.answer.write_text("", encoding="utf-8"))
         ask = conftest._asker(said.append, None, operator=op)
         with mock.patch.object(conftest, "speak", lambda text: None):
             self.assertEqual(ask("Dock the unit", "put it back in the Base6: a in slot 1"), "file")
@@ -456,7 +456,7 @@ class OperatorRequests(unittest.TestCase):
 
     def test_an_answer_file_answers_and_is_removed(self):
         said = []
-        op = self.operator(Keys(), said, on_sleep=lambda s: self.answer.write_text("done"))
+        op = self.operator(Keys(), said, on_sleep=lambda s: self.answer.write_text("done", encoding="utf-8"))
         self.assertEqual(op.ask("Dock s3r-x"), "file")
         self.assertFalse(self.answer.exists())
 
@@ -464,7 +464,7 @@ class OperatorRequests(unittest.TestCase):
         said, keys = [], Keys(3)
         op = self.operator(keys, said)
         self.answer.parent.mkdir(parents=True, exist_ok=True)
-        self.answer.write_text("stale")
+        self.answer.write_text("stale", encoding="utf-8")
         self.assertEqual(op.ask("Dock s3r-x"), "enter")
         self.assertFalse(self.answer.exists())
         self.assertEqual(keys.drained, 1, "keys pressed before the request are discarded")
