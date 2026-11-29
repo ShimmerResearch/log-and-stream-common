@@ -40,6 +40,7 @@ from rig import baseline as rig_baseline  # noqa: E402
 from rig import config as rig_config  # noqa: E402
 from rig import host as rig_host  # noqa: E402
 from rig import lock as bench_lock  # noqa: E402
+from rig.operator import Operator  # noqa: E402
 from rig.power import HubPower, ManualPower, speak  # noqa: E402
 
 
@@ -308,8 +309,9 @@ def hil_log(pytestconfig):
 
 @pytest.fixture(scope="session")
 def hil_ask(pytestconfig):
-    """ask(text, detail=""): put a request to the operator and return once they
-    press Enter.
+    """ask(text, detail=""): put a request to the operator and return once it
+    is answered, by Enter in the run's console or by creating the answer file
+    the request names (rig/operator.py). It returns how: "enter" or "file".
 
     `text` is spoken aloud first (rig/power.speak), for an operator who is away
     from the screen, so it is kept short; `detail`, which names the units, is
@@ -317,24 +319,28 @@ def hil_ask(pytestconfig):
     which passes the output on line by line, shows it before the answer.
     Only tests that need "attended", or a run with --manual-power, use it.
 
-    pytest's capture is suspended while it waits, stdin included. On its own,
-    global_and_fixture_disabled() leaves stdin captured, and input() then
-    raises "reading from stdin while output is captured" at once: on the
-    bench (24 Nov 2026) the request was spoken and never waited for.
+    pytest's capture is suspended while it waits, stdin included. On Windows
+    Enter is read from the console itself, which the capture never held, but
+    elsewhere it is read from stdin. On its own, global_and_fixture_disabled()
+    leaves stdin captured: input() then raised "reading from stdin while
+    output is captured" at once, and on the bench (24 Nov 2026) the request
+    was spoken and never waited for.
     """
     return _asker(_say(pytestconfig), pytestconfig.pluginmanager.get_plugin("capturemanager"))
 
 
-def _asker(say, capman, read=input):
-    """hil_ask's ask(), from its parts (test_hil_s3_long_log.py tests it)."""
-    def ask(text: str, detail: str = ""):
+def _asker(say, capman, operator=None):
+    """hil_ask's ask(), from its parts (test_hil_s3_long_log.py tests it).
+    `operator` is a rig.operator.Operator; by default one that writes with `say`."""
+    op = operator or Operator(say=say)
+
+    def ask(text: str, detail: str = "") -> str:
         with _CONSOLE:
             speak(text)
-            say(f">>> {text}{f': {detail}' if detail else ''}, then press Enter")
             with capman.global_and_fixture_disabled() if capman else contextlib.nullcontext():
                 if capman:
                     capman.suspend_global_capture(in_=True)   # resumed with the rest on the way out
-                read()
+                return op.ask(text, detail)
     return ask
 
 
