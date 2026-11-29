@@ -67,6 +67,12 @@ logging, so a parser written from this document reads both.
 >   measurements on that release, unit 5307, wide-range accelerometer at byte 6 =
 >   `0x62`: at 256 Hz a 30 s undocked BLE stream and SD log together, at 204.8
 >   and 128 Hz BLE streams.
+> - **The ICM-20948 magnetometer's Z sign (§5.2) and where the packet-layout
+>   `#define`s live (Source references):** `shimmer3-firmware` @ `6db4fae`
+>   (v1.01.013) — `LogAndStream_Shimmer3/i2c.c` (`I2C_pollSensors`, the
+>   `chEnMag` branch); `log-and-stream-common` @ `e689112` —
+>   `Sensing/shimmer_packet_ring.h`. The Z inversion was already there at
+>   `ac05953`. Only those claims were checked at these revisions.
 
 > **How to read this document.** **S3** = Shimmer3 (MSP430, LogAndStream);
 > **S3R** = Shimmer3R (STM32U5). Channel IDs are **shared numbers with
@@ -89,7 +95,7 @@ logging, so a parser written from this document reads both.
 
 | Layer | File |
 |---|---|
-| Packet layout | `Sensing/shimmer_sensing.h` — `PACKET_HEADER_IDX`, `PACKET_TIMESTAMP_LEN`, `FIRST_CH_BYTE_IDX` |
+| Packet layout | `Sensing/shimmer_packet_ring.h` — `PACKET_HEADER_IDX`, `PACKET_TIMESTAMP_LEN`, `FIRST_CH_BYTE_IDX` (in `Sensing/shimmer_sensing.h` up to `f3cf73e`) |
 | Channel IDs | `Sensing/shimmer_sensing.h` |
 | Channel order and lengths | `Sensing/shimmer_sensing.c` — `ShimSens_configureChannels` |
 | ADC packing (S3) | `shimmer3-firmware` `LogAndStream_Shimmer3/adc.c` |
@@ -653,7 +659,7 @@ the gyroscope on every board and the magnetometer on first-generation boards:
 | | ICM-20948 standing in for the LSM303 (third, no LSM fitted): byte-swapped to little-endian by the packer, Y sign-inverted | Little-endian. **Y offset by +255 counts in v1.01.007 and earlier** (below) | | |
 | Magnetometer `0x07`-`0x09` | LSM303DLHC (first), from `OUT_X_H_M` | **Big-endian**, and axis order X, Z, Y (§4.1) | LIS2MDL, from `OUTX_L_REG` | Little-endian |
 | | LSM303AHTR (second, third), from `OUTX_L_REG_M` | Little-endian | | |
-| | ICM-20948's AK09916 (third, no LSM fitted), from `HXL` | Little-endian | | |
+| | ICM-20948's AK09916 (third, no LSM fitted), from `HXL` | Little-endian, **Z sign-inverted** by the packer to match the LSM303's placement | | |
 | Alternate accel `0x14`-`0x16` | MPU-9150/9250 (first, second), ICM-20948 (third): from `ACCEL_XOUT_H` | **Big-endian** | ADXL371, from `XDATA_H` | **Big-endian**, 12-bit, left-justified |
 | Alternate mag `0x17`-`0x19` | MPU-9150/9250's AK8975/AK8963, from `HXL`; ICM-20948's AK09916, from `HXL` | Little-endian | LIS3MDL, from `OUT_X_L` | Little-endian |
 
@@ -1242,10 +1248,11 @@ to look.
 
 ## Still unverified / not found in code
 
-- **The Shimmer3 sample-timer re-arm is on `main` but not yet in a release**
-  (§2.1). It was read from `shimmer3-firmware` @ `8c13b48`, which `main` merged
-  as `ebc21c2`. Pin the **Verified against** block to the first release that
-  carries it, and check this item off.
+- **The Shimmer3 sample-timer re-arm is not yet pinned to a release** (§2.1).
+  It was read from `shimmer3-firmware` @ `8c13b48`, which `main` merged as
+  `ebc21c2`; the first release that carries it is
+  `LogAndStream_Shimmer3_v1.01.007`. Re-read it there, pin the **Verified
+  against** block to it, and check this item off.
 - ~~**The Shimmer3R period for an odd `samplingRateTicks`.**~~ — resolved:
   measured on a Shimmer3R running a Release build of `c8c69e71` (it reports
   v1.01.021). In seven 15 s SD logs, every step was exactly
@@ -1255,9 +1262,10 @@ to look.
 - **The Shimmer3R magnetometer's busy-bus hold and dropped late reads**
   (§5.2). They come from a shimmer3r-firmware change newer than the pinned
   `8f800952`, so they are described here but not yet verified against a pinned
-  revision. The hold for no fresh conversion is verified at `8f800952`. Re-pin
-  the Shimmer3R packers once that change is on `main`, and check this item
-  off.
+  revision. The hold for no fresh conversion is verified at `8f800952`. The
+  change is on `main` (`cc7f24be`; `i2cStaleCompletions` in `Core/Src/i2c.c`)
+  and first released in `LogAndStream_Shimmer3R_v1.01.022`. Re-pin the
+  Shimmer3R packers to a release that carries it, and check this item off.
 - ~~**The Shimmer3R ADS7028 reference voltage and resolution.**~~ — resolved:
   **12-bit at 3.0 V**, on every Shimmer3R analog path. The packer masks with
   `0x0FFF` (`Core/Src/spi.c:1415-1419`), the driver's own conversion is
