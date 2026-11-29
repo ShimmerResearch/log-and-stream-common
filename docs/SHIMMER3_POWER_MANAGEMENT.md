@@ -29,6 +29,16 @@ document is about consumption.
 >   callback becomes `ShimTask_setInitialiseBluetooth`, and
 >   `msp430_clock_enable()` no longer sets GIE. A Shimmer3 build without them
 >   still starts the radio from the sync timer interrupt.
+> - **Re-read at `log-and-stream-common` @ `e689112`**, with
+>   `shimmer3-firmware` @ `6db4fae` and `shimmer3r-firmware` @ `a1ca4cb9`:
+>   dock/USB detection (§2), from shimmer3-firmware's `Port2_ISR`
+>   (`P2IV_P2IFG3`) and shimmer3r-firmware's `HAL_GPIO_EXTI_*_Callback` in
+>   `Core/Src/gpio.c`; the SD power call sites (§4.1), every
+>   `Board_setSdPower` caller; how each platform gathers a sample (§6),
+>   `platform_gatherData` in `Platform/platform_api.c` and shimmer3-firmware's
+>   `main.c`; the watchdog item, `MX_IWDG_Init` in shimmer3r-firmware's
+>   `Core/Src/main.c`. Each was already so at the pins above. Only those claims
+>   were checked at these revisions.
 
 > **Scope.** The shared module decides *when* rails go on and off and when the
 > part may sleep; the actual low-power modes are platform code. This document
@@ -101,7 +111,7 @@ Anything that keeps queuing tasks:
 | LED blink timer | Every 0.1 s, in the interrupt; the main loop once a second for `TASK_LED_PHASE_SYNC` |
 | Bluetooth activity | Per packet |
 | SD sync | Once per second while running |
-| Dock/USB detection | Polled |
+| Dock/USB detection | Pin-change interrupt. Shimmer3R then debounces it for 50 ms in the main loop (`LogAndStream_dockOrUsbStateUpdate`) |
 
 > **The LED blink timer runs continuously**, at 0.1 s, whether or not any LED is
 > lit — the counters in `ShimLeds_incrementCounters` always advance. That sets a
@@ -159,8 +169,9 @@ Powered on demand rather than continuously:
 |---|---|
 | `ShimSdDataFile_fileInit` | On, if not already |
 | `ShimConfig_loadSensorConfigAndCalib` | On, to read configuration |
-| `ShimSdCfgFile_generate` / `_readSdConfiguration` | On, then off after |
-| `LogAndStream_setupDock` path | Off |
+| `ShimSdCfgFile_generate` | On if it was off, then back to how it was |
+| `ShimSdCfgFile_readSdConfiguration` | On, and left on |
+| `LogAndStream_setupUndock` | Off, as a power cycle before the card is handed back to the MCU |
 | SD file transfer release | Off |
 
 > **The card being powered down is a state the file-transfer path has to
@@ -220,8 +231,11 @@ The rate is a divider of 32768 Hz
 ([SHIMMER3_CONFIGURATION_INFOMEM.md](SHIMMER3_CONFIGURATION_INFOMEM.md) §3.1),
 and the firmware refuses anything above **4096 Hz**.
 
-Every sample queues `TASK_GATHER_DATA`, so the sampling rate sets how often the
-device wakes and how much of its time it spends awake. Two secondary effects:
+Every sample wakes the device, so the sampling rate sets how often it wakes and
+how much of its time it spends awake. On Shimmer3 the sample timer queues
+`TASK_GATHER_DATA`, at once or after the ADC DMA completes. On Shimmer3R the
+sample is gathered inside the timer interrupt and no task is queued
+([ARCHITECTURE](SHIMMER3_ARCHITECTURE_OVERVIEW.md) §6). Two secondary effects:
 
 - **Buffer size** (byte 2) sets how many samples accumulate before a Bluetooth
   packet. Raising it reduces radio wake-ups at the cost of latency.
@@ -298,10 +312,10 @@ A caution from experience rather than from the source:
   (`Sensing/shimmer_sensing.c`), releasing the sensing bit; the rail drops if
   no other requester holds it. Both calls are under `#if defined(SHIMMER3R)` —
   Shimmer3 has no switched sensing rail at this layer.
-- **Whether the independent watchdog (`hiwdg`) constrains idle** on Shimmer3R
-  — partly resolved. `iwdg.c` runs the IWDG from LSI with prescaler 8 and
-  reload 4095, a timeout of about **1.0 s**; the IWDG is not stopped by Sleep
-  mode, so while it is enabled something must wake the core and refresh it
-  (`iwdg.c` wraps `HAL_IWDG_Refresh`) at least once a second. Which periodic
-  wake source guarantees that in the idle state was not traced, and it bounds
-  how long the core can stay asleep.
+- ~~**Whether the independent watchdog (`hiwdg`) constrains idle** on
+  Shimmer3R~~ — resolved: it does not, because it is never started. `iwdg.c`
+  configures the IWDG from LSI with prescaler 8 and reload 4095, a timeout of
+  about 1.0 s, but the `MX_IWDG_Init()` call in `Core/Src/main.c` is commented
+  out, and nothing else calls `HAL_IWDG_Init`. The refresh wrapper only acts
+  when `hiwdg.Instance` is set. If the watchdog is ever enabled, something
+  must wake the core and refresh it at least once a second.
