@@ -27,6 +27,10 @@ wire, not over the air.
 >   revision's `msp430_clock_enable()` and `BtStop()`. A build that lacks either
 >   commit still lets interrupts nest, and needs room for `main` plus two
 >   handlers.
+> - **The Shimmer3R shipping symbols (Still unverified):** re-read at
+>   `shimmer3r-firmware` @ `a1ca4cb9` — the `Release` configuration in
+>   `LogAndStream_Shimmer3R/.cproject`. Only that item was checked at this
+>   revision.
 > - §4.5's table and `-O2` figures were re-measured for DEV-1486, the same
 >   way, on the Debug and Release images of `shimmer3-firmware` @ `29c0f7b`
 >   with this repository on the DEV-1486 branch. On that revision without
@@ -443,11 +447,12 @@ and IC. See
 
 ## Still unverified / not found in code
 
-- **Exact headless command lines.** The `eclipsec.exe` and `stm32cubeidec.exe`
-  invocations vary by IDE version and installation path, and the working
-  recipes are held outside these repositories. The gotchas in §4.1, §4.3 and
-  §5.1 are the parts that are stable across versions; the argument lists are
-  not reproduced here because a stale command line is worse than none.
+- **Exact `stm32cubeidec.exe` command lines.** They vary by IDE version and
+  installation path, and the working recipes are held outside these
+  repositories. The gotchas in §5.1 are the parts that are stable across
+  versions; the argument list is not reproduced here because a stale command
+  line is worse than none. The Shimmer3 `eclipsec.exe` lines are in §4.1, for
+  the CCS version CI uses.
 - **Baseline warning counts.** Both projects build with pre-existing warnings
   and §3 depends on knowing the number, but the counts move with toolchain
   version and are not recorded in either repository. Capture your own before
@@ -481,6 +486,9 @@ and IC. See
   bootloader has none and the application adds none.
 - ~~Which build-time symbols shipping builds define~~ — resolved from the two
   `.cproject` files: Shimmer3 (`Release`, the configuration that ships, and
-  `Debug` alike) `__MSP430F5437A__ SHIMMER3`; Shimmer3R `SHIMMER3R USE_HAL_DRIVER
-  UX_INCLUDE_USER_DEFINE_FILE DEBUG` plus the CubeMX device symbol. Everything
-  else in §7 is at its header default in both.
+  `Debug` alike) `__MSP430F5437A__ SHIMMER3`; Shimmer3R `Release`, the
+  configuration that ships, `USE_HAL_DRIVER STM32U5A5xx SHIMMER3R
+  UX_INCLUDE_USER_DEFINE_FILE AF_FFT_CMSIS AF_MAX_FRAMES=313`. `DEBUG` is
+  defined only in the Shimmer3R `Debug` configuration. The two `AF_*` symbols
+  configure the audio fingerprint (SHIMMER3R_AUDIO.md). Everything else in §7
+  is at its header default in both.
