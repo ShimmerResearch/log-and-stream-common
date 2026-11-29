@@ -908,11 +908,17 @@ fitted sensor:
 Trial and sync:
 
 `user_button_enable`, `button_mode`, `log_triggers`, `ttl_input_enable`,
-`rtc_error_enable`, `sd_error_enable`, `iammaster`, `sync`, `singletouch`,
+`rtc_error_enable`, `sd_error_enable`, `iammaster`, `sync`,
 `low_battery_autostop`, `interval`, `bluetoothDisabled`, `max_exp_len`,
 `est_exp_len`, `node`, `center`, `myid`, `Nshimmer`, `shimmername`,
 `experimentid`, `configtime`,
 `derived_channels`
+
+> **`singletouch` is neither written nor read.** The key exists
+> (`CFG_KEY_SINGLETOUCH`), but both uses are inside
+> `#if IS_SUPPORTED_SINGLE_TOUCH`, which is 0 in every build
+> ([SD_SYNC](SHIMMER3_SD_SYNC.md) §4.2). A `singletouch=` line in a
+> hand-edited file is ignored.
 
 > **`button_mode`, `log_triggers` and `ttl_input_enable` are configuration
 > byte 232** (CONFIGURATION_INFOMEM §8.3): bits 0-2, 3-4 and 5, written as
