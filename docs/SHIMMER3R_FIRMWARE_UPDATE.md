@@ -363,8 +363,23 @@ Decided 30 November 2026:
     records left in bank 2 do no harm: the boot stage adopts the firmware it
     finds, as it does any image flashed from outside.
 
-Pending:
+- **The instruction cache is invalidated** before the firmware's first read of
+  flash after each write or erase in bank 2, so the image's CRC check reads what
+  was written.
+- **The boot stage waits in Stop 0** when nothing valid is left on battery. A
+  rising edge on dock detect, the button or USB power wakes it.
 
+Pending, to settle while testing:
+
+- **Flash writes in the reset voltage range.** The boot stage moves to range 3
+  before its first write; whether range 4 would do is not checked.
+- **How a double flash error is raised.** The boot stage and the firmware both
+  expect an NMI and skip what they read; if it arrives as a fault instead, the
+  boot stage resets on a torn record.
+- **Whether SRAM4 survives a reset.** If it does not, command `0x09` restarts
+  the firmware instead of entering ST's bootloader, the boot-loop limit never
+  triggers, and the firmware cannot report its reset cause. Trial, rollback
+  and install do not use it.
 - **An LED pattern for a rolled-back update.** Today neither the boot stage nor
   the restored firmware shows one; the host learns it from the status reply
   (last update "failed and rolled back").
