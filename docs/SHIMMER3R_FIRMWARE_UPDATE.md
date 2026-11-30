@@ -284,9 +284,12 @@ Consensys does not need to change for this to be safe: its regular reads
   and reset (`JumpToBootloader()`).
 - The NMI handler notes a flash read error instead of hanging.
 
-Not done yet: USB with no SD card. Today the firmware starts USB only when the
-SD card initialised, so a unit without a working card cannot be updated over
-USB (design review question 24).
+USB with no SD card is left as it is, by decision (30 November 2026): the
+firmware starts USB only when the SD card initialised, so a unit without a
+working card does not appear on USB at all, and cannot be updated through the
+firmware over USB. It can still be updated over Bluetooth or the dock, or over
+USB through ST's bootloader by holding the button for 3 s at power-on with USB
+plugged in (the boot stage reads the button before any SD card is involved).
 
 ## 8. Tests
 
