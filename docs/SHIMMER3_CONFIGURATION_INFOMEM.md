@@ -141,6 +141,38 @@ block are three distinct regions of one 32 KB reservation, addressed through the
 `INFOMEM_MASK_RAM` / `INFOMEM_MASK_CALIB` masks. Only the first 512 bytes are
 the subject of this document.
 
+The rest of bank 2, below infomem, belongs to the firmware update (DEV-699,
+[SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) §2):
+
+| Address | Size | Content |
+|---|---|---|
+| `0x08200000` | 1000 KB | Holding area 1: a firmware image being received, or a backup copy |
+| `0x082FA000` | 1000 KB | Holding area 2: the same |
+| `0x083F4000` | 8 KB | Update status page 1 (the update records) |
+| `0x083F6000` | 8 KB | Update status page 2 |
+| `0x083F8000` | 32 KB | Infomem, to the end of bank 2 (`0x08400000`) |
+
+Nothing in the update touches infomem: the firmware's update writes are limited
+to the holding areas and the status pages, the boot stage never writes it, and
+neither release file covers it. A firmware update keeps the configuration and
+the calibration. A mass erase does not, so tools must not use one.
+
+The rest of bank 2, below infomem, belongs to the firmware update (DEV-699,
+[SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) §2):
+
+| Address | Size | Content |
+|---|---|---|
+| `0x08200000` | 1000 KB | Holding area 1: a firmware image being received, or a backup copy |
+| `0x082FA000` | 1000 KB | Holding area 2: the same |
+| `0x083F4000` | 8 KB | Update status page 1 (the update records) |
+| `0x083F6000` | 8 KB | Update status page 2 |
+| `0x083F8000` | 32 KB | Infomem, to the end of bank 2 (`0x08400000`) |
+
+Nothing in the update touches infomem: the firmware's update writes are limited
+to the holding areas and the status pages, the boot stage never writes it, and
+neither release file covers it. A firmware update keeps the configuration and
+the calibration. A mass erase does not, so tools must not use one.
+
 ### 1.4 Bluetooth transfer
 
 `GET_INFOMEM_COMMAND` and `SET_INFOMEM_COMMAND` are **paged, with a hard cap of

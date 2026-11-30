@@ -85,6 +85,12 @@ through Shimmer3. `FW_IDENTIFIER` identifies the application: **3 = LogAndStream
 > the source tree. Shimmer3R is 10 / 3. A reader grepping the file for
 > `DEVICE_VER` sees both and should check the `#if`.
 
+**Shimmer3R's boot stage has a version of its own** (DEV-699), `BOOT_STAGE_VERSION`
+in `BootStage/`, currently 1. It is stored right after the boot stage's vector
+table, at `0x08000040`: the word `0x544F4F42` ("BOOT") and then the version
+(32 bits). The capability query reports it (bytes 2-3). It changes only when the
+boot stage does, not with the firmware version.
+
 ## 3. The linkable version record
 
 ```c
@@ -124,6 +130,8 @@ the version out of a binary without running it or parsing symbols.
 | SD file header, offsets 30-31 | `DEVICE_VER` | Big-endian |
 | Calibration dump header, bytes 2-9 | `DEVICE_VER`, `FW_IDENTIFIER`, major, minor, patch | **Little-endian** |
 | Factory test report, first line | `FW_VERSION_STRING` | Text |
+| Shimmer3R image header, `0x08008400` (DEV-699) | major at offset 8, minor at 10, patch at 11 | Little-endian. A fixed address, unlike `.version` (§3) |
+| Shimmer3R update status reply, bytes 8-11 | major, minor, patch of the running firmware | Little-endian; [SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) §7.2 |
 
 > **The SD header stores these big-endian and the calibration blob stores them
 > little-endian.** The SD header code carries the comment "*little endian in fw,
@@ -185,6 +193,12 @@ between. The test side is
 2. Confirm the other platform still builds against it if `common` changed. Every
    pull request now builds its own platform in CI (`build-check.yml`); the other
    platform needs its own pull request bumping the pin.
+   - **Shimmer3R, first release with the boot stage only:** set
+     `FWU_MIN_IMAGE_VERSION` (`FwUpdate/shimmer_fwu_session.h`, now `v1.01.028`)
+     to the version this run will give the release. The update commands never
+     install anything older ([SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md)
+     §7.3). Raise it again only if a later boot stage needs something older
+     firmware lacks.
 
 **Candidate — `build-release-firmware.yml`**, by workflow_dispatch:
 
@@ -192,6 +206,11 @@ between. The test side is
    (`scripts/increment_version.sh`), builds the shipping configuration, commits
    the bump, tags the platform repository and this one, and publishes a GitHub
    **pre-release** with the image and `build-info.json`.
+   Shimmer3R publishes two images (DEV-699): `<tag>.hex`, the boot stage and the
+   firmware together, under the name releases have always had, and
+   `<tag>_update.hex`, the firmware alone, which the update commands send.
+   `build-info.json` records both (`image` and `update_image`, each with its
+   SHA-256), and the promote gate checks both.
    The Jira fix version is created **unreleased**.
 4. `dry_run: true` builds and uploads the image as a workflow artifact without
    committing, tagging, releasing or touching Jira. Use it to check a release
@@ -199,7 +218,9 @@ between. The test side is
 
 **Test the candidate**
 
-5. Flash the image from the pre-release, never a local build.
+5. Flash the image from the pre-release, never a local build. On Shimmer3R that
+   is `<tag>.hex`, the combined one; test `<tag>_update.hex` by an update
+   through the running firmware.
 6. Confirm `fw_version_struct` survives into the binary (§3), and run the
    factory self-test and check that its version line matches.
 7. Cover the required items and attach the reports to the pre-release
@@ -229,13 +250,18 @@ traceable to a tag.
   **not fixed**: Shimmer3 allocates `.version` into `FLASH` wherever the
   linker puts it, and Shimmer3R uses `INSERT AFTER .text`. A tool must take
   the address from the `.map` file of the specific build, or search the image
-  for the record; no constant offset exists to document.
+  for the record; no constant offset exists to document. Shimmer3R builds with
+  the boot stage (DEV-699) also carry the version in the image header at the
+  fixed address `0x08008400` (§4).
 - **Whether a release process document exists elsewhere.** The checklist in §7
   was originally assembled from the constraints found in the source. Its
   candidate → test → promote shape is now enforced by the workflows themselves,
   so the workflows are the authority if the two ever disagree.
-- ~~Anti-rollback or version-downgrade protection~~ — resolved: **none**.
-  Shimmer3R boots into ST's system-memory bootloader (see
-  [SHIMMER3_BUILD_AND_PROGRAMMING.md](SHIMMER3_BUILD_AND_PROGRAMMING.md)),
-  which has no version awareness, and Shimmer3's BSL likewise; the application
-  adds none. Any image that programs is accepted.
+- ~~Anti-rollback or version-downgrade protection~~ — resolved: **none on
+  Shimmer3; on Shimmer3R, only for the update commands (DEV-699)**. They refuse
+  an older version unless Start allows it, and never install one older than
+  `FWU_MIN_IMAGE_VERSION`, the first release with the boot stage
+  ([SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) §7.3). ST's
+  system-memory bootloader and the dock, the recovery routes, have no version
+  awareness and accept any image that programs; so does Shimmer3's BSL. See
+  [SHIMMER3_BUILD_AND_PROGRAMMING.md](SHIMMER3_BUILD_AND_PROGRAMMING.md).
