@@ -274,6 +274,19 @@ error, 12 no session, 13 bad image, 14 the records are full (reset first).
 Consensys does not need to change for this to be safe: its regular reads
 (MAC, version, battery every 3 s over USB) simply see the unit come back.
 
+**Every host that flashes through ST's bootloader or the dock** (Consensys,
+the web app, the DEV-1414 procedure) must refuse a file from before the boot
+stage when the unit has one, because that file would remove the boot stage
+(section 9):
+
+- The unit has a boot stage if it answers the capability query.
+- A file is from a release with a boot stage if it holds the image header's
+  magic `S3RF` (`0x46523353`, little-endian) at `0x08008400`. Both release
+  files do, the update hex and the combined hex. A combined hex also holds
+  the boot stage's marker `BOOT` (`0x544F4F42`) at `0x08000040`.
+- A unit that does not answer the capability query has no boot stage to lose:
+  any release may be flashed to it.
+
 ### 7.5 Firmware hooks
 
 - `Shimmer_Driver/hal_FwUpdate.c` gives the session its flash (bank 2 only,
@@ -328,15 +341,22 @@ Decided 30 November 2026:
 - **Images are not signed.** Any image with the right magic, product, link
   address and CRC is accepted. Signing would need a new header version; the
   header's two reserved words stay `0xFFFFFFFF` until then.
-- **Going back to a release from before the boot stage is allowed.** The update
-  commands cannot do it: such an image has no header, so End refuses it as a
-  bad image. ST's bootloader and the dock can, and because an old release
-  starts at `0x08000000`, flashing one replaces the boot stage. The unit then
-  works as before this scheme, with no trial or rollback, until the next
-  update to a release with a boot stage, which the host sends as the combined
-  hex (the unit no longer answers the capability query) and which brings the
-  boot stage back. The records left in bank 2 do no harm: the boot stage adopts
-  the firmware it finds, as it does any image flashed from outside.
+- **No going back below the first release with a boot stage.** Older
+  versions are allowed down to that release, not past it, because an older
+  release starts at `0x08000000` and flashing it removes the boot stage.
+  - **The update commands already enforce it.** A release from before the boot
+    stage has no image header, so End refuses it as a bad image.
+  - **ST's bootloader and the dock cannot enforce it**: they write whatever
+    file they are given, and the boot stage is not write-protected. So every
+    host that flashes that way must check the file first (the rule in
+    section 7.4).
+  - **If it happens anyway** (a host without the check, or STM32CubeProgrammer
+    by hand), the unit is not bricked. It works as before this scheme, with no
+    trial or rollback, until the next update to a release with a boot stage.
+    The host sends that as the combined hex, because the unit no longer
+    answers the capability query, and it brings the boot stage back. The
+    records left in bank 2 do no harm: the boot stage adopts the firmware it
+    finds, as it does any image flashed from outside.
 
 Pending:
 
