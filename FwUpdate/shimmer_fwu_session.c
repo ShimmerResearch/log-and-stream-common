@@ -75,6 +75,13 @@ compareVersion(uint16_t aMaj, uint8_t aMin, uint8_t aPat, uint16_t bMaj, uint8_t
   return (a > b) - (a < b);
 }
 
+static bool belowFloor(uint16_t maj, uint8_t min, uint8_t pat)
+{
+  return compareVersion(maj, min, pat, FWU_MIN_IMAGE_VERSION_MAJOR,
+             FWU_MIN_IMAGE_VERSION_MINOR, FWU_MIN_IMAGE_VERSION_PATCH)
+      < 0;
+}
+
 /* CRC of an image in flash, its header's CRC field counted as 0xFFFFFFFF */
 static bool imageCrcInFlash(uint32_t addr, uint32_t length, uint32_t *crcOut)
 {
@@ -194,6 +201,10 @@ fwu_result_code_t ShimFwu_sessionStart(fwu_link_t link, const uint8_t *args)
   if (!readRunningHeader(&running) || !rec.confirmedValid)
   {
     return done(FWU_FLASH_ERROR); /* the boot stage records the running image at every start */
+  }
+  if (belowFloor(major, minor, patch))
+  {
+    return done(FWU_REFUSED_BELOW_FLOOR); /* the flag does not lift this */
   }
   if ((flags & FWU_START_FLAG_ALLOW_OLDER) == 0U
       && compareVersion(major, minor, patch, running.verMajor, running.verMinor,
@@ -341,6 +352,13 @@ fwu_result_code_t ShimFwu_sessionEnd(fwu_link_t link)
     return done(FWU_BAD_IMAGE);
   }
   /* the image's own version, not only what Start said */
+  if (belowFloor(hdr.verMajor, hdr.verMinor, hdr.verPatch))
+  {
+    append(FWU_REC_INVALIDATE, (fwu_loc_t) s.dest, 0U, 0U, 0U);
+    append(FWU_REC_RESULT, FWU_LOC_NONE, FWU_RESULT_INCOMPLETE, 0U, 0U);
+    endSession();
+    return done(FWU_REFUSED_BELOW_FLOOR);
+  }
   if (!s.allowOlder && readRunningHeader(&running)
       && compareVersion(hdr.verMajor, hdr.verMinor, hdr.verPatch,
              running.verMajor, running.verMinor, running.verPatch)

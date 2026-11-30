@@ -176,8 +176,8 @@ static void freshUnit(void)
   memset(written, 0, FLASH_BYTES / 16U);
   simWrite16(FWU_BOOT_VERSION_ADDR, (uint8_t[16]){ 0 }); /* placeholder, rewritten below */
   memcpy(&mem[FWU_BOOT_VERSION_ADDR - FLASH_BASE_ADDR], marker, sizeof(marker));
-  crcOld = makeImage(imgOld, 1U, 1U, 28U, 1U);
-  crcNew = makeImage(imgNew, 1U, 1U, 29U, 2U);
+  crcOld = makeImage(imgOld, 1U, 1U, 30U, 1U);
+  crcNew = makeImage(imgNew, 1U, 1U, 31U, 2U);
   putImage(FWU_APP_ADDR, imgOld);
   ShimFwu_scan(&flashOps, &store, &st);
   ShimFwu_append(&flashOps, &store, FWU_REC_ADOPT, FWU_LOC_APP, 0U, crcOld, IMG_LEN);
@@ -205,7 +205,7 @@ startArgs(uint8_t *a, uint32_t len, uint16_t maj, uint8_t min, uint8_t pat, uint
 static fwu_result_code_t startNew(fwu_link_t link)
 {
   uint8_t a[FWU_START_ARGS_LEN];
-  startArgs(a, IMG_LEN, 1U, 1U, 29U, crcNew, 0U);
+  startArgs(a, IMG_LEN, 1U, 1U, 31U, crcNew, 0U);
   return ShimFwu_sessionStart(link, a);
 }
 
@@ -310,7 +310,7 @@ static void test_good_update(void)
   freshUnit();
   ShimFwu_sessionStatus(st);
   expectU("running state confirmed", st[7], 0U);
-  expectU("running version patch 28", st[11], 28U);
+  expectU("running version patch 30", st[11], 30U);
 
   expectU("first Start: busy making the backup", startNew(FWU_LINK_USB), FWU_BUSY);
   expectTrue("backup queued a task", runsQueued > 0);
@@ -333,7 +333,7 @@ static void test_good_update(void)
   ShimFwu_sessionInit(&platform);
   ShimFwu_sessionStatus(st);
   expectU("running on trial", st[7], 1U);
-  expectU("running the new version", st[11], 29U);
+  expectU("running the new version", st[11], 31U);
   ShimFwu_sessionHealthy();
   ShimFwu_sessionStatus(st);
   expectU("confirmed", st[7], 0U);
@@ -444,18 +444,29 @@ static void test_refusals(void)
   ShimFwu_sessionSetMinBatteryPercent(FWU_MIN_BATTERY_PERCENT);
   batteryMv = 4000U;
 
-  startArgs(a, IMG_LEN, 1U, 1U, 27U, crcNew, 0U);
+  startArgs(a, IMG_LEN, 1U, 1U, 29U, crcNew, 0U);
   expectU("older version", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_REFUSED_OLDER);
-  startArgs(a, IMG_LEN, 1U, 1U, 27U, crcNew, FWU_START_FLAG_ALLOW_OLDER);
+  startArgs(a, IMG_LEN, 1U, 1U, 29U, crcNew, FWU_START_FLAG_ALLOW_OLDER);
   expectU("older with the flag", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_BUSY);
   ShimFwu_sessionAbort(FWU_LINK_USB);
-  startArgs(a, IMG_LEN, 1U, 1U, 28U, crcNew, 0U);
+  startArgs(a, IMG_LEN, FWU_MIN_IMAGE_VERSION_MAJOR, FWU_MIN_IMAGE_VERSION_MINOR,
+      FWU_MIN_IMAGE_VERSION_PATCH, crcNew, FWU_START_FLAG_ALLOW_OLDER);
+  expectU("down to the floor with the flag", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_BUSY);
+  ShimFwu_sessionAbort(FWU_LINK_USB);
+  startArgs(a, IMG_LEN, FWU_MIN_IMAGE_VERSION_MAJOR, FWU_MIN_IMAGE_VERSION_MINOR,
+      FWU_MIN_IMAGE_VERSION_PATCH - 1U, crcNew, FWU_START_FLAG_ALLOW_OLDER);
+  expectU("below the floor, even with the flag",
+      ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_REFUSED_BELOW_FLOOR);
+  startArgs(a, IMG_LEN, 1U, 0U, 99U, crcNew, FWU_START_FLAG_ALLOW_OLDER);
+  expectU("an older minor is below the floor",
+      ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_REFUSED_BELOW_FLOOR);
+  startArgs(a, IMG_LEN, 1U, 1U, 30U, crcNew, 0U);
   expectU("same version is allowed", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_BUSY);
   ShimFwu_sessionAbort(FWU_LINK_USB);
-  startArgs(a, FWU_IMAGE_MAX_BYTES + 16U, 1U, 1U, 29U, crcNew, 0U);
+  startArgs(a, FWU_IMAGE_MAX_BYTES + 16U, 1U, 1U, 31U, crcNew, 0U);
   expectU("larger than a holding area", ShimFwu_sessionStart(FWU_LINK_USB, a),
       FWU_REFUSED_TOO_LARGE);
-  startArgs(a, IMG_LEN + 1U, 1U, 1U, 29U, crcNew, 0U);
+  startArgs(a, IMG_LEN + 1U, 1U, 1U, 31U, crcNew, 0U);
   expectU("length not a multiple of 16", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_BAD_LENGTH);
   expectU("Data with no session", sendBlock(FWU_LINK_USB, imgNew, 0U, 112U), FWU_NO_SESSION);
   expectU("End with no session", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_NO_SESSION);
@@ -465,6 +476,21 @@ static void test_refusals(void)
   bootStageInstall();
   ShimFwu_sessionInit(&platform);
   expectU("no update during a trial", startNew(FWU_LINK_USB), FWU_REFUSED_ON_TRIAL);
+}
+
+/* Start with these args, send the image whole, and End */
+static fwu_result_code_t sendClaimed(const uint8_t *args, const uint8_t *img)
+{
+  while (ShimFwu_sessionStart(FWU_LINK_USB, args) == FWU_BUSY)
+  {
+    ShimFwu_sessionRun();
+  }
+  for (uint32_t off = 0U; off < IMG_LEN; off += 112U)
+  {
+    uint32_t n = (IMG_LEN - off < 112U) ? IMG_LEN - off : 112U;
+    sendBlock(FWU_LINK_USB, img, off, n);
+  }
+  return ShimFwu_sessionEnd(FWU_LINK_USB);
 }
 
 static void test_bad_image(void)
@@ -486,21 +512,22 @@ static void test_bad_image(void)
   /* an image whose own header is older than Start claimed */
   uint8_t older[IMG_LEN];
   freshUnit();
-  uint32_t c = makeImage(older, 1U, 1U, 20U, 9U);
+  uint32_t c = makeImage(older, 1U, 1U, 29U, 9U);
   uint8_t a[FWU_START_ARGS_LEN];
-  startArgs(a, IMG_LEN, 1U, 1U, 30U, c, 0U);
-  fwu_result_code_t r;
-  while ((r = ShimFwu_sessionStart(FWU_LINK_USB, a)) == FWU_BUSY)
-  {
-    ShimFwu_sessionRun();
-  }
-  for (uint32_t off = 0U; off < IMG_LEN; off += 112U)
-  {
-    uint32_t n = (IMG_LEN - off < 112U) ? IMG_LEN - off : 112U;
-    sendBlock(FWU_LINK_USB, older, off, n);
-  }
-  expectU("End checks the image's own version",
-      ShimFwu_sessionEnd(FWU_LINK_USB), FWU_REFUSED_OLDER);
+  startArgs(a, IMG_LEN, 1U, 1U, 32U, c, 0U);
+  expectU("End checks the image's own version", sendClaimed(a, older), FWU_REFUSED_OLDER);
+
+  /* below the floor in its own header, though Start claimed more and set the flag */
+  freshUnit();
+  c = makeImage(older, FWU_MIN_IMAGE_VERSION_MAJOR, FWU_MIN_IMAGE_VERSION_MINOR,
+      FWU_MIN_IMAGE_VERSION_PATCH - 1U, 9U);
+  startArgs(a, IMG_LEN, 1U, 1U, 32U, c, FWU_START_FLAG_ALLOW_OLDER);
+  expectU("End checks the image against the floor", sendClaimed(a, older),
+      FWU_REFUSED_BELOW_FLOOR);
+  fwu_state_t rec2;
+  readState(&rec2);
+  expectFalse("nothing to install below the floor", rec2.installPending);
+  expectU("no reset below the floor", resets, 0);
 }
 
 int main(void)

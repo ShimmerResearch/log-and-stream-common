@@ -31,10 +31,21 @@
   2U /* after a successful End, time for the reply to go */
 /* Install refused below this charge (percent) unless on external power.
  * Changeable at run time with ShimFwu_sessionSetMinBatteryPercent(). */
-#define FWU_MIN_BATTERY_PERCENT    40U
+#define FWU_MIN_BATTERY_PERCENT     40U
+
+/* The oldest firmware these commands install, whatever the Start flags say:
+ * the first release with the boot stage. A release from before it starts at
+ * 0x08000000, so it cannot run from the app slot, and it is the boot stage's
+ * own place it would take. ST's bootloader and the dock, the recovery routes,
+ * have no such limit. Set to the version of the first boot-stage release when
+ * it is cut; raise it if a later boot stage needs something older firmware
+ * lacks. */
+#define FWU_MIN_IMAGE_VERSION_MAJOR 1U
+#define FWU_MIN_IMAGE_VERSION_MINOR 1U
+#define FWU_MIN_IMAGE_VERSION_PATCH 28U
 
 /* Start flags */
-#define FWU_START_FLAG_ALLOW_OLDER 0x01U
+#define FWU_START_FLAG_ALLOW_OLDER  0x01U /* down to FWU_MIN_IMAGE_VERSION */
 
 /* Which link a command came in on. A session belongs to the link that started
  * it. */
@@ -62,6 +73,7 @@ typedef enum
   FWU_NO_SESSION = 12,
   FWU_BAD_IMAGE = 13, /* header, length or CRC check failed at End */
   FWU_RECORDS_FULL = 14,
+  FWU_REFUSED_BELOW_FLOOR = 15, /* older than FWU_MIN_IMAGE_VERSION */
 } fwu_result_code_t;
 
 typedef enum
