@@ -311,3 +311,35 @@ a power cut at every record of an update and at every step of a compaction, and
 whole updates through the decision: a good one, one that never confirms and is
 rolled back, an abandoned download, a flash from outside, and 120 updates in a
 row through several compactions.
+
+## 9. Decisions and pending items
+
+Decided 30 November 2026:
+
+- **The boot stage is not write-protected.** No option byte locks its 32 KB.
+  The firmware never writes it (its flash writes are limited to bank 2), but
+  ST's bootloader and the dock can, so a combined hex or an old release
+  flashed that way replaces it. Revisit once the boot stage has been in the
+  field for a while.
+- **Healthy means 10 s of the main loop.** Bluetooth failing to start
+  (DEV-1444) does not stop a trial being confirmed: it has nothing to do with
+  the update unless it fails during one, and a unit with a Bluetooth fault
+  could otherwise never be updated.
+- **Images are not signed.** Any image with the right magic, product, link
+  address and CRC is accepted. Signing would need a new header version; the
+  header's two reserved words stay `0xFFFFFFFF` until then.
+- **Going back to a release from before the boot stage is allowed.** The update
+  commands cannot do it: such an image has no header, so End refuses it as a
+  bad image. ST's bootloader and the dock can, and because an old release
+  starts at `0x08000000`, flashing one replaces the boot stage. The unit then
+  works as before this scheme, with no trial or rollback, until the next
+  update to a release with a boot stage, which the host sends as the combined
+  hex (the unit no longer answers the capability query) and which brings the
+  boot stage back. The records left in bank 2 do no harm: the boot stage adopts
+  the firmware it finds, as it does any image flashed from outside.
+
+Pending:
+
+- **An LED pattern for a rolled-back update.** Today neither the boot stage nor
+  the restored firmware shows one; the host learns it from the status reply
+  (last update "failed and rolled back").
