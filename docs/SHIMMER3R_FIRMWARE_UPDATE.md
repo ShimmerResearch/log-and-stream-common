@@ -183,10 +183,26 @@ peripheral, after checking it against the software CRC), and acts on
 watchdog with a long first timeout, about 65 s, which covers the firmware's
 start-up; the firmware sets its own 10 s timeout once it is up.
 
-It passes three words to the firmware in the last 32 bytes of SRAM4
-(`FwUpdate/shimmer_fwu_handoff.h`): the reset cause, a request for ST's
-bootloader, and the count of starts in a row that never got healthy. The
-firmware clears that count after 10 s of running its main loop.
+It passes three words to the firmware in the RTC backup registers 24-31
+(`FwUpdate/shimmer_fwu_handoff.h`), which keep their contents across every
+reset while the battery is connected: the reset cause, a request for ST's
+bootloader, and the count of starts in a row that never got healthy. None of
+them lasts long:
+
+| Word | Written | Cleared or replaced |
+|---|---|---|
+| Request for ST's bootloader | by the firmware on `0x09`, just before it resets | by the boot stage as soon as it reads it |
+| Reset cause | by the boot stage at every start | at the next start |
+| Starts that never got healthy | +1 by the boot stage at each start of the confirmed firmware | set to 0 by the firmware after 10 s of its main loop |
+
+The update's own state (install, trial, confirm, result) is in the flash
+records, never here. A backup-domain reset clears the registers: the firmware's
+LSE recovery (DEV-866) forces one when the crystal will not start, and a flat
+battery or a tamper event does too. The block then reads as invalid and the
+next start uses defaults: no request, a count of 0. On a unit whose LSE
+recovery runs at every start, the count therefore never reaches its limit.
+The firmware's own backup registers are 0 and 19
+([timekeeping](SHIMMER3_TIMEKEEPING.md)).
 
 `scripts/fwu_make_images.py` (firmware repository) stamps the firmware's
 header with its length and CRC and writes `LogAndStream_Shimmer3R_update.hex`
@@ -197,8 +213,7 @@ which file goes where.
 
 Not yet checked on hardware. To confirm against RM0456 and on the bench: the NMI
 on a flash read error, flash writes in the reset voltage range (the boot stage
-moves to range 3 first), whether SRAM4 keeps its contents across a reset, and
-which Stop level keeps the wake-up lines.
+moves to range 3 first), and which Stop level keeps the wake-up lines.
 
 ## 7. Updating over USB
 
@@ -368,6 +383,8 @@ Decided 30 November 2026:
   was written.
 - **The boot stage waits in Stop 0** when nothing valid is left on battery. A
   rising edge on dock detect, the button or USB power wakes it.
+- **The hand-off block is in the RTC backup registers 24-31**, not RAM, so it
+  survives a reset whatever the option bytes say about SRAM (section 6).
 
 Pending, to settle while testing:
 
@@ -376,10 +393,6 @@ Pending, to settle while testing:
 - **How a double flash error is raised.** The boot stage and the firmware both
   expect an NMI and skip what they read; if it arrives as a fault instead, the
   boot stage resets on a torn record.
-- **Whether SRAM4 survives a reset.** If it does not, command `0x09` restarts
-  the firmware instead of entering ST's bootloader, the boot-loop limit never
-  triggers, and the firmware cannot report its reset cause. Trial, rollback
-  and install do not use it.
 - **An LED pattern for a rolled-back update.** Today neither the boot stage nor
   the restored firmware shows one; the host learns it from the status reply
   (last update "failed and rolled back").

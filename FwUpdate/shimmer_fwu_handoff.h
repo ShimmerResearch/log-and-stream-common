@@ -2,8 +2,10 @@
  * shimmer_fwu_handoff.h
  *
  * DEV-699: the few words the boot stage and the Shimmer3R firmware pass each
- * other in RAM across a reset. They sit in the top 32 bytes of SRAM4, which
- * the firmware's start-up code never clears (nothing is linked there).
+ * other across a reset. They sit in the RTC backup registers 24-31
+ * (TAMP_BKP24R to TAMP_BKP31R), which keep their contents across every reset
+ * and for as long as the battery powers the backup domain. The firmware's own
+ * backup registers are 0 and 19 (rtc.c).
  *
  * - resetCause: RCC_CSR as the boot stage found it. The boot stage clears the
  *   flags, so the firmware reads the cause from here.
@@ -13,10 +15,16 @@
  *   reach the healthy point. The boot stage counts up; the firmware clears it
  *   once healthy.
  *
- * A power cut loses the block, which is what a boot-loop counter wants. Whether
- * SRAM4 keeps its contents across a system reset depends on option bytes, to be
- * read on a bench unit; if it does not, the block reads as invalid and the
- * counter simply never reaches its limit.
+ * None of it is kept for long: the boot stage clears the request as it reads
+ * it and writes the reset cause at every start, and the firmware clears the
+ * count once healthy. The update's own state is in the flash records, never
+ * here. A backup-domain reset (the LSE recovery in main.c, DEV-866), a tamper
+ * event or a flat battery clears the registers; the block then reads as
+ * invalid, and the next start uses defaults.
+ *
+ * Reading needs the RTC APB clock, and writing needs the backup domain's write
+ * protection off (PWR_DBPR.DBP). The boot stage and the firmware each turn
+ * those on before they use the block.
  */
 
 #ifndef SHIMMER_FWU_HANDOFF_H
@@ -25,8 +33,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define FWU_HANDOFF_ADDR \
-  0x28003FE0UL /* SRAM4 (16 KB at 0x28000000), last 32 bytes */
+/* TAMP_BKP24R, non-secure alias: TAMP_BASE_NS (0x46007C00) + 0x160. The boot
+ * stage and the firmware check it against the CMSIS definition at build time. */
+#define FWU_HANDOFF_ADDR          0x46007D60UL
 #define FWU_HANDOFF_MAGIC         0x46484453UL /* "SDHF" */
 #define FWU_REQUEST_ST_BOOTLOADER 0xB0071D0FUL
 
