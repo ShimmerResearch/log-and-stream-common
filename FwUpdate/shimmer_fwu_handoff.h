@@ -5,12 +5,13 @@
  * other in RAM across a reset. They sit in the top 32 bytes of SRAM4, which
  * the firmware's start-up code never clears (nothing is linked there).
  *
- *   resetCause         RCC_CSR as the boot stage found it. The boot stage
- * clears the flags, so the firmware reads the cause from here. bootloaderRequest
- * set by the firmware (command 0x09) before it resets; the boot stage then
- * enters ST's bootloader before it starts the watchdog. failedStarts starts in
- * a row of the confirmed firmware that did not reach the healthy point. The
- * boot stage counts up, the firmware clears it once healthy.
+ * - resetCause: RCC_CSR as the boot stage found it. The boot stage clears the
+ *   flags, so the firmware reads the cause from here.
+ * - bootloaderRequest: set by the firmware (command 0x09) before it resets.
+ *   The boot stage then enters ST's bootloader before it starts the watchdog.
+ * - failedStarts: starts in a row of the confirmed firmware that did not
+ *   reach the healthy point. The boot stage counts up; the firmware clears it
+ *   once healthy.
  *
  * A power cut loses the block, which is what a boot-loop counter wants. Whether
  * SRAM4 keeps its contents across a system reset depends on option bytes, to be
