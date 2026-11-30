@@ -241,11 +241,16 @@ silently disable the internal ADC channel
 ([SHIMMER3_CONFIGURATION_INFOMEM.md](SHIMMER3_CONFIGURATION_INFOMEM.md) §10.1).
 
 Enabling skin temperature or the resistance amplifier forces that same internal
-ADC channel **on**, which then collides with GSR — and the force-on rule runs
-**after** the exclusion rule, so a stored image can hold both bits at once. The
-collision is resolved again when the channel list is built, and there GSR wins:
-skin temperature simply does not stream while GSR is on. The ordering and its
-consequence are in
+ADC channel **on**, but only while GSR (and ExG) leave the input free. With GSR
+on, GSR keeps it: the internal ADC channel stays off and skin temperature does
+not stream while GSR is on.
+
+Firmware built before DEV-997 ran the force-on after the exclusion and
+regardless of it, so a stored image could hold both bits at once. On Shimmer3
+that firmware then packs `GSR_RAW` and `INTERNAL_ADC_1` together and the input
+GSR reads is not converted, so its GSR data is wrong in that configuration; on
+Shimmer3R the channel builder drops the ADC channel again and GSR is unaffected.
+The details are in
 [SHIMMER3_CONFIGURATION_INFOMEM.md](SHIMMER3_CONFIGURATION_INFOMEM.md) §10.2.
 
 > **GSR also needs the expansion rail switched on, and nothing derives that.**
