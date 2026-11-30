@@ -20,7 +20,10 @@ firmware's only use of it is to phase its LEDs with the centre's (§7).
 >   `ShimSdSync_ledPhaseOffsetPtrGet` in `SDSync/shimmer_sd_sync.c` and
 >   `ShimLeds_getLedTime` in `LEDs/shimmer_leds.c`. §6.3 also postdates it;
 >   it was read from `ShimSdSync_startBtForSync`, each platform's
->   `ShimSdSync_init` call and its `BtStop()`.
+>   `ShimSdSync_init` call and its `BtStop()`. §6.2.1 was read at `e689112`:
+>   `ShimSens_startSdLog` in `Sensing/shimmer_sensing.c`, and
+>   `ShimSdSync_start`, `ShimSdSync_handleSyncTimerTriggerCenter` and
+>   `ShimSdSync_handleSyncTimerTriggerNode` in `SDSync/shimmer_sd_sync.c`.
 > - **Platform firmware:** `shimmer3-firmware` @ `2765ff4`;
 >   `shimmer3r-firmware` @ `a8f105e5`. §6.3's Shimmer3 side postdates `2765ff4`,
 >   whose `ShimSdSync_init` start callback is still `InitialiseBtAfterBoot`. It
@@ -334,6 +337,44 @@ window. `syncNodeWinExpire` extends by `SYNC_EXTEND` on each response while
 below the limit, so a node in active conversation keeps its window open.
 
 `rcNodeReboot` bounds how long a node waits before restarting its radio.
+
+### 6.2.1 When each unit's radio comes on
+
+Every unit counts its sync cycle from the moment it starts logging, not from a
+time it shares with the others. `ShimSens_startSdLog()`
+(`Sensing/shimmer_sensing.c`) calls `ShimSdSync_start()`, and that zeroes
+`syncCnt` (`ShimSdSync_resetSyncVariablesDuringSyncStart()`). When a log starts
+on leaving the dock, the cycle starts at the undock. From there:
+
+| Unit | Radio on |
+|---|---|
+| Centre | At `syncCnt` = 1 of every cycle, for the whole log. It then works through the node table from `SYNC_BOOT` (§6.1) |
+| Node, before it has synced | At `syncCnt` = `SYNC_CD`, for `SYNC_WINDOW_N` seconds at a time, with `SYNC_CD` off between windows (the restarts at `SYNC_CD * (n + 1) + SYNC_WINDOW_N * n`). It is listening almost all the time |
+| Node that has synced | Off, then on again about one cycle after the centre last reached it (below) |
+
+**A node is re-timed from each sync.** Its first result is discarded (§4.3),
+and it listens again at once. After the next, it turns its radio off and moves
+`syncCnt` to `SYNC_CD * rcNodeReboot + SYNC_WINDOW_N * (SYNC_NEXT2MATCH - 1)`.
+Its next cycle therefore starts `estLen3` minus that after the sync, and its
+radio comes on `SYNC_CD` later. With a 200 s cycle (`rcNodeReboot` 4, so
+`syncCnt` 58), that is 144 s after the sync. The node expects the centre about
+one cycle after it was last reached, and opens its window early in case the
+centre's pass takes longer.
+
+What this does:
+
+- **Radios start at different times.** In the first cycle each node's radio
+  comes on `SYNC_CD` after its own log start. A group undocked one after
+  another lights the blue indication (LED_FEEDBACK §3.4) on a different second
+  on each unit. From a node's first sync on, its radio follows the time the
+  centre reached it, which differs from node to node by the centre's order
+  through the table.
+- **The time between one node's offsets varies around `estLen3`.** It depends
+  on when in each pass the centre reaches that node, and whether the node is
+  between two windows then. On the bench (Nov 2026) the group was six units,
+  four Shimmer3s lifted out by hand and two Shimmer3Rs undocked together, with
+  a 200 s cycle. The time between one node's offsets ranged from 2.5 to 4.6 min.
+  In a 30 min log three nodes had nine offsets and one had eight.
 
 ### 6.3 Starting and stopping the radio
 
