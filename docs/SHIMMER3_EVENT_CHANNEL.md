@@ -14,7 +14,7 @@ The code:
 
 - `Events/`: `shimmer_events.c` and `shimmer_event_record.c`;
 - `Button/`: `shimmer_button.c` and `shimmer_button_gesture.c`;
-- the TTL capture on each platform: `5xx_HAL/hal_TA0.c` on Shimmer3 and
+- the TTL capture on each platform: `Shimmer_Driver/5xx_HAL/hal_TA0.c` on Shimmer3 and
   `Shimmer_Driver/hal_EventCapture.c` on Shimmer3R.
 
 ## 1. Turning it on
@@ -71,7 +71,8 @@ On a Shimmer3R SR48-6-0 board, validation takes both inputs out:
 
 The button interrupt only takes the edge's direction and the time
 (`RTC_get64()`), and queues them in a 16-entry ring for `TASK_EVENT_CHANNEL`,
-the lowest-priority task. Everything else runs in the main loop.
+the lowest-priority task on Shimmer3 (on Shimmer3R only `TASK_AUDIO` is below
+it). Everything else runs in the main loop.
 
 | | Edge direction from | Press is |
 |---|---|---|
@@ -222,7 +223,8 @@ data file does. Its header also carries the data file's initial timestamp
 
 A new session's number is one past the highest this Shimmer has used under
 `data/<experiment>/` or under the same path in any companion root, which today
-is `events/<experiment>/` (`ShimSdDataFile_setBasedir()`). A host that deletes only `data/`, as
+are `events/<experiment>/` and `audio/<experiment>/` (`sdCompanionRoots`,
+`ShimSdDataFile_setBasedir()`). A host that deletes only `data/`, as
 Consensys' Clear SD does, leaves the event files behind, and a number counted
 from `data/` alone would come round again and put the next session's event
 files in among them.
@@ -296,7 +298,8 @@ Record:
 ### 4.3 What is written when
 
 The event file follows the data file but never delays it. Its open, split and
-one-minute sync wait for `TASK_EVENT_CHANNEL`, the lowest-priority task; only
+one-minute sync wait for `TASK_EVENT_CHANNEL`, the lowest-priority task apart
+from Shimmer3R's `TASK_AUDIO`; only
 the close at the end of a session is done at once.
 
 - **Session start.** When the data file opens (`ShimSdDataFile_fileInit()`),
