@@ -4,11 +4,11 @@
  * See shimmer_fwu_session.h.
  *
  * Order of an update, as the records see it:
- *   (first update after a flash from outside) BACKUP_START, BACKUP_DONE
- *   Start   -> DL_START into the holding area that is not the copy
- *   Data... -> pages erased as the blocks reach them, each block written once
- *   End     -> image checked, INSTALL, reset; the boot stage takes it from
- * there healthy -> CONFIRM, if the running image is the trial
+ * - the first update after a flash from outside: BACKUP_START, BACKUP_DONE;
+ * - Start: DL_START into the holding area that is not the copy;
+ * - each Data: pages erased as the blocks reach them, each block written once;
+ * - End: the image checked, INSTALL, a reset; the boot stage takes it on;
+ * - healthy: CONFIRM, if the running image is the trial.
  */
 
 #include "shimmer_fwu_session.h"
