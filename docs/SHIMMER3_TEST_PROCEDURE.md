@@ -211,7 +211,7 @@ What the suites cover today:
 | `test_rtc` | `RTC/shimmer_rtc.c` | ×2 | Every day from 2000 to 2099 round-trips; leap years; date validation |
 | `test_battery` | `Battery/shimmer_battery.c` | ×2 | Charge-band hysteresis, charger states, LED colours, low-battery auto-stop |
 | `test_boards` | `Boards/shimmer_boards.c` | ×2 | Every revision gate, across 25 board revisions |
-| `test_calibration` | `Calibration/shimmer_calibration.c` | ×2 | The length and offset bounds on the calibration dump: Bluetooth chunk reads and writes, record copies against the caller's slot, the dump's declared end and the RAM end, the SD calibration file's size, and a card that stops answering |
+| `test_calibration` | `Calibration/shimmer_calibration.c` | ×2 | The length and offset bounds on the calibration dump: Bluetooth chunk reads and writes, record copies against the caller's slot, the dump's declared end and the RAM end, the SD calibration file's size, and a card that stops answering; the Shimmer3R gyro seed at every configuration range code, keyed on 0-5 rather than the chip's 0x0C for 4000 dps (DEV-999) |
 | `test_cat24c16` | `EEPROM/cat24c16.c` | ×1 | The CAT24C16 driver against a fake part that NACKs during its 5 ms write cycle: page and block splitting, that every write returns with the part idle, the bounds, a failed read reading as `0xFF`; and the factory self-test under injected faults, which must put bytes 16-143 back whatever fails (DEV-1494, DEV-1495) |
 | `test_platform_seam` | `Platform/platform_api.c`, `Boards/shimmer_boards.c` | ×2 | A platform's override of a weak hook beats the default even when the default links first; `log_and_stream_globals.h` declares its globals rather than defining them |
 

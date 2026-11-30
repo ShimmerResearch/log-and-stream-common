@@ -1028,31 +1028,34 @@ void ShimCalib_setDefaultLsm6dsvGyroCalib(sc_t *sc1Ptr)
   uint16_t bias, sensitivity;
   sc1Ptr->id = SC_SENSOR_LSM6DSV_GYRO;
   sc1Ptr->data_len = SC_DATA_LEN_STD_IMU_CALIB;
-  for (sc1Ptr->range = 0; sc1Ptr->range < 6; sc1Ptr->range++)
+  /* Over the configuration's range codes, which are what a record is keyed
+   * on: GYRO_RANGE_CFG_4000DPS is 5, where the chip's LSM6DSV_4000dps is 0x0C
+   * (DEV-999) */
+  for (sc1Ptr->range = 0; sc1Ptr->range < GYRO_RANGE_CFG_COUNT; sc1Ptr->range++)
   {
     bias = 0;
-    if (sc1Ptr->range == LSM6DSV_125dps)
+    if (sc1Ptr->range == GYRO_RANGE_CFG_125DPS)
     {
       sensitivity = 229;
     }
-    else if (sc1Ptr->range == LSM6DSV_250dps)
+    else if (sc1Ptr->range == GYRO_RANGE_CFG_250DPS)
     {
       sensitivity = 114;
     }
-    else if (sc1Ptr->range == LSM6DSV_500dps)
+    else if (sc1Ptr->range == GYRO_RANGE_CFG_500DPS)
     {
       sensitivity = 57;
     }
-    else if (sc1Ptr->range == LSM6DSV_1000dps)
+    else if (sc1Ptr->range == GYRO_RANGE_CFG_1000DPS)
     {
       sensitivity = 29;
     }
-    else if (sc1Ptr->range == LSM6DSV_2000dps)
+    else if (sc1Ptr->range == GYRO_RANGE_CFG_2000DPS)
     {
       sensitivity = 14;
     }
     else
-    { //(sc1Ptr->range == LSM6DSV_4000dps)
+    { /* GYRO_RANGE_CFG_4000DPS, the loop's last code */
       sensitivity = 7;
     }
 

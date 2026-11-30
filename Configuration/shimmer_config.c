@@ -197,7 +197,7 @@ void ShimConfig_setDefaultConfig(void)
   storedConfig.altMagRange = LIS3MDL_4_GAUSS;
   ShimConfig_configByteAltMagRateSet(LIS3MDL_UHP_80Hz);
   /* LSM6DSV Gyro +/-500 degrees per second */
-  ShimConfig_gyroRangeSet(LSM6DSV_500dps);
+  ShimConfig_gyroRangeSet(GYRO_RANGE_CFG_500DPS);
   storedConfig.lnAccelRange = LSM6DSV_2g;
   ShimConfig_configBytePressureOversamplingRatioSet(BMP3_NO_OVERSAMPLING);
 #endif
@@ -323,7 +323,7 @@ void ShimConfig_gyroRangeSet(uint8_t value)
 #if defined(SHIMMER3)
   value = (value <= MPU9X50_GYRO_2000DPS) ? value : MPU9X50_GYRO_500DPS;
 #elif defined(SHIMMER3R)
-  value = (value <= (LSM6DSV_2000dps + 1)) ? value : LSM6DSV_500dps;
+  value = (value <= GYRO_RANGE_CFG_4000DPS) ? value : GYRO_RANGE_CFG_500DPS;
 #endif
   storedConfig.gyroRangeLsb = value & 0x03;
 #if defined(SHIMMER3R)
