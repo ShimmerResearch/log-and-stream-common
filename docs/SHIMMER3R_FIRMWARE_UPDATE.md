@@ -166,7 +166,41 @@ healthy point goes to ST's bootloader, but only with external power. On battery
 it keeps starting, because it may still partly work: a bad SD card or a low
 battery looks the same to the boot stage as a bad firmware.
 
-## 6. Tests
+## 6. The boot stage and the images
+
+The boot stage's source is in the firmware repository, in
+`LogAndStream_Shimmer3R/BootStage/`, and the firmware project's own build makes
+it: CubeIDE's generated makefile includes `LogAndStream_Shimmer3R/makefile.targets`,
+which compiles `BootStage/` and this library's `FwUpdate/` files into
+`BootStage/BootStage_Shimmer3R.elf` and `.hex` in the configuration's output
+folder. It uses no HAL, runs on the reset clock with interrupts masked, and is
+about 4.4 KB.
+
+At a reset it reads the reset cause (and clears the flags), reads the records,
+checks the app slot's header, stack pointer, reset vector and CRC (with the CRC
+peripheral, after checking it against the software CRC), and acts on
+`ShimFwu_decide()` (section 5). Before it starts the firmware it starts the
+watchdog with a long first timeout, about 65 s, which covers the firmware's
+start-up; the firmware sets its own 10 s timeout once it is up.
+
+It passes three words to the firmware in the last 32 bytes of SRAM4
+(`FwUpdate/shimmer_fwu_handoff.h`): the reset cause, a request for ST's
+bootloader, and the count of starts in a row that never got healthy. The
+firmware clears that count after 10 s of running its main loop.
+
+`scripts/fwu_make_images.py` (firmware repository) stamps the firmware's
+header with its length and CRC and writes `LogAndStream_Shimmer3R_update.hex`
+(the firmware alone) and `LogAndStream_Shimmer3R_combined.hex` (boot stage and
+firmware). The build runs it when Python 3 is present, and the CI workflows
+always do. [Programming](SHIMMER3_BUILD_AND_PROGRAMMING.md) section 5.2 says
+which file goes where.
+
+Not yet checked on hardware. To confirm against RM0456 and on the bench: the NMI
+on a flash read error, flash writes in the reset voltage range (the boot stage
+moves to range 3 first), whether SRAM4 keeps its contents across a reset, and
+which Stop level keeps the wake-up lines.
+
+## 7. Tests
 
 [`Test/host/test_fwu.c`](../Test/host/test_fwu.c) runs all of the above against
 a simulated flash that can cut the power at any write or erase, in both ways a
