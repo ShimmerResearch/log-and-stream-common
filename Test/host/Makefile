@@ -317,6 +317,8 @@ test: build
 	  failed="$$failed test_hil_s3_slots.py"; fi; \
 	if ! $(PYTHON) $(REPO)/Test/hil/test_rig_offline.py; then \
 	  failed="$$failed test_rig_offline.py"; fi; \
+	if ! $(PYTHON) $(REPO)/Test/hil/test_hil_bench_lock.py; then \
+	  failed="$$failed test_hil_bench_lock.py"; fi; \
 	if ! $(PYTHON) check_weak_decls.py; then \
 	  failed="$$failed check_weak_decls.py"; fi; \
 	echo ""; \
