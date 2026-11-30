@@ -39,6 +39,8 @@ import hil_report  # noqa: E402
 from rig import baseline as rig_baseline  # noqa: E402
 from rig import config as rig_config  # noqa: E402
 from rig import host as rig_host  # noqa: E402
+from rig import lock as bench_lock  # noqa: E402
+from rig.operator import Operator  # noqa: E402
 from rig.power import HubPower, ManualPower, speak  # noqa: E402
 
 
@@ -60,20 +62,21 @@ def pytest_addoption(parser):
     g.addoption("--keep-unit-config", action="store_true",
                 help="start each unit from its own configuration instead of the baseline "
                      "(rig/baseline.py); the report records which (default: the baseline)")
-    g.addoption("--waive", action="append", default=[], metavar="ITEM=ISSUE",
+    g.addoption("--waive", action="append", default=[], metavar="ITEM[@UNIT]=ISSUE",
                 help="accept a known failure or gap of ITEM under issue ISSUE (e.g. "
                      "smoke.sd_log=ABC-123): the key goes into the item's result if it does not "
-                     "pass, as a sign-off's waiver does. Repeatable.")
+                     "pass, as a sign-off's waiver does. ITEM@UNIT accepts it on that unit only, and "
+                     "applies when every unit that did not pass the item is named. Repeatable.")
 
 
 def _waivers(config) -> dict[str, str]:
     out = {}
     for w in config.getoption("--waive"):
-        item, sep, key = w.partition("=")
-        item, key = item.strip(), key.strip().upper()
-        if not sep or not item or not hil_gate.WAIVER_RE.fullmatch(key):
-            raise pytest.UsageError(f"--waive {w}: expected ITEM=ISSUE, e.g. smoke.sd_log=ABC-123")
-        out[item] = key
+        try:
+            key, issue = hil_report.parse_waiver(w)
+        except ValueError as e:
+            raise pytest.UsageError(f"--waive {e}")
+        out[key] = issue
     return out
 
 
@@ -93,25 +96,111 @@ def pytest_configure(config):
 # Processes known to distort a run on this kind of bench. STM32CubeIDE scans
 # every COM port on USB arrival, paging absent Bluetooth devices and cutting
 # classic throughput for most of a minute; Consensys holds dock ports open.
+# Phone Link and the Phone Service use the PC's one adapter to reach a phone,
+# and with them running this bench's Bluetooth figures moved (November 2026).
 INTERFERING = {"stm32cubeide.exe": "STM32CubeIDE (pages Bluetooth ports on USB arrival)",
-               "consensys.exe": "Consensys (holds dock ports)"}
+               "consensys.exe": "Consensys (holds dock ports)",
+               "phoneexperiencehost.exe": "Phone Link (uses the PC's Bluetooth)",
+               "yourphone.exe": "Phone Link (uses the PC's Bluetooth)"}
+# Windows services, by service name, that do the same.
+INTERFERING_SERVICES = {"PhoneSvc": "the Phone Service (uses the PC's Bluetooth)"}
 
 
-def _running(names):
+def _running(names, services=None):
     if sys.platform != "win32":
         return []
     import subprocess
     out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True,
                          text=True, encoding="utf-8", errors="replace").stdout.lower()
-    return [desc for exe, desc in names.items() if f'"{exe}"' in out]
+    found = [desc for exe, desc in names.items() if f'"{exe}"' in out]
+    for svc, desc in (services or {}).items():
+        q = subprocess.run(["sc", "query", svc], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace").stdout
+        if "RUNNING" in q:
+            found.append(desc)
+    return list(dict.fromkeys(found))      # Phone Link has two names; list it once
+
+
+def _interference():
+    return _running(INTERFERING, INTERFERING_SERVICES)
 
 
 def pytest_sessionstart(session):
-    session.config._hil_interference = _running(INTERFERING)
+    session.config._hil_interference = _interference()
+    session.config._hil_lock_state = None
+
+
+def _will_run(config, items) -> tuple[bool, list]:
+    """(whether any item runs on the bench, the units those items run against).
+    An item runs unless pytest_runtest_setup will skip it as not_covered."""
+    runs, units = False, {}
+    for item in items:
+        if not _item(item)[0] or _not_covered(config, item):
+            continue
+        runs = True
+        unit = item.callspec.params.get("unit") if hasattr(item, "callspec") else None
+        if unit is not None:
+            units[unit.name] = unit
+    return runs, list(units.values())
+
+
+def _hold_bench(config, rig, units, held_ports=None) -> tuple[str | None, str | None]:
+    """Take the PC's bench lock, or find the one run_rc.py holds for this run,
+    then check that no other program holds a port the run will open.
+
+    Returns (the lock's state, for run.bench_lock; None) or (None; why the run
+    must not start). A lock taken here is kept in config._hil_lock until
+    pytest_unconfigure."""
+    holder = bench_lock.inherited()
+    if holder:
+        state = f"held by the run that started this one: {holder}"
+    else:
+        markers = config.getoption("-m")
+        who = f'pytest -m "{markers}"' if markers else "pytest"
+        try:
+            config._hil_lock = bench_lock.BenchLock().acquire(f"{who} ({rig.bench})")
+        except bench_lock.BenchBusy as e:
+            return None, str(e)
+        state = "held"
+    held = (held_ports or bench_lock.held_ports)(bench_lock.bench_ports(rig, units))
+    if held:
+        return None, ("another program holds a port this run needs, so it would only collect timeouts: "
+                      + "; ".join(held) + ". Close it (Consensys, a serial terminal, another test run) "
+                      "and start again.")
+    return state, None
+
+
+def pytest_collection_finish(session):
+    """Before the first test touches the bench, hold it: take the PC's bench
+    lock (rig/lock.py), and refuse to start if another program holds a port
+    the run will open.
+
+    Only a session with an item that runs on the bench does. The offline
+    tests, and a session whose every item the bench lacks something for, touch
+    nothing and take nothing. Collection itself touches no hardware: the
+    session fixtures (_bench_config first) do, at the first test's setup."""
+    cfg = session.config
+    if cfg.option.collectonly:
+        return
+    rig = _rig_for_collection(cfg)
+    runs, units = _will_run(cfg, session.items) if rig else (False, [])
+    if not runs:
+        cfg._hil_lock_state = "not taken: no item runs on this bench"
+        return
+    state, refusal = _hold_bench(cfg, rig, units)
+    if refusal:
+        pytest.exit(refusal, returncode=4)
+    cfg._hil_lock_state = state
+
+
+def pytest_unconfigure(config):
+    lock = getattr(config, "_hil_lock", None)
+    if lock is not None:
+        lock.release()
 
 
 def pytest_report_header(config):
-    found = getattr(config, "_hil_interference", None) or _running(INTERFERING)
+    found = getattr(config, "_hil_interference", None) or _interference()
     if found:
         return [f"hil: WARNING - running now: {', '.join(found)}. "
                 "Bluetooth timing results may not be representative; close them for a release run."]
@@ -221,8 +310,9 @@ def hil_log(pytestconfig):
 
 @pytest.fixture(scope="session")
 def hil_ask(pytestconfig):
-    """ask(text, detail=""): put a request to the operator and return once they
-    press Enter.
+    """ask(text, detail=""): put a request to the operator and return once it
+    is answered, by Enter in the run's console or by creating the answer file
+    the request names (rig/operator.py). It returns how: "enter" or "file".
 
     `text` is spoken aloud first (rig/power.speak), for an operator who is away
     from the screen, so it is kept short; `detail`, which names the units, is
@@ -230,24 +320,28 @@ def hil_ask(pytestconfig):
     which passes the output on line by line, shows it before the answer.
     Only tests that need "attended", or a run with --manual-power, use it.
 
-    pytest's capture is suspended while it waits, stdin included. On its own,
-    global_and_fixture_disabled() leaves stdin captured, and input() then
-    raises "reading from stdin while output is captured" at once: on the
-    bench (24 Nov 2026) the request was spoken and never waited for.
+    pytest's capture is suspended while it waits, stdin included. On Windows
+    Enter is read from the console itself, which the capture never held, but
+    elsewhere it is read from stdin. On its own, global_and_fixture_disabled()
+    leaves stdin captured: input() then raised "reading from stdin while
+    output is captured" at once, and on the bench (24 Nov 2026) the request
+    was spoken and never waited for.
     """
     return _asker(_say(pytestconfig), pytestconfig.pluginmanager.get_plugin("capturemanager"))
 
 
-def _asker(say, capman, read=input):
-    """hil_ask's ask(), from its parts (test_hil_s3_long_log.py tests it)."""
-    def ask(text: str, detail: str = ""):
+def _asker(say, capman, operator=None):
+    """hil_ask's ask(), from its parts (test_hil_s3_long_log.py tests it).
+    `operator` is a rig.operator.Operator; by default one that writes with `say`."""
+    op = operator or Operator(say=say)
+
+    def ask(text: str, detail: str = "") -> str:
         with _CONSOLE:
             speak(text)
-            say(f">>> {text}{f': {detail}' if detail else ''}, then press Enter")
             with capman.global_and_fixture_disabled() if capman else contextlib.nullcontext():
                 if capman:
                     capman.suspend_global_capture(in_=True)   # resumed with the rest on the way out
-                read()
+                return op.ask(text, detail)
     return ask
 
 
@@ -534,18 +628,18 @@ def pytest_runtest_makereport(item, call):
     unit = item.callspec.params.get("unit") if hasattr(item, "callspec") else None
     who = unit.name if unit else "-"
     if rep.when == "setup" and rep.skipped:
-        col.record(item_id, "not_covered", f"{who}: {getattr(item, '_hil_not_covered', 'skipped')}")
+        col.record(item_id, "not_covered", f"{who}: {getattr(item, '_hil_not_covered', 'skipped')}", unit=who)
     elif rep.failed:
         msg = str(rep.longrepr.reprcrash.message) if hasattr(rep.longrepr, "reprcrash") else str(rep.longrepr)
-        col.record(item_id, "fail", f"{who}: {msg.splitlines()[0][:200] if msg else 'failed'}")
+        col.record(item_id, "fail", f"{who}: {msg.splitlines()[0][:200] if msg else 'failed'}", unit=who)
     elif rep.when == "call" and rep.skipped:
         # A test that decides at run time it cannot check something has not
         # checked it.
         reason = rep.longrepr[2] if isinstance(rep.longrepr, tuple) else "skipped"
-        col.record(item_id, "not_covered", f"{who}: {reason}")
+        col.record(item_id, "not_covered", f"{who}: {reason}", unit=who)
     elif rep.when == "call" and rep.passed:
         note = getattr(item, "_hil_note", None)
-        col.record(item_id, "pass", f"{who}: {note}" if note else None)
+        col.record(item_id, "pass", f"{who}: {note}" if note else None, unit=who)
 
 
 @pytest.fixture
@@ -641,6 +735,11 @@ def pytest_sessionfinish(session, exitstatus):
             tr.write_line("hil: HIL_MATRIX is set - an experiment's rows are not release evidence, "
                           "so no report written")
         return
+    if not getattr(cfg, "_hil_lock_state", None):
+        # Another run may have shared the bench, and its results are not evidence.
+        if tr:
+            tr.write_line("hil: this run did not hold the bench lock, so no report written")
+        return
     with open(cand_path, encoding="utf-8") as f:
         cand = json.load(f)
     rig = _rig_for_collection(cfg)
@@ -653,6 +752,7 @@ def pytest_sessionfinish(session, exitstatus):
                if rig else [],
                "unit_filter": cfg.getoption("--unit") or "",
                "interference": getattr(cfg, "_hil_interference", []),
+               "bench_lock": cfg._hil_lock_state,
                "unit_config": ("each unit's own (--keep-unit-config)" if cfg.getoption("--keep-unit-config")
                                else rig_baseline.name(cand["platform"])
                                or "each unit's own (no baseline for this platform)"),
@@ -666,8 +766,9 @@ def pytest_sessionfinish(session, exitstatus):
     path = hil_report.write(rep, Path(out))
     used = {r["id"] for r in rep["results"] if r.get("waiver")}
     for item, key in sorted(cfg._hil_waivers.items()):
-        if tr and item not in used:
-            tr.write_line(f"hil: --waive {item}={key} not used: the item passed, or was not run")
+        if tr and item.partition("@")[0] not in used:
+            tr.write_line(f"hil: --waive {item}={key} not used: the item passed, was not run, or did not "
+                          f"pass on a unit no waiver names")
     if tr:
         counts = {}
         for r in rep["results"]:

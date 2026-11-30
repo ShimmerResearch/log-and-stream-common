@@ -11,6 +11,8 @@ python Test/hil/run_rc.py LogAndStream_Shimmer3R_v1.01.022            # flash, r
 python Test/hil/run_rc.py LogAndStream_Shimmer3R_v1.01.022 --upload   # ...and attach it to the pre-release
 python Test/hil/run_rc.py <tag> --no-flash                           # the unit already runs the candidate
 python Test/hil/run_rc.py <tag> --waive smoke.sd_log=ABC-123        # accept a known failure under an issue
+python Test/hil/run_rc.py <tag> --waive release.imu_256hz@s3-a=ABC-1  # ...on that unit only
+python Test/hil/hil_report.py waive <report> --waive smoke.sd_log=ABC-123  # ...decided after the run
 python Test/hil/run_rc.py <tag> --manual-power                       # dock and undock by hand when prompted
 ```
 
@@ -26,7 +28,8 @@ The Shimmer3 long log needs someone at the bench, because the Base6 cannot
 take a unit off the dock. With `--attended` the soak tier includes it: the run
 asks, aloud and on the terminal, for every Shimmer3 to be taken out of the
 Base6, and after the log for them all to be put back, each in its own slot.
-Press Enter after each. Without `--attended` the item is `not_covered` and the
+Answer each with Enter, or by creating the answer file it names ("Requests to
+the operator", below). Without `--attended` the item is `not_covered` and the
 run never waits on anyone:
 
 ```
@@ -45,6 +48,20 @@ A failure in the report blocks the release, required item or not, unless it
 carries a waiver. `--waive ITEM=ISSUE` puts the issue key into that item's
 result when it fails or is not covered, as a manual sign-off's waiver does, and
 the gate lists it as waived. A waiver for an item that passed is not used.
+
+`ITEM=ISSUE` waives the item on every unit. `ITEM@UNIT=ISSUE` waives it on that
+unit only. That's what a known fault of one radio or board needs, because a
+whole-item waiver would also cover a regression on another unit. The item is
+waived only when every unit that did not pass it is named, all under one issue,
+since the gate takes one key per item. Each result lists its units' statuses
+under `units`, so the reader can see which units a waiver covers.
+
+A waiver decided after the run goes in with
+`python Test/hil/hil_report.py waive <report> --waive ITEM[@UNIT]=ISSUE --by <name>`.
+It follows the same rules. It keeps the original beside the report as
+`<name>.json.before-waivers` (not `.json`, so nothing takes it for a report), and records each waiver it adds, with who and
+when, under `run.waived_after_run`. A per-unit waiver needs the `units`
+statuses, so on a report written before they existed only `ITEM=ISSUE` applies.
 
 Output goes to `Test/hil/out/<tag>/<time>/`: the image, `build-info.json`, the
 pytest log and `hil-report-<bench>.json`.
@@ -97,6 +114,61 @@ What a check changes on a unit it puts back before the next one starts. When a
 fix makes its check pass, move the check into its platform's tier, and into
 `required/` if it should gate releases, in the same PR as the fix.
 
+## One run per bench PC
+
+A bench PC is shared: one Bluetooth adapter, one hub, one Base6, and the
+Verisense harness (verisense-firmware `Test/hil/`) beside this one. Two runs
+here that opened the same COM port in November 2026 both wrote invalid
+reports. So (`rig/lock.py`, DEV-1603):
+
+- **A run holds the PC's bench lock.** It is the file
+  `%PROGRAMDATA%\shimmer-hil\bench.lock` (`$HIL_BENCH_LOCK` moves it), not one
+  beside a checkout. The Verisense harness takes the same file, so a run of
+  either harness keeps out the other, and two checkouts keep each other out.
+  - `run_rc.py` takes it before it downloads anything and holds it through
+    flashing and pytest. Its pytest inherits it by a token in
+    `$HIL_BENCH_LOCK_HELD`.
+  - pytest run on its own takes it after collection, once an item will run on
+    the bench. The offline tests take nothing.
+  - A run that finds the lock held names the holder and stops with exit
+    status 4. The OS drops the lock when its holder ends, so a crashed run
+    leaves nothing to clear.
+  - A script that drives the bench directly takes it the same way:
+    `with BenchLock().acquire("experiment: <what>"):`.
+- **A held port stops the run before it starts.** This covers each tested
+  Shimmer3R's USB port, and the Base6's multiplexer and dock UART when a
+  Shimmer3 is tested. If another program holds one (Consensys, a serial
+  terminal, a harness that takes no lock), the run would only collect
+  timeouts. The Base6's channel C is not opened to check, since opening it
+  toggles a slot's reset lines. Neither is a Bluetooth port, since opening one
+  connects to the unit.
+- **The report says how the bench was held:** `run.bench_lock` is `held`, or
+  names the `run_rc.py` it inherited from. A run that did not hold the lock
+  writes no report.
+
+## Requests to the operator
+
+A run asks for hands with `--manual-power` or on a bench without a hub, and for
+the Shimmer3 long log with `--attended` (`rig/operator.py`, DEV-1620). Each
+request is:
+- **spoken aloud and printed** as one line past pytest's capture, so it shows at
+  once on a terminal and through `run_rc.py`;
+- **answered by Enter** in the console the run started from. On Windows it is
+  read from the console itself, so neither pytest's capture nor a wrapper's
+  pipe stands in the way;
+- **or answered by the answer file** the request names, from another session,
+  a script or over SSH. Creating it answers the request, and the run removes
+  it:
+
+  ```
+  New-Item -ItemType File "$env:PROGRAMDATA\shimmer-hil\answer"
+  ```
+
+The file sits beside the bench lock (`$HIL_ANSWER_FILE` moves it). Only the run
+that holds the lock asks, so the Verisense harness uses the same file. An answer
+from before the request is not taken for it: a stale answer file is removed,
+and keys pressed earlier are discarded.
+
 ## Setting up a bench
 
 1. `pip install pytest pyserial tomli bleak` (Python 3.10+; `tomli` only before 3.11; `bleak` for
@@ -143,9 +215,12 @@ fix makes its check pass, move the check into its platform's tier, and into
    - **How a unit is reset.** A Shimmer3 through its Base6 slot. A Shimmer3R
      through its ST-Link if `rig.toml` names one, otherwise through the ST
      bootloader.
-5. Close STM32CubeIDE and Consensys before a release run. The suite warns if
-   they are open: the IDE pages every Bluetooth COM port when USB devices
-   arrive, which distorts Bluetooth timing for most of a minute.
+5. Close STM32CubeIDE, Consensys and Phone Link before a release run. The
+   suite warns if any of them, or the Phone Service, is running, and the
+   report lists them under `run.interference`. The IDE pages every Bluetooth
+   COM port when USB devices arrive, which distorts Bluetooth timing for most
+   of a minute. Phone Link and the Phone Service use the PC's one Bluetooth
+   adapter to reach a phone.
 
 What the bench lacks is not a failure. Each test declares what it needs
 (`@pytest.mark.hil("smoke.sd_log", needs=[...])`); on a bench without, say, the
@@ -162,7 +237,9 @@ supplies.
 | `hil_gate.py`, `required/` | The release gate and the items it requires |
 | `hil_signoff.py` | Manual sign-off, written as a report |
 | `hil_report.py`, `conftest.py` | Turns pytest outcomes into a report; capability checks |
+| `rig/lock.py` | The PC's bench lock, shared with the Verisense harness, and the check that no other program holds a port the run needs ("One run per bench PC") |
 | `rig/config.py` | `rig.toml` |
+| `rig/operator.py` | Requests to the operator: one line, answered by Enter in the run's console or by the answer file it names ("Requests to the operator") |
 | `rig/power.py` | Hub port power (through bench-tools `hub/hubctl.py`), or the operator: one unit at a time, or a group of Shimmer3s taken out of the Base6 and put back with one request each way (`OperatorDock`). `speak` says a request aloud |
 | `rig/dock.py` | The dock protocol over the Shimmer3R USB CDC port. The port is configured when it opens and again only for a different reply timeout: each reconfigure sends the unit CDC control requests (DEV-1368) |
 | `rig/bt.py` | Bluetooth SPP: commands, status, streaming with timestamp checks, and commands sent mid-stream; configuration as a host writes it (InfoMem, the calibration dump, the rate, sensor and per-setting commands) |

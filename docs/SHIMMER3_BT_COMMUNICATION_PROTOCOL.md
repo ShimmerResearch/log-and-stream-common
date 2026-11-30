@@ -2735,7 +2735,10 @@ The correction pass resolves mutually exclusive channels rather than rejecting
 them: GSR wins over the internal ADC channel it shares a pin with, the bridge
 amplifier wins over its two ADC channels, a 24-bit ExG enable wins over the
 16-bit enable for the same chip, and skin temperature or the resistance
-amplifier force their shared ADC channel on. None of this is reported back.
+amplifier force their shared ADC channel on while GSR and ExG leave it free
+(from DEV-997; before it, the force-on overrode the GSR and ExG rules —
+[InfoMem](SHIMMER3_CONFIGURATION_INFOMEM.md) §10.2). None of this is reported
+back.
 
 > `ShimConfig_checkAndCorrectConfig`, `Configuration/shimmer_config.c:432-504`.
 

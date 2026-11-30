@@ -47,6 +47,15 @@ read before adding a subsystem.
 >     `shimmer3r-firmware` @ `38be31b` with that commit (STM32CubeIDE 1.15.1).
 >   - **MSP430 sequences:** cl430 21.6.1 output for the same file at -O0, -O2,
 >     -O3 and -O4.
+> - **Re-read at `log-and-stream-common` @ `e689112`** (`shimmer3-firmware` @
+>   `6db4fae`): the `Audio/` module row (§1.1); the extern count, its platform
+>   guards and where the `Board_led*` functions come from (§3), from
+>   `log_and_stream_externs.h` and each platform's `hal_Board.h`; sampling
+>   during the data file's card waits on Shimmer3 (§4.2), from
+>   `ShimTask_serviceSamplingWhileSdBusy` in `TaskList/shimmer_taskList.c` and
+>   its callers in shimmer3-firmware's `Shimmer_Driver/FatFs/mmc.c`; the init
+>   order (§5), from `LogAndStream_init`. Only those claims were checked at
+>   these revisions.
 
 > **How to read this document.** **S3** = Shimmer3 (MSP430F5437A, Code
 > Composer Studio); **S3R** = Shimmer3R (STM32U5, STM32CubeIDE). LogAndStream
@@ -87,6 +96,7 @@ and the task list.
 
 | Directory | Responsibility | Reference |
 |---|---|---|
+| `Audio/` | Shimmer3R microphone recording beside each data file: the audio and fingerprint files, and the sound level | [SHIMMER3R_AUDIO.md](SHIMMER3R_AUDIO.md) |
 | `Battery/` | Charge classification, charging state | [SHIMMER3_BATTERY_AND_CHARGING.md](SHIMMER3_BATTERY_AND_CHARGING.md) |
 | `Boards/` | Board and expansion-board identification | [SHIMMER3_BOARD_REVISIONS.md](SHIMMER3_BOARD_REVISIONS.md) |
 | `Button/` | User button debounce and gestures | [SHIMMER3_EVENT_CHANNEL.md](SHIMMER3_EVENT_CHANNEL.md) §2 |
@@ -128,22 +138,30 @@ Both are `extern` in `log_and_stream_externs.h` and both are declared
 
 ## 3. Hardware and platform abstraction
 
-`log_and_stream_externs.h` declares **62 `extern` symbols** the shared code
-requires each platform to provide. That header *is* the platform contract.
+`log_and_stream_externs.h` declares **81 `extern` symbols** the shared code
+requires a platform to provide. That header *is* the platform contract. Two
+are variables (`shimmerStatus`, `batteryStatus`) and 41 are functions both
+platforms provide. The other 39 are inside platform guards: 20 under
+`#if defined(SHIMMER3)` and 19 under `#if defined(SHIMMER3R)`. (There were 62
+at `f3cf73e`.)
 
-Grouped by what they cover:
+Grouped by what they cover, with the platform-guarded ones marked:
 
 | Group | Examples |
 |---|---|
-| Board control | `Board_setExpansionBrdPower`, `Board_sd2Pc`, `Board_sd2Mcu`, `Board_isDocked`, `Board_isSdInserted`, `Board_isUsbPluggedIn`, `Board_isBtnPressed` |
-| LEDs | `Board_ledOn`, `Board_ledOff`, `Board_ledToggle`, `Board_ledLwrSetColourRgb` |
-| Clock | `RTC_get32`, `RTC_get64`, `RTC_getRwcTimeDiffPtr`, `RTC_isRwcTimeSet` |
-| Timers | `SampleTimerStart`, `SampleTimerStop` |
-| Bluetooth | `InitialiseBtAfterBoot`, `BtStop`, `isBtModuleOverflowPinHigh`, `saveBtError` |
-| Dock / USB | `DockUart_init`, `DockUart_deinit`, `USB_init`, `USB_deinit`, `MX_USBX_Device_Init` |
+| Board control | `Board_setExpansionBrdPower`, `Board_sd2Pc`, `Board_sd2Mcu`, `Board_isDocked`, `Board_isSdInserted`, `Board_isBtnPressed`, `Board_isUsbPluggedIn` (S3R) |
+| Clock | `RTC_get32`, `RTC_get64`, `RTC_isRwcTimeSet`, `RTC_getRwcTimeDiffPtr` (S3), `RTC_wakeUpSet` (S3R) |
+| Timers | `SampleTimerStart`, `SampleTimerStop` (S3) |
+| Bluetooth | `InitialiseBtAfterBoot`, `BtStop`, `isBtModuleOverflowPinHigh` (S3), `saveBtError` (S3) |
+| Dock / USB | `DockUart_init`, `DockUart_deinit`, `USB_init`, `USB_deinit`, `MX_USBX_Device_Init` (S3R) |
 | Sensor buses | `ADC_configureChannels`, `I2C_configureChannels`, `SPI_configureChannels`, and their `*_startSensing` counterparts |
-| Platform-specific sensors | `MPU9150_startMagMeasurement`, `BMPX80_startMeasurement` (Shimmer3 only) |
-| Fault handling | `triggerShimmerErrorState` |
+| Platform-specific sensors | `MPU9150_startMagMeasurement`, `BMPX80_startMeasurement` (S3) |
+| Audio | `PlatAudio_sessionStart`, `PlatAudio_process`, `PlatAudio_buildStatus` (S3R) |
+| Fault handling | `triggerShimmerErrorState` (S3) |
+
+The LED primitives the shared code calls (`Board_ledOn`, `Board_ledOff`,
+`Board_ledToggle`, and `Board_ledLwrSetColourRgb` on Shimmer3R) are not in
+this header. Each platform declares them in its own `hal_Board.h`.
 
 `Platform/platform_api.h` adds a second, softer boundary: thirteen hooks whose
 default implementations in `platform_api.c` are `PLATFORM_WEAK`, so a platform
@@ -171,9 +189,9 @@ for GCC/Clang, IAR and ARMCC.
 
 > **Some externs exist only for one platform.**
 > `MPU9150_startMagMeasurement` and `BMPX80_startMeasurement` are Shimmer3-only
-> parts, and the tasks that call them are inside `#if defined(SHIMMER3)`. The
-> declarations are unconditional, so a Shimmer3R build declares functions it
-> never links.
+> parts, and the tasks that call them are inside `#if defined(SHIMMER3)`. So are
+> their declarations, like every other platform-specific extern in the header,
+> so a build for one platform does not declare the other's.
 
 ## 4. The task list
 
@@ -270,7 +288,8 @@ void ShimTask_NORM_manage(void)
 ```
 
 Cooperative and run-to-completion: a task runs to the end before the next is
-considered. **There is no preemption between tasks.**
+considered. **There is no preemption between tasks**, with one deliberate
+exception on Shimmer3, below.
 
 > **The empty check and the sleep are one step.** If an interrupt queued a task
 > between them, its wake-up request would find the CPU still awake and do
@@ -285,9 +304,22 @@ considered. **There is no preemption between tasks.**
 > microseconds on Shimmer3. The check used to be `popNext` itself, made with
 > interrupts on.
 
-> **A long task delays everything, including sampling.** The sample path runs
-> as `TASK_GATHER_DATA`, so a slow SD write or a long Bluetooth response pushes
-> samples late. That is what the stuck-task watchdog in §4.4 is for.
+> **A long task delays everything, including sampling on Shimmer3.** There the
+> sample path runs as `TASK_GATHER_DATA` (§6), so a long Bluetooth response
+> pushes samples late. That is what the stuck-task watchdog in §4.4 is for.
+> Shimmer3R gathers in the sample interrupt (§6), so its samples do not wait
+> for a task.
+>
+> **The one exception is the data file's SD write on Shimmer3.** While
+> `TASK_SDWRITE` runs and sensing is on, the card driver's waits
+> (`wait_ready()` and `rcvr_datablock()` in shimmer3-firmware's
+> `Shimmer_Driver/FatFs/mmc.c`) call `ShimTask_serviceSamplingWhileSdBusy`. It
+> runs any queued `TASK_SAMPLE_MPU9150_MAG`, `TASK_SAMPLE_BMPX80_PRESS` and
+> `TASK_GATHER_DATA` nested inside the write, in task-loop order, and drains
+> the sample ring into free SD buffers (`ShimSens_saveDataWhileSdBusy`). So a
+> card that stalls no longer holds samples back. Other card accesses (opening
+> the file, `sdlog.cfg`, the flush at a stop) do not do this.
+> [SD_CARD_FORMAT](SHIMMER3_SD_CARD_FORMAT.md) §4.1 has the buffer side.
 
 ### 4.3 Setting a task from an interrupt
 
@@ -381,7 +413,7 @@ against per-stage timeouts.
 ShimTask_init, ShimBatt_init, ShimConfig_reset, ShimSd_init,
 ShimSdDataFile_init, ShimSdCfgFile_init, ShimSdHead_reset, ShimSens_init,
 ShimDock_resetVariables, ShimBrd_init, ShimEeprom_init, ShimLeds_varsInit,
-ShimBtn_init, ShimRtc_init
+ShimBtn_init, ShimEvt_init, ShimRtc_init
 ```
 
 > **The `memset` of `shimmerStatus` happens *after* every module init.** Any

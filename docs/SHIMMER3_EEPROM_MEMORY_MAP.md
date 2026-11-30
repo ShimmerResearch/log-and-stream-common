@@ -19,6 +19,10 @@ configuration — it describes the hardware and survives a configuration reset.
 >   self-test). Before it each firmware carried its own copy, in
 >   `Shimmer_Driver/CAT24C16/`: `shimmer3r-firmware` @ `a8f105e5`,
 >   `shimmer3-firmware` @ `2765ff4`.
+> - **Radio-mode bits (§4.2) and where the self-test constants live (§2.1):**
+>   re-read at `log-and-stream-common` @ `e689112` —
+>   `ShimEeprom_updateRadioDetails`, `ShimEeprom_areRadioDetailsIncorrect`,
+>   `EEPROM/cat24c16.h`. Both were already so at `f3cf73e`.
 
 > **How to read this document.** **S3** = Shimmer3 (MSP430); **S3R** =
 > Shimmer3R (STM32U5). LogAndStream only.
@@ -124,7 +128,7 @@ EEPROM_AVAILABLE_SIZE            = 2048 - 16 = 2032
 ### 2.1 The factory self-test's scratch area (16-143)
 
 The CAT24C16 self-test in the factory test (`CAT24C16_TEST_OFFSET` 16,
-`CAT24C16_TEST_SIZE` 128, in `EEPROM/cat24c16.c`) overwrites **absolute bytes
+`CAT24C16_TEST_SIZE` 128, in `EEPROM/cat24c16.h`) overwrites **absolute bytes
 16-143, host offsets 0-127**, with test patterns. It backs them up first and
 writes the backup back afterwards. Nothing else in the firmware writes there;
 it is the start of the general storage above.
@@ -198,17 +202,20 @@ and stops the radio if they disagree.
 
 > **This is the first thing to check on any classic-Bluetooth problem.** The
 > firmware selects the radio mode from these two bits, and
-> `ShimEeprom_updateRadioDetails` explicitly leaves them alone —
-> "*leave `eepromSensorSettingsPage.bleDisabled` as is*". So a device whose
-> EEPROM was never seeded with the right bit will not come up in classic mode,
-> and nothing in the normal boot path corrects it. The symptom is a device that
-> is simply not discoverable over classic Bluetooth, with no error anywhere.
+> `ShimEeprom_updateRadioDetails` never touches `btClassicEnabled` — "*leave
+> `eepromSensorSettingsPage.bleDisabled` as is*". It touches `bleEnabled` in
+> one case only: on Shimmer3 with an RN41/RN42, which has no BLE, it clears
+> it. So a device whose EEPROM was never seeded with the right classic bit
+> will not come up in classic mode, and nothing in the normal boot path
+> corrects it. The symptom is a device that is simply not discoverable over
+> classic Bluetooth, with no error anywhere.
 
-> **Only `bleEnabled` is validated, and only in one direction.**
-> `ShimEeprom_areRadioDetailsIncorrect` flags a mismatch when
-> `!ShimBrd_doesDeviceSupportBle() && bleEnabled != 0` — a board that cannot do
-> BLE must not claim it. There is no equivalent check on `btClassicEnabled`,
-> and no check that at least one of the two is set.
+> **Only `bleEnabled` is validated, only on Shimmer3, and only in one
+> direction.** On Shimmer3, `ShimEeprom_areRadioDetailsIncorrect` flags a
+> mismatch when `!ShimBrd_doesDeviceSupportBle() && bleEnabled != 0` — a board
+> that cannot do BLE must not claim it. On Shimmer3R it checks only the radio
+> version and the baud rate. Neither platform checks `btClassicEnabled`, or
+> that at least one of the two is set.
 
 ### 4.3 Baud rate
 

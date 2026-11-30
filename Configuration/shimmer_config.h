@@ -508,6 +508,23 @@ uint8_t ShimConfig_getRamCalibFlag(void);
 void ShimConfig_setRamCalibFlag(uint8_t flag);
 float ShimConfig_getShimmerSamplingFreq(void);
 
+#if defined(SHIMMER3R)
+/* The Shimmer3R's gyro range as the configuration holds it (gyroRangeMsb and
+ * gyroRangeLsb, ShimConfig_gyroRangeGet()), which is also the range a
+ * calibration record is keyed on. These are not the LSM6DSV's own FS_G codes
+ * (lsm6dsv_gy_full_scale_t): 0-4 happen to coincide, but 4000 dps is 5 here
+ * and 0x0C on the chip, and the driver remaps it where it writes the register
+ * (shimmer3r-firmware Core/Src/spi.c). Compare a configuration or calibration
+ * range against these, never against the chip's enum (DEV-999). */
+#define GYRO_RANGE_CFG_125DPS  0
+#define GYRO_RANGE_CFG_250DPS  1
+#define GYRO_RANGE_CFG_500DPS  2
+#define GYRO_RANGE_CFG_1000DPS 3
+#define GYRO_RANGE_CFG_2000DPS 4
+#define GYRO_RANGE_CFG_4000DPS 5
+#define GYRO_RANGE_CFG_COUNT   6
+#endif
+
 void ShimConfig_gyroRangeSet(uint8_t value);
 uint8_t ShimConfig_gyroRangeGet(void);
 void ShimConfig_gyroRateSet(uint8_t value);

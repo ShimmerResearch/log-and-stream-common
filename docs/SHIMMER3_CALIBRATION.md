@@ -731,14 +731,21 @@ Alignment matrices, Shimmer3:
 > "Shimmer config maps 0x05 to the chip's 0x0C"). A host that keys calibration
 > records on the chip value finds nothing at ±4000 dps.
 >
-> The seed loop shows the seam. Its explicit comparisons stop at
-> `LSM6DSV_2000dps`, and configuration code 5 is caught by a bare `else`
-> carrying the comment `//(sc1Ptr->range == LSM6DSV_4000dps)`
-> (`Calibration/shimmer_calibration.c:718-725`). The stored value is right, and
-> the comment is a trap for the next reader: written as a condition it would
-> never be true, because the loop runs over configuration codes 0-5 while
-> `LSM6DSV_4000dps` is the chip's `0x0C`. The chain's earlier comparisons work
-> only because the two numberings agree below 4000 dps.
+> The configuration codes have names: `GYRO_RANGE_CFG_125DPS` to
+> `GYRO_RANGE_CFG_4000DPS` (0-5) in `Configuration/shimmer_config.h`, used by
+> the seed loop and by `ShimConfig_gyroRangeSet`. Use those, never the chip's
+> `LSM6DSV_*dps` enum, for a configuration or calibration range.
+> `Test/host/test_calibration.c` checks the seed at every code, and that the
+> chip's `0x0C` keys no record.
+>
+> Until DEV-999 the seed loop compared against the chip's enum. Its explicit
+> comparisons stopped at `LSM6DSV_2000dps`, and configuration code 5 was caught
+> by a bare `else` carrying the comment `//(sc1Ptr->range == LSM6DSV_4000dps)`
+> (`Calibration/shimmer_calibration.c:718-725`). The stored value was right, but
+> the comment was a trap: written as a condition it would never be true,
+> because the loop runs over configuration codes 0-5 while `LSM6DSV_4000dps` is
+> the chip's `0x0C`. The earlier comparisons worked only because the two
+> numberings agree below 4000 dps.
 
 > **The ADXL371 default is a placeholder.** Bias 10 and sensitivity 1 are
 > commented in the source as "+1 g" and "100 mg/LSB which equates to

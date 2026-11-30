@@ -87,7 +87,7 @@ SINGLE_PLATFORM_SUITES := test_crc test_sd_data_file test_events
 # Suites built twice, once per platform. See the note above.
 DUAL_PLATFORM_SUITES := test_rtc test_battery test_boards test_bt_reply \
                         test_calibration test_platform_seam test_dock_args \
-                        test_leds test_sd_cfg_file
+                        test_leds test_sd_cfg_file test_channel_rules
 
 PLATFORMS := SHIMMER3 SHIMMER3R
 
@@ -143,6 +143,8 @@ SRC_test_battery     := test_battery.c $(REPO)/Battery/shimmer_battery.c
 SRC_test_boards      := test_boards.c $(REPO)/Boards/shimmer_boards.c
 SRC_test_bt_reply    := test_bt_reply.c $(REPO)/Comms/shimmer_bt_reply.c
 SRC_test_dock_args   := test_dock_args.c $(REPO)/Comms/shimmer_dock_args.c
+SRC_test_channel_rules := test_channel_rules.c \
+                        $(REPO)/Configuration/shimmer_channel_rules.c
 # The real button-log-mode, audio-mode and util modules (host-clean, each with
 # its own suite); the configuration and SD-sync helpers are stand-ins in the
 # test file.
@@ -317,6 +319,8 @@ test: build
 	  failed="$$failed test_hil_s3_slots.py"; fi; \
 	if ! $(PYTHON) $(REPO)/Test/hil/test_rig_offline.py; then \
 	  failed="$$failed test_rig_offline.py"; fi; \
+	if ! $(PYTHON) $(REPO)/Test/hil/test_hil_bench_lock.py; then \
+	  failed="$$failed test_hil_bench_lock.py"; fi; \
 	if ! $(PYTHON) check_weak_decls.py; then \
 	  failed="$$failed check_weak_decls.py"; fi; \
 	echo ""; \
@@ -379,6 +383,7 @@ DUAL_COMPILE_MODULES := \
   Events/shimmer_event_record.c \
   Configuration/shimmer_button_log_mode.c \
   Configuration/shimmer_audio_mode.c \
+  Configuration/shimmer_channel_rules.c \
   Audio/shimmer_audio_file.c \
   Audio/shimmer_audio_level.c \
   Comms/shimmer_dock_args.c \
