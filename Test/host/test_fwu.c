@@ -725,12 +725,13 @@ static void test_decide(void)
   fwu_boot_decision_t d = ShimFwu_decide(&s, &in);
   expectDecision("trial recorded: first start", d, FWU_BOOT_START_TRIAL, FWU_LOC_NONE);
   expectU("ATTEMPT 1", d.count, 1U);
-  s.attempts = 2U;
+  s.attempts = 1U;
   d = ShimFwu_decide(&s, &in);
-  expectU("third start", d.action, FWU_BOOT_START_TRIAL);
-  expectU("ATTEMPT 3", d.count, 3U);
+  expectU("second start", d.action, FWU_BOOT_START_TRIAL);
+  expectU("ATTEMPT 2", d.count, 2U);
+  expectU("two starts, no more", FWU_TRIAL_MAX_STARTS, 2U);
   s.attempts = FWU_TRIAL_MAX_STARTS;
-  expectDecision("after three starts: fail the trial", ShimFwu_decide(&s, &in),
+  expectDecision("after two starts: fail the trial", ShimFwu_decide(&s, &in),
       FWU_BOOT_FAIL_TRIAL, FWU_LOC_NONE);
   s.attempts = 0U;
   in = inputs(false, 0U, false);
@@ -894,7 +895,6 @@ static void test_whole_updates(void)
   firmwareDownload(&store, CRC_BAD, true);
   expectU("trial start 1", bootOnce(&store, false, 0U), FWU_BOOT_START_TRIAL);
   expectU("trial start 2", bootOnce(&store, false, 0U), FWU_BOOT_START_TRIAL);
-  expectU("trial start 3", bootOnce(&store, false, 0U), FWU_BOOT_START_TRIAL);
   expectU("then back to the previous firmware", bootOnce(&store, false, 0U), FWU_BOOT_START);
   expectX("previous firmware restored", appImage, CRC_NEW);
   ShimFwu_scan(ops, &store, &s);

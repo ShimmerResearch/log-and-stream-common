@@ -151,9 +151,9 @@ firmware has started without reaching the healthy point. In order:
 2. **An install pending:** copy the holding area into the app slot and check
    it. Only if the other holding area holds a copy of the confirmed firmware to
    fall back on; otherwise the install is refused.
-3. **A trial on:** start the trial image again, up to **3 starts**. Every start
+3. **A trial on:** start the trial image again, up to **2 starts**. Every start
    counts, whatever reset the chip: the watchdog, the firmware's own reset, a
-   fault, a power cut. After 3 starts without a `CONFIRM`, fail the trial.
+   fault, a power cut. After 2 starts without a `CONFIRM`, fail the trial.
 4. **A valid image in the app slot:** start it if it is the confirmed firmware.
    Adopt it if no record names it. An image the records do name (a failed
    trial) is not started.

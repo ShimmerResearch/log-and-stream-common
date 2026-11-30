@@ -5,7 +5,8 @@
  *
  *   1. a request for ST's bootloader, with external power
  *   2. an install that is pending
- *   3. a trial that is on: start it again, or fail it after three starts
+ *   3. a trial that is on: start it again, or fail it after
+ *      FWU_TRIAL_MAX_STARTS starts
  *   4. a valid app image: start it if it is the confirmed one; adopt it if no
  *      record names it (programmed from outside); otherwise it is an image the
  *      records know is not wanted (a failed trial), so restore

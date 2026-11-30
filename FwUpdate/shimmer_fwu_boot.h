@@ -15,8 +15,11 @@
 
 #include "shimmer_fwu_records.h"
 
-#define FWU_TRIAL_MAX_STARTS \
-  3U /* starts of a trial image before it is rolled back */
+/* Starts of a trial image before it is rolled back. Two keeps the worst case
+ * short: a trial image that hangs in start-up is reset by the watchdog's first
+ * timeout (about 65 s, set by the boot stage), so two starts and the copy back
+ * take about 2 to 2.5 minutes before the previous firmware answers again. */
+#define FWU_TRIAL_MAX_STARTS 2U
 #define FWU_BOOT_LOOP_LIMIT \
   10U /* starts in a row of a confirmed image that never got healthy */
 
