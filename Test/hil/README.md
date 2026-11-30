@@ -28,7 +28,8 @@ The Shimmer3 long log needs someone at the bench, because the Base6 cannot
 take a unit off the dock. With `--attended` the soak tier includes it: the run
 asks, aloud and on the terminal, for every Shimmer3 to be taken out of the
 Base6, and after the log for them all to be put back, each in its own slot.
-Press Enter after each. Without `--attended` the item is `not_covered` and the
+Answer each with Enter, or by creating the answer file it names ("Requests to
+the operator", below). Without `--attended` the item is `not_covered` and the
 run never waits on anyone:
 
 ```
@@ -145,6 +146,29 @@ reports. So (`rig/lock.py`, DEV-1603):
   names the `run_rc.py` it inherited from. A run that did not hold the lock
   writes no report.
 
+## Requests to the operator
+
+A run asks for hands with `--manual-power` or on a bench without a hub, and for
+the Shimmer3 long log with `--attended` (`rig/operator.py`, DEV-1620). Each
+request is:
+- **spoken aloud and printed** as one line past pytest's capture, so it shows at
+  once on a terminal and through `run_rc.py`;
+- **answered by Enter** in the console the run started from. On Windows it is
+  read from the console itself, so neither pytest's capture nor a wrapper's
+  pipe stands in the way;
+- **or answered by the answer file** the request names, from another session,
+  a script or over SSH. Creating it answers the request, and the run removes
+  it:
+
+  ```
+  New-Item -ItemType File "$env:PROGRAMDATA\shimmer-hil\answer"
+  ```
+
+The file sits beside the bench lock (`$HIL_ANSWER_FILE` moves it). Only the run
+that holds the lock asks, so the Verisense harness uses the same file. An answer
+from before the request is not taken for it: a stale answer file is removed,
+and keys pressed earlier are discarded.
+
 ## Setting up a bench
 
 1. `pip install pytest pyserial tomli bleak` (Python 3.10+; `tomli` only before 3.11; `bleak` for
@@ -215,6 +239,7 @@ supplies.
 | `hil_report.py`, `conftest.py` | Turns pytest outcomes into a report; capability checks |
 | `rig/lock.py` | The PC's bench lock, shared with the Verisense harness, and the check that no other program holds a port the run needs ("One run per bench PC") |
 | `rig/config.py` | `rig.toml` |
+| `rig/operator.py` | Requests to the operator: one line, answered by Enter in the run's console or by the answer file it names ("Requests to the operator") |
 | `rig/power.py` | Hub port power (through bench-tools `hub/hubctl.py`), or the operator: one unit at a time, or a group of Shimmer3s taken out of the Base6 and put back with one request each way (`OperatorDock`). `speak` says a request aloud |
 | `rig/dock.py` | The dock protocol over the Shimmer3R USB CDC port. The port is configured when it opens and again only for a different reply timeout: each reconfigure sends the unit CDC control requests (DEV-1368) |
 | `rig/bt.py` | Bluetooth SPP: commands, status, streaming with timestamp checks, and commands sent mid-stream; configuration as a host writes it (InfoMem, the calibration dump, the rate, sensor and per-setting commands) |

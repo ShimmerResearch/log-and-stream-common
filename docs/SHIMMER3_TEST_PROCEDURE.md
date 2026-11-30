@@ -1874,7 +1874,9 @@ Shimmer3R run takes the 75-minute log once and then about 50 minutes per
 unit: about 2 hours with one Shimmer3R, 4.5 hours with four. A Shimmer3 run is
 the reconnect loop on each unit, plus, with `--attended`, the 75-minute log
 once. The operator is needed only at its start and end, and each request is
-spoken aloud as well as printed.
+spoken aloud as well as printed. It is answered by Enter in the run's console,
+or by creating the answer file the request names, so someone away from that
+console can answer it too (Test/hil/README.md, "Requests to the operator").
 
 Smoke, fleet and release items are not yet on the required lists. They join once they have run
 clean across a few candidates, so a flaky check never blocks a release on its
