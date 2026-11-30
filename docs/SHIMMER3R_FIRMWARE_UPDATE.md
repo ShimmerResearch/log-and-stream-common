@@ -284,12 +284,17 @@ Consensys does not need to change for this to be safe: its regular reads
   and reset (`JumpToBootloader()`).
 - The NMI handler notes a flash read error instead of hanging.
 
-USB with no SD card is left as it is, by decision (30 November 2026): the
-firmware starts USB only when the SD card initialised, so a unit without a
-working card does not appear on USB at all, and cannot be updated through the
-firmware over USB. It can still be updated over Bluetooth or the dock, or over
-USB through ST's bootloader by holding the button for 3 s at power-on with USB
-plugged in (the boot stage reads the button before any SD card is involved).
+- USB starts with or without an SD card (decided 30 November 2026). Before,
+  the firmware started USB only when the card initialised, so a unit without a
+  working card did not appear on USB at all. Now the CDC port, and with it
+  these commands, works without a card. The drive is still there, and answers
+  "not ready, medium not present" (sense key 2, ASC 0x3A) to every command
+  that needs the card, the way a card reader with an empty slot does. A card
+  inserted while USB-C is plugged in is not seen until the cable is unplugged
+  and plugged in again, as before.
+- Without the firmware, USB still reaches ST's bootloader: hold the button for
+  3 s at power-on with USB plugged in. The boot stage reads the button before
+  any SD card is involved.
 
 ## 8. Tests
 
