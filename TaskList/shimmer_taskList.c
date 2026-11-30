@@ -48,6 +48,7 @@
 #if defined(SHIMMER3)
 #include "msp430.h"
 #elif defined(SHIMMER3R)
+#include "FwUpdate/shimmer_fwu_session.h"
 #include "gpio.h"
 #include "ux_device_cdc_acm.h"
 #endif
@@ -220,6 +221,11 @@ void ShimTask_NORM_manage(void)
         I2C_readBatt();
 #endif
         break;
+#if defined(SHIMMER3R)
+      case TASK_FW_UPDATE:
+        ShimFwu_sessionRun();
+        break;
+#endif
       case TASK_FACTORY_TEST:
         /* One task that runs far longer than a watchdog timeout (the LED
          * test alone takes about 20 s) */

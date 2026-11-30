@@ -1,10 +1,10 @@
 # Shimmer3R firmware update and recovery
 
 **Status: in development (DEV-699). Nothing here is in a release yet.** This
-document grows with the work. Today it covers the flash layout, the image
-header, the update records and the boot stage's decision, which are in
-[`FwUpdate/`](../FwUpdate/). The update commands over USB and Bluetooth come
-later and get their own section.
+document grows with the work. It covers the flash layout, the image header,
+the update records and the boot stage's decision, which are in
+[`FwUpdate/`](../FwUpdate/), the boot stage, and the update commands over
+USB (section 7). The same commands over Bluetooth come with DEV-1178.
 
 ## 1. The scheme: one image, copy-install
 
@@ -200,11 +200,105 @@ on a flash read error, flash writes in the reset voltage range (the boot stage
 moves to range 3 first), whether SRAM4 keeps its contents across a reset, and
 which Stop level keeps the wake-up lines.
 
-## 7. Tests
+## 7. Updating over USB
 
-[`Test/host/test_fwu.c`](../Test/host/test_fwu.c) runs all of the above against
-a simulated flash that can cut the power at any write or erase, in both ways a
-write can tear, and that refuses to write a slot twice between erases. It walks
+The update runs over the dock protocol on the USB-C port
+([SHIMMER3_DOCK_PROTOCOL.md](SHIMMER3_DOCK_PROTOCOL.md)), as component
+`UART_COMP_FW_UPDATE` `0x0C`. Over the dock UART the component answers
+`BAD_CMD`, so the dock path is unchanged. The work is in
+[`FwUpdate/shimmer_fwu_session.c`](../FwUpdate/shimmer_fwu_session.c), which
+does not know the link, so Bluetooth (DEV-1178) will call the same code.
+
+### 7.1 Commands
+
+All values are little-endian. Every SET is answered with the status reply
+(section 7.2) as a `UART_RESPONSE` for component `0x0C` and the same property.
+
+| Property | Action | Payload | What it does |
+|---|---|---|---|
+| `0x00` capability | GET | none | Reply: protocol version 1, layout 2 (copy-install), boot stage version (2), largest image (4), largest data block (2: 112 over USB), 2 bytes 0 |
+| `0x01` start | SET | image length (4), version major (2), minor (1), patch (1), image CRC-32 (4), flags (1: bit 0 = allow an older version) | Starts a session for this link. The first time after a flash from outside, the firmware first copies itself into a holding area and answers `BUSY` until that is done: send start again |
+| `0x02` data | SET | offset (4), then 16 to 112 bytes, a multiple of 16 | Writes the block at the offset the unit expects. A block it already has is compared, not written again |
+| `0x03` end | SET | none | Checks the image (header, length, CRC, version, battery), records the install, and resets about 2 s later |
+| `0x04` abort | SET | none | Ends the session |
+| `0x06` status | GET | none | The status reply |
+
+`0x05` is reserved.
+
+### 7.2 The status reply
+
+| Byte | Field |
+|---|---|
+| 0 | Session: 0 idle, 1 making the backup copy, 2 receiving, 3 install recorded |
+| 1 | Result of the last command (below) |
+| 2-5 | The next offset the unit expects |
+| 6 | Last update: 0 none, 1 succeeded, 2 failed and rolled back, 3 refused or abandoned |
+| 7 | Running firmware: 0 confirmed, 1 on trial, 2 unknown |
+| 8-9 | Running version major |
+| 10 | Running version minor |
+| 11 | Running version patch |
+
+Results: 0 ok, 1 busy (send start again), 2 refused while logging or
+streaming, 3 another link has a session, 4 too large, 5 older than the running
+firmware, 6 battery below the limit, 7 the running firmware is on trial, 8 bad
+offset (byte 2-5 says which), 9 bad length, 10 a repeated block differs, 11 flash
+error, 12 no session, 13 bad image, 14 the records are full (reset first).
+
+### 7.3 Rules
+
+- **One session at a time**, owned by the link that started it. A session with
+  no command for 60 s ends.
+- **Battery:** start and end are refused below **40 %** charge, unless the unit
+  is on USB power or docked. The percentage uses the same curve as the Java
+  driver (`ShimmerBattStatusDetails.battPercentageToBattVoltage`): 40 % is
+  3.795 V. The limit is `FWU_MIN_BATTERY_PERCENT`, and can be changed at run
+  time.
+- **No older version** unless start sets bit 0. The same version is allowed.
+  End checks the version in the image's own header, not only what start said.
+- **No update while the running firmware is itself on trial.**
+- A unit that resets during a download starts again from offset 0.
+
+### 7.4 The host's side
+
+1. Send capability. A unit that answers `BAD_CMD` has no boot stage yet: it
+   needs the combined hex through ST's DFU or the dock first.
+2. Send start, again while it answers busy.
+3. Send the blocks, each at the offset the last reply gave. After a dropped
+   link, read status and carry on from its offset.
+4. Send end. The unit resets about 2 s later.
+5. Wait about 30 to 40 s, then read the version (`UART_PROP_VER`) and the
+   status. New version and confirmed: done. New version on trial: read again
+   shortly. Old version and last update "failed": rolled back. No answer by
+   about 2.5 minutes: the unit needs ST's bootloader or the dock.
+
+Consensys does not need to change for this to be safe: its regular reads
+(MAC, version, battery every 3 s over USB) simply see the unit come back.
+
+### 7.5 Firmware hooks
+
+- `Shimmer_Driver/hal_FwUpdate.c` gives the session its flash (bank 2 only,
+  interrupts on), battery, sensing state and reset; starts it in `Init()`; and
+  at the healthy point (10 s of main loop) clears the boot stage's failed-start
+  count and confirms a trial of the running image.
+- Command `0x09` and the button hold now ask the boot stage for ST's bootloader
+  and reset (`JumpToBootloader()`).
+- The NMI handler notes a flash read error instead of hanging.
+
+Not done yet: USB with no SD card. Today the firmware starts USB only when the
+SD card initialised, so a unit without a working card cannot be updated over
+USB (design review question 24).
+
+## 8. Tests
+
+[`Test/host/test_fwu_session.c`](../Test/host/test_fwu_session.c) runs the
+update session against a simulated 4 MB flash: a whole update with the backup,
+install and confirm, resume and repeated blocks, two links, every refusal, and
+a corrupt image.
+
+[`Test/host/test_fwu.c`](../Test/host/test_fwu.c) runs the records and the boot
+decision against a simulated flash that can cut the power at any write or
+erase, in both ways a write can tear, and that refuses to write a slot twice
+between erases. It walks
 a power cut at every record of an update and at every step of a compaction, and
 whole updates through the decision: a good one, one that never confirms and is
 rolled back, an abandoned download, a flash from outside, and 120 updates in a

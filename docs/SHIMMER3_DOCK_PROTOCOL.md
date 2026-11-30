@@ -165,6 +165,7 @@ A request addresses a **component** and a **property** of it.
 | `UART_COMP_RADIO_802154` | `0x09` | ShimmerGQ builds only |
 | `UART_COMP_BT` | `0x0A` | Bluetooth |
 | `UART_COMP_TEST` | `0x0B` | Factory test |
+| `UART_COMP_FW_UPDATE` | `0x0C` | Firmware update. **Shimmer3R over USB only, DEV-699, in development**: [SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) §7. Over the dock UART it answers `BAD_CMD` |
 
 ### 4.2 `UART_COMP_SHIMMER` properties
 
@@ -184,6 +185,10 @@ A request addresses a **component** and a **property** of it.
 > **`UART_PROP_ENTER_BOOTLOADER` exists only on Shimmer3R** and is the wired
 > route into firmware update. See
 > [SHIMMER3_BUILD_AND_PROGRAMMING.md](SHIMMER3_BUILD_AND_PROGRAMMING.md).
+> On the DEV-699 branches the firmware no longer jumps to ST's bootloader
+> itself when the timer fires: it asks the boot stage and resets, and the boot
+> stage enters ST's bootloader only with USB power or docked
+> ([SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) §5).
 
 ### 4.3 Other components' properties
 
