@@ -1,0 +1,79 @@
+/*
+ * shimmer_fwu_boot.h
+ *
+ * DEV-699: what the boot stage does at a reset, decided from the update records
+ * and a few facts the boot stage reads. A pure function, so the host tests can
+ * walk every case; the boot stage carries out the action, writes the records it
+ * names, scans again and asks again, until the action starts something.
+ */
+
+#ifndef SHIMMER_FWU_BOOT_H
+#define SHIMMER_FWU_BOOT_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "shimmer_fwu_records.h"
+
+/* Starts of a trial image before it is rolled back. Two keeps the worst case
+ * short: a trial image that hangs in start-up is reset by the watchdog's first
+ * timeout (about 65 s, set by the boot stage), so two starts take about two
+ * minutes before the previous firmware answers again. */
+#define FWU_TRIAL_MAX_STARTS 2U
+#define FWU_BOOT_LOOP_LIMIT \
+  10U /* starts in a row of a confirmed image that never got healthy */
+
+/* What the boot stage found in one slot */
+typedef struct
+{
+  bool valid;      /* header checks out, linked for this slot, CRC matches */
+  uint32_t crc;    /* when valid */
+  uint32_t length; /* when valid */
+} fwu_slot_image_t;
+
+typedef struct
+{
+  bool stBootloaderRequested; /* 0x09 or the button hold */
+  bool externalPower;         /* USB power or docked */
+  fwu_slot_image_t image[2];  /* [0] = FWU_SLOT_A, [1] = FWU_SLOT_B */
+  uint32_t failedStarts; /* starts in a row that did not reach the healthy point */
+  /* the ATTEMPT record for the trial could not be written at this reset: an
+   * uncounted trial is never started, so the confirmed firmware runs instead */
+  bool trialBlocked;
+} fwu_boot_inputs_t;
+
+typedef enum
+{
+  /* jump to ST's system bootloader. Only ever with external power. */
+  FWU_BOOT_ENTER_ST_BOOTLOADER,
+  /* nothing to start and no power for ST's bootloader: Stop mode until USB
+   * power, the dock or the button wakes the chip, then reset */
+  FWU_BOOT_WAIT_FOR_POWER,
+  /* write TRIAL(slot) for the image waiting to be tried; nothing is copied */
+  FWU_BOOT_BEGIN_TRIAL,
+  /* the image waiting to be tried is not there or is the running one:
+   * write REJECT(slot) and RESULT(INCOMPLETE) */
+  FWU_BOOT_REFUSE_INSTALL,
+  /* write ATTEMPT(count), then start the trial slot */
+  FWU_BOOT_START_TRIAL,
+  /* write TRIAL_FAILED; the next decision starts the confirmed firmware */
+  FWU_BOOT_FAIL_TRIAL,
+  /* write KNOWN(slot) for the image there: the other half of a full flash */
+  FWU_BOOT_KEEP_AS_FALLBACK,
+  /* write ADOPT(slot) for the image there, then start it: an image programmed
+   * from outside, or the fallback when the confirmed firmware is damaged */
+  FWU_BOOT_ADOPT_AND_START,
+  /* start the confirmed firmware in slot */
+  FWU_BOOT_START,
+} fwu_boot_action_t;
+
+typedef struct
+{
+  fwu_boot_action_t action;
+  fwu_slot_t slot;
+  uint8_t count; /* START_TRIAL: the value for the ATTEMPT record */
+} fwu_boot_decision_t;
+
+fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inputs_t *in);
+
+#endif /* SHIMMER_FWU_BOOT_H */

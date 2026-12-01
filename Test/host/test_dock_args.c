@@ -125,6 +125,29 @@ static void test_fixed_sets(void)
 #endif
 }
 
+#if defined(SHIMMER3R)
+/* DEV-699 firmware update: START has 13 bytes, a data block 16 to 112 bytes
+ * in 16s after its 4-byte offset, the rest nothing */
+static void test_fw_update(void)
+{
+  const uint8_t FWU = UART_COMP_FW_UPDATE;
+
+  testCase("test_fw_update");
+  expectU("GET CAPABILITY", ok(GET, FWU, UART_PROP_FWU_CAPABILITY, 2, 0), 1);
+  expectU("GET STATUS with an argument", ok(GET, FWU, UART_PROP_FWU_STATUS, 3, 0), 0);
+  expectU("SET START, 13 bytes", ok(SET, FWU, UART_PROP_FWU_START, 15, 0), 1);
+  expectU("SET START, 12 bytes", ok(SET, FWU, UART_PROP_FWU_START, 14, 0), 0);
+  expectU("SET DATA, 16-byte block", ok(SET, FWU, UART_PROP_FWU_DATA, 2 + 4 + 16, 0), 1);
+  expectU("SET DATA, 112-byte block", ok(SET, FWU, UART_PROP_FWU_DATA, 2 + 4 + 112, 0), 1);
+  expectU("SET DATA, 128-byte block", ok(SET, FWU, UART_PROP_FWU_DATA, 2 + 4 + 128, 0), 0);
+  expectU("SET DATA, 20-byte block", ok(SET, FWU, UART_PROP_FWU_DATA, 2 + 4 + 20, 0), 0);
+  expectU("SET DATA, no block", ok(SET, FWU, UART_PROP_FWU_DATA, 2 + 4, 0), 0);
+  expectU("SET DATA, shorter than its offset", ok(SET, FWU, UART_PROP_FWU_DATA, 3, 0), 0);
+  expectU("SET END", ok(SET, FWU, UART_PROP_FWU_END, 2, 0), 1);
+  expectU("SET ABORT with an argument", ok(SET, FWU, UART_PROP_FWU_ABORT, 3, 0), 0);
+}
+#endif
+
 /* Anything else is the dispatcher's to judge: a fixed-length property checks
  * its own LEN there, and an unknown one gets BAD_CMD rather than BAD_ARG. */
 static void test_others_pass_through(void)
@@ -145,6 +168,9 @@ int main(void)
   test_get_card_id();
   test_set_carries_its_data();
   test_fixed_sets();
+#if defined(SHIMMER3R)
+  test_fw_update();
+#endif
   test_others_pass_through();
 
   return hostTestReport("shimmer_dock_args (" PLATFORM_NAME ")");

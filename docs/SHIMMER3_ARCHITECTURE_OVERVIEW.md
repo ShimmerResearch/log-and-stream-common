@@ -532,6 +532,7 @@ not start and stop logging repeatedly. Dock/USB state changes are debounced at
   | `platform_sleepWhenNoTask` | yes (LPM3) | yes (Sleep / WFI; none while a USB host has the device configured, DEV-192) | no-op (busy loop) |
   | `platform_ledTickElapsedRtcTicks` | yes (`main.c`) | yes (`tim.c`) | 0 |
   | `platform_ledTickShift` | yes (`main.c`) | yes (`tim.c`) | no-op |
+  | `platform_watchdogLongOperationBegin`, `platform_watchdogLongOperationEnd` | **no** (no hardware watchdog) | yes (`main.c`, DEV-699) | no-op |
 
   The last two rows were checked at `shimmer3-firmware` @ `5e31618` and
   `shimmer3r-firmware` @ `58c29980`. Since the weak attribute moved off the

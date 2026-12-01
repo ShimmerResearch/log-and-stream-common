@@ -454,6 +454,15 @@ Thresholds and the hysteresis between bands are in
 `ShimLeds_controlDuringBoot` runs instead of the normal state machine while
 `shimmerStatus.booting` is set. It has two modes.
 
+> **Not the Shimmer3R boot stage.** The `BOOT_STAGE_*` values in this section
+> are the firmware's own start-up steps. The *boot stage* of the firmware update
+> (DEV-699, [SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md)) is a
+> separate program at `0x08000000` that runs before the firmware, and it drives
+> **no LED**: the LEDs stay dark while it checks the images and chooses a slot,
+> and the sweep below starts only once the firmware runs. A rollback after a
+> failed update shows only as the firmware starting again, and no pattern marks
+> it; one is pending (that document, section 9).
+
 **Progressing normally** — the *lower* LED steps through green, yellow and red
 in a back-and-forth sweep, one colour at a time, changing every 0.5 s:
 
