@@ -367,9 +367,13 @@ There are four launch configurations, one per build configuration and slot:
 flashes that configuration's `_debug_slotA.hex` or `_debug_slotB.hex` and loads
 the symbols of the same slot's `.elf` (`SlotB/LogAndStream_Shimmer3R_B.elf` for
 slot B). The zeros spoil the other slot, so the boot stage starts the slot
-being debugged, the same build flashed again included. The unit is then left
-with no fallback; flash the combined image to have both slots. A combined
-image of a build the unit already knows starts the slot the unit last ran.
+being debugged, the same build flashed again included, unless those exact
+bytes failed their trial or were refused in that slot: they stay rejected and
+the unit goes to ST's bootloader (change the build, or erase the chip;
+[SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) section 4.3). The
+unit is then left with no fallback; flash the combined image to have both
+slots. A combined image of a build the unit already knows starts the slot the
+unit last ran.
 
 #### Sometimes the new image doesn't start after a USB DFU write (DEV-1316)
 

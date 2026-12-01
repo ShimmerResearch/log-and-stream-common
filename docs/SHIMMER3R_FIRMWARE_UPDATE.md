@@ -140,6 +140,14 @@ slot is **named** when the records say that slot holds that CRC.
 - **An image the records name is never adopted**: a download in progress,
   one waiting to be tried, one on trial, a failed trial or a refused download.
   It becomes confirmed only by passing a trial.
+- **So the same bytes flashed again stay rejected.** A failed or refused image
+  is left in its slot with a valid CRC, and the records are the only way to
+  tell it from a fresh flash: this is what stops a rollback undoing itself at
+  the next reset. Flashing that exact image again (a debug launch of an
+  identical build, or ST's DFU writing one slot) does not start it; with
+  nothing else to run the unit goes to ST's bootloader or waits. A build with
+  any change has a new CRC and is adopted; a mass erase, as the dock route
+  does, clears the records. Decided 1 Dec 2026: kept as it is.
 
 ### 4.4 Power cuts
 
