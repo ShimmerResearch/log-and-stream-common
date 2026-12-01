@@ -409,11 +409,12 @@ static void LogAndStream_assignSdToUsb(void)
   /* Route SD to MCU so USBX MSC can access it */
   Board_sd2Mcu();
 
-  /* Bring up USB device only if SD card initialised successfully and not
-   * currently streaming over BT. If BT streaming is active, USB init is
-   * deferred; it will be restored by ShimSens_stopSensing(1) when streaming
-   * ends. */
-  if (shimmerStatus.sdPeripheralInit && LogAndStream_allowDockComms())
+  /* Bring up the USB device unless streaming over BT. If BT streaming is
+   * active, USB init is deferred; it will be restored by
+   * ShimSens_stopSensing(1) when streaming ends. USB starts with or without
+   * an SD card (DEV-699): with no card the drive reports no medium, and the
+   * CDC port, which carries the commands and firmware updates, still works. */
+  if (LogAndStream_allowDockComms())
   {
     USB_init();
   }
