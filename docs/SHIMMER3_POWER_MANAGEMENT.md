@@ -298,10 +298,27 @@ A caution from experience rather than from the source:
   (`Sensing/shimmer_sensing.c`), releasing the sensing bit; the rail drops if
   no other requester holds it. Both calls are under `#if defined(SHIMMER3R)` —
   Shimmer3 has no switched sensing rail at this layer.
-- **Whether the independent watchdog (`hiwdg`) constrains idle** on Shimmer3R
-  — partly resolved. `iwdg.c` runs the IWDG from LSI with prescaler 8 and
-  reload 4095, a timeout of about **1.0 s**; the IWDG is not stopped by Sleep
-  mode, so while it is enabled something must wake the core and refresh it
-  (`iwdg.c` wraps `HAL_IWDG_Refresh`) at least once a second. Which periodic
-  wake source guarantees that in the idle state was not traced, and it bounds
-  how long the core can stay asleep.
+- ~~Whether the independent watchdog (`hiwdg`) constrains idle~~ on Shimmer3R
+  — resolved (DEV-699). The IWDG runs from LSI with prescaler 128 and reload
+  2499, a timeout of **10 s**, started by `Watchdog_start()` at the end of
+  start-up. Sleep does not stop it, so the firmware makes sure the main loop
+  runs at least once a second:
+  - every pass of the main loop feeds it (`main.c`);
+  - every tenth tick of the 100 ms LED blink timer (TIM6) clears sleep-on-exit
+    once, so an idle unit makes one main-loop pass a second
+    (`Watchdog_onLedBlinkTick()`, `iwdg.c`). That costs one short wake a
+    second, which is how the unit already idles: it never enters Stop;
+  - a task step that blocks for longer than the timeout is bracketed by
+    `platform_watchdogLongOperationBegin/End()`, during which the blink timer
+    feeds the watchdog instead. The factory test and the Bluetooth start-up
+    retries do this;
+  - waits that stop the blink timer or run longer than the timeout feed it
+    themselves: the factory LED test's delays and the SD card waits
+    (`SD_TIMEOUT`, 30 s).
+
+  Debug builds freeze it while a debugger has the core halted. The reset cause
+  is read first thing in `main()` and printed at start-up, so a watchdog reset
+  can be told from other resets (DEV-320). The watchdog was enabled once
+  before, with a 1 s timeout fed only from the blink timer, and turned off in
+  June 2025: the factory LED test stops that timer for about 20 s, which reset
+  every unit part way through the test.
