@@ -1279,7 +1279,7 @@ the only per-command refusals in the protocol:
 | `SET_CALIB_DUMP_COMMAND` 0x98 | The chunk is out of range; a start is at offset 1, is shorter than the 2-byte length header, or declares a dump larger than the calibration RAM or shorter than its 8-byte version header; or a chunk at offset ≥ 2 arrives with no transfer in progress ([§7.6](#76-calibration-dump-and-per-sensor-calibration)) |
 | `RESET_BT_ERROR_COUNTS` 0xB6 | Shimmer3R always; Shimmer3 without an EEPROM |
 | `SET_FEATURE` 0xB7 | Unrecognised feature id |
-| `START_SDBT_COMMAND` 0x70, `START_LOGGING_COMMAND` 0x92 | No log is running and none can start ([§6.1](#61-the-six-startstop-commands)); nothing starts. Firmware before DEV-1431 ACKs it |
+| `START_SDBT_COMMAND` 0x70, `START_LOGGING_COMMAND` 0x92 | Only in a build with `LOG_START_REFUSAL_NACK` set, which no release has: no log is running and none can start ([§6.1](#61-the-six-startstop-commands)); nothing starts. Releases ACK it |
 | `SET_SD_SYNC_COMMAND` 0xE0 | Not actually in a running sync session |
 | `ACK_COMMAND_PROCESSED` 0xFF | Received outside a running sync session |
 | `GET_BMP180_CALIBRATION_COEFFICIENTS_COMMAND` 0x59 | Shimmer3R (no such sensor) |
@@ -1470,18 +1470,22 @@ answer with a bare ACK.
 > `ShimTask_setStartStreamingIfReady()`, `ShimTask_setStartLoggingIfReady()` or
 > `ShimTask_setStartStreamingAndLoggingIfReady()` — the *IfReady* is load-bearing.
 >
-> - **A log start that cannot be carried out is refused.** `START_LOGGING_COMMAND`
->   and `START_SDBT_COMMAND` are NACKed when no log is running and
->   `ShimSens_checkStartLoggingConditions()` will not start one: logging turned
->   off by configuration byte 232 (CONFIGURATION_INFOMEM §8.3), no card, a bad
->   file, the card not ready, or docked or on USB. Nothing starts, and
->   `START_SDBT_COMMAND` does not start the stream either
+> - **A log start that cannot be carried out is ACKed and does nothing.** When
+>   no log is running and `ShimSens_checkStartLoggingConditions()` will not
+>   start one (logging turned off by configuration byte 232,
+>   CONFIGURATION_INFOMEM §8.3; no card; a bad file; the card not ready; or
+>   docked or on USB), `START_LOGGING_COMMAND` is ACKed and nothing starts, and
+>   `START_SDBT_COMMAND` is ACKed and streams alone. A host cannot take the ACK
+>   as a log.
+> - **A build switch NACKs it instead, and no release has it on.** With
+>   `LOG_START_REFUSAL_NACK` set (`log_and_stream_definitions.h`), both are
+>   NACKed and nothing starts, not even the stream for `START_SDBT_COMMAND`
 >   (`ShimSens_isLogStartRefused`, `Sensing/shimmer_sensing.c`). A start sent
->   while a log is already running is ACKed, so `START_SDBT_COMMAND` can add a
->   stream to a log the button started.
-> - **Firmware before DEV-1431 ACKs such a start** and quietly does nothing;
->   `START_SDBT_COMMAND` then streams alone. A host that has to work with that
->   firmware cannot take the ACK as a log.
+>   while a log is already running is ACKed either way, so `START_SDBT_COMMAND`
+>   can add a stream to a log the button started. The switch is off because
+>   host APIs without the NACK handling mishandle it: an Android API without it
+>   drops the connection on a refused `START_SDBT_COMMAND`, and a C# API without
+>   it gets no stream and takes the unit for logging.
 > - **Otherwise the ACK still does not mean "started".** A stream start that
 >   cannot proceed (not connected for streaming, already streaming) is ACKed and
 >   does nothing. **Confirm with the status bits**: bit 4 for streaming, bit 3
@@ -3829,9 +3833,9 @@ reach its SD card while docked. Shimmer3R can, so the read proceeds there.
   commands but sends no replies ([§2.1](#21-classic-bluetooth-spp)). It
   happens up to v1.01.011, mostly while the device is logging. Before
   repeating a command that changes state, such as `START_LOGGING_COMMAND` or
-  `STOP_LOGGING_COMMAND`, reconnect and read `GET_STATUS_COMMAND`. Firmware
-  that refuses a log start it cannot carry out NACKs a repeated start that has
-  already run.
+  `STOP_LOGGING_COMMAND`, reconnect and read `GET_STATUS_COMMAND`. A build with
+  `LOG_START_REFUSAL_NACK` set, which no release has, NACKs a repeated start
+  that has already run.
 - **Correlate replies by response opcode, not by counting ACKs.** Unsolicited
   status pushes carry a leading `0xFF` by default
   ([§5.4](#54-in-stream-responses)), and 0x5D on unsupported hardware emits a

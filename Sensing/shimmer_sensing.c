@@ -140,7 +140,8 @@ uint8_t ShimSens_checkStartLoggingConditions(void)
 }
 
 /* Whether a host's log start (START_LOGGING_COMMAND, START_SDBT_COMMAND) is
- * refused with a NACK: no log is running and ShimSens_checkStartLoggingConditions()
+ * refused with a NACK when LOG_START_REFUSAL_NACK is set (off in every
+ * release): no log is running and ShimSens_checkStartLoggingConditions()
  * will not start one (logging off in byte 232, no SD card, a bad file, the card
  * not ready, docked or on USB). Firmware before DEV-1431 ACKed such a start and
  * did nothing, START_SDBT then streaming alone, so a host could not tell. A
