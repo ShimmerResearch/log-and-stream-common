@@ -72,9 +72,10 @@ typedef enum
   FWU_MISMATCH = 10, /* a repeated block differs from what was written */
   FWU_FLASH_ERROR = 11,
   FWU_NO_SESSION = 12,
-  FWU_BAD_IMAGE = 13, /* header, length, slot or CRC check failed at End */
+  FWU_BAD_IMAGE = 13, /* header, length or CRC check failed */
   FWU_RECORDS_FULL = 14,
   FWU_REFUSED_BELOW_FLOOR = 15, /* older than FWU_MIN_IMAGE_VERSION */
+  FWU_REFUSED_WRONG_SLOT = 16,  /* the build for the slot the unit runs from */
 } fwu_result_code_t;
 
 typedef enum

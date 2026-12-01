@@ -387,9 +387,9 @@ static void test_good_update(void)
   uint8_t a[FWU_START_ARGS_LEN];
   startArgs(a, IMG_LEN, 1U, 1U, 32U, c, 0U);
   expectU("Start", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_OK);
-  expectU("blocks of the slot B build", sendBlocks(FWU_LINK_USB, newer), FWU_OK);
-  expectU("End refuses a build for the running slot", ShimFwu_sessionEnd(FWU_LINK_USB),
-      FWU_BAD_IMAGE);
+  expectU("the slot B build is refused once its header is in", sendBlocks(FWU_LINK_USB, newer),
+      FWU_REFUSED_WRONG_SLOT);
+  expectU("the session has ended", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_NO_SESSION);
   readState(&rec);
   expectU("slot A's image rejected", rec.slot[0].status, FWU_SLOT_REJECTED);
   expectU("B still confirmed", rec.confirmedSlot, FWU_SLOT_B);
@@ -563,12 +563,33 @@ static void test_reset_waits_for_logging(void)
   expectU("reset once it stops", resets, 1);
 }
 
-/* Start with these args, send the image whole, and End */
+/* Start with these args, send the image whole, and End: the first refusal */
 static fwu_result_code_t sendClaimed(const uint8_t *args, const uint8_t *img)
 {
-  ShimFwu_sessionStart(FWU_LINK_USB, args);
-  sendBlocks(FWU_LINK_USB, img);
-  return ShimFwu_sessionEnd(FWU_LINK_USB);
+  fwu_result_code_t r = ShimFwu_sessionStart(FWU_LINK_USB, args);
+
+  if (r == FWU_OK)
+  {
+    r = sendBlocks(FWU_LINK_USB, img);
+  }
+  return (r == FWU_OK) ? ShimFwu_sessionEnd(FWU_LINK_USB) : r;
+}
+
+/* Sends img in blocks of n bytes until one is refused; *refusedAt is that
+ * block's offset (IMG_LEN if none was) */
+static fwu_result_code_t sendUntilRefused(const uint8_t *img, uint32_t n, uint32_t *refusedAt)
+{
+  for (uint32_t off = 0U; off < IMG_LEN; off += n)
+  {
+    fwu_result_code_t r = sendBlock(FWU_LINK_USB, img, off, (IMG_LEN - off < n) ? IMG_LEN - off : n);
+    if (r != FWU_OK)
+    {
+      *refusedAt = off;
+      return r;
+    }
+  }
+  *refusedAt = IMG_LEN;
+  return FWU_OK;
 }
 
 static void test_bad_image(void)
@@ -587,12 +608,33 @@ static void test_bad_image(void)
   expectU("no reset", resets, 0);
   expectU("the next update goes ahead", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
 
-  /* the slot A build sent while slot A runs: refused, and never adopted */
+  /* the slot A build sent while slot A runs: refused at the block that
+   * completes its header, and never adopted */
+  const uint32_t headerEnd = FWU_IMAGE_HEADER_OFFSET + sizeof(fwu_image_header_t);
+  uint32_t at;
   freshUnit();
-  expectU("a build for the running slot fails at End", sendWholeAs(FWU_LINK_USB, imgNewA, crcNewA),
-      FWU_BAD_IMAGE);
+  expectU("Start", startWith(FWU_LINK_USB, crcNewA), FWU_OK);
+  expectU("a build for the running slot is refused early", sendUntilRefused(imgNewA, 112U, &at),
+      FWU_REFUSED_WRONG_SLOT);
+  expectU("at the block holding the header's end", at, ((headerEnd - 1U) / 112U) * 112U);
   readState(&rec);
   expectU("slot B rejected", rec.slot[1].status, FWU_SLOT_REJECTED);
+  expectU("result recorded", rec.lastResult, FWU_RESULT_INCOMPLETE);
+  expectU("the session has ended", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_NO_SESSION);
+  expectU("the right build goes ahead", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+
+  /* blocks of 16: the block with the header's first bytes passes, the one
+   * that completes it is checked */
+  freshUnit();
+  expectU("Start", startWith(FWU_LINK_USB, crcNewA), FWU_OK);
+  expectU("refused in 16-byte blocks", sendUntilRefused(imgNewA, 16U, &at), FWU_REFUSED_WRONG_SLOT);
+  expectU("at the header's last 16 bytes", at, headerEnd - 16U);
+
+  /* a header that does not match what Start announced: refused early */
+  freshUnit();
+  expectU("Start with another CRC", startWith(FWU_LINK_USB, crcNew ^ 1U), FWU_OK);
+  expectU("header CRC differs from Start's", sendUntilRefused(imgNew, 112U, &at), FWU_BAD_IMAGE);
+  expectU("refused at the header", at, ((headerEnd - 1U) / 112U) * 112U);
 
   /* an image whose own header is older than Start claimed */
   uint8_t older[IMG_LEN];
@@ -600,7 +642,8 @@ static void test_bad_image(void)
   uint32_t c = makeImage(older, 1U, 1U, 29U, 9U, FWU_SLOT_B_ADDR);
   uint8_t a[FWU_START_ARGS_LEN];
   startArgs(a, IMG_LEN, 1U, 1U, 32U, c, 0U);
-  expectU("End checks the image's own version", sendClaimed(a, older), FWU_REFUSED_OLDER);
+  expectU("the image's own version is checked as its header arrives", sendClaimed(a, older),
+      FWU_REFUSED_OLDER);
   readState(&rec);
   expectU("a refused image is rejected, so it is never adopted", rec.slot[1].status,
       FWU_SLOT_REJECTED);
@@ -616,7 +659,7 @@ static void test_bad_image(void)
   c = makeImage(older, FWU_MIN_IMAGE_VERSION_MAJOR, FWU_MIN_IMAGE_VERSION_MINOR,
       FWU_MIN_IMAGE_VERSION_PATCH - 1U, 9U, FWU_SLOT_B_ADDR);
   startArgs(a, IMG_LEN, 1U, 1U, 32U, c, FWU_START_FLAG_ALLOW_OLDER);
-  expectU("End checks the image against the floor", sendClaimed(a, older),
+  expectU("the image is checked against the floor as its header arrives", sendClaimed(a, older),
       FWU_REFUSED_BELOW_FLOOR);
   readState(&rec);
   expectFalse("nothing to try below the floor", rec.installPending);

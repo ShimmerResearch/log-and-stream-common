@@ -6,6 +6,8 @@
  * Order of an update, as the records see it:
  * - Start: DL_START into the slot the firmware is not running from;
  * - each Data: pages erased as the blocks reach them, each block written once;
+ *   once the image header has arrived, it is checked (slot, length, CRC,
+ *   version), so a wrong image is refused about 1 KB in;
  * - End: the image checked, INSTALL, a reset; the boot stage puts it on trial;
  * - healthy: CONFIRM, if the running image is the trial.
  */
@@ -129,6 +131,37 @@ static void endSession(void)
 {
   s.state = FWU_SESSION_IDLE;
   s.owner = (fwu_link_t) 0;
+}
+
+/* The checks on an image's header: at the Data block that completes it, and
+ * again at End. The CRC of the whole image waits for End. */
+static fwu_result_code_t checkArrivedHeader(const fwu_image_header_t *hdr, uint32_t base)
+{
+  fwu_image_header_t running;
+  fwu_hdr_result_t c = ShimFwu_checkHeader(hdr, FWU_IMAGE_MAX_BYTES, base);
+
+  /* the build for the running slot would not run from the other one */
+  if (c == FWU_HDR_WRONG_LINK_ADDRESS)
+  {
+    return FWU_REFUSED_WRONG_SLOT;
+  }
+  if (c != FWU_HDR_OK || hdr->imageLength != s.length || hdr->imageCrc32 != s.crc)
+  {
+    return FWU_BAD_IMAGE;
+  }
+  /* the image's own version, not only what Start said */
+  if (belowFloor(hdr->verMajor, hdr->verMinor, hdr->verPatch))
+  {
+    return FWU_REFUSED_BELOW_FLOOR;
+  }
+  if (!s.allowOlder && readRunningHeader(&running)
+      && compareVersion(hdr->verMajor, hdr->verMinor, hdr->verPatch, running.verMajor,
+             running.verMinor, running.verPatch)
+          < 0)
+  {
+    return FWU_REFUSED_OLDER;
+  }
+  return FWU_OK;
 }
 
 /* Ends a download whose image will not be tried: the slot's image is rejected,
@@ -297,6 +330,9 @@ fwu_result_code_t ShimFwu_sessionData(fwu_link_t link, const uint8_t *args, uint
     return done(FWU_BAD_OFFSET);
   }
 
+  const uint32_t headerEnd = FWU_IMAGE_HEADER_OFFSET + sizeof(fwu_image_header_t);
+  bool headerDue = s.nextOffset < headerEnd && offset + n >= headerEnd;
+
   for (uint32_t i = 0U; i < n; i += FWU_FLASH_WRITE_SIZE)
   {
     uint32_t at = offset + i;
@@ -315,13 +351,29 @@ fwu_result_code_t ShimFwu_sessionData(fwu_link_t link, const uint8_t *args, uint
     }
     s.nextOffset = at + FWU_FLASH_WRITE_SIZE;
   }
+  /* the header is in: refuse a wrong image now, not after the whole download */
+  if (headerDue)
+  {
+    fwu_image_header_t hdr;
+    fwu_result_code_t verdict;
+
+    if (!plat->flash->read(base + FWU_IMAGE_HEADER_OFFSET, &hdr, sizeof(hdr)))
+    {
+      return done(FWU_FLASH_ERROR); /* End reads it again */
+    }
+    verdict = checkArrivedHeader(&hdr, base);
+    if (verdict != FWU_OK)
+    {
+      return refuseImage(verdict);
+    }
+  }
   return done(FWU_OK);
 }
 
 fwu_result_code_t ShimFwu_sessionEnd(fwu_link_t link)
 {
   fwu_image_header_t hdr;
-  fwu_image_header_t running;
+  fwu_result_code_t verdict;
   uint32_t crc;
   uint32_t base = ShimFwu_slotAddr((fwu_slot_t) s.dest);
 
@@ -341,26 +393,19 @@ fwu_result_code_t ShimFwu_sessionEnd(fwu_link_t link)
   {
     return done(FWU_REFUSED_SENSING); /* the session stays: End again once it stops */
   }
-  /* the header must be the build for the destination slot: a build for the
-   * running slot would not run from the other one */
-  if (!plat->flash->read(base + FWU_IMAGE_HEADER_OFFSET, &hdr, sizeof(hdr))
-      || ShimFwu_checkHeader(&hdr, FWU_IMAGE_MAX_BYTES, base) != FWU_HDR_OK
-      || hdr.imageLength != s.length || hdr.imageCrc32 != s.crc
-      || !imageCrcInFlash(base, s.length, &crc) || crc != s.crc)
+  /* the header again (Data checked it as it arrived), then the whole image */
+  if (!plat->flash->read(base + FWU_IMAGE_HEADER_OFFSET, &hdr, sizeof(hdr)))
   {
     return refuseImage(FWU_BAD_IMAGE);
   }
-  /* the image's own version, not only what Start said */
-  if (belowFloor(hdr.verMajor, hdr.verMinor, hdr.verPatch))
+  verdict = checkArrivedHeader(&hdr, base);
+  if (verdict != FWU_OK)
   {
-    return refuseImage(FWU_REFUSED_BELOW_FLOOR);
+    return refuseImage(verdict);
   }
-  if (!s.allowOlder && readRunningHeader(&running)
-      && compareVersion(hdr.verMajor, hdr.verMinor, hdr.verPatch,
-             running.verMajor, running.verMinor, running.verPatch)
-          < 0)
+  if (!imageCrcInFlash(base, s.length, &crc) || crc != s.crc)
   {
-    return refuseImage(FWU_REFUSED_OLDER);
+    return refuseImage(FWU_BAD_IMAGE);
   }
   if (!batteryOk())
   {

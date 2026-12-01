@@ -1012,6 +1012,55 @@ static void test_whole_updates(void)
   expectTrue("compaction happened", store.sequence > 1U);
 }
 
+/* The debug launches flash the boot stage and one slot's build, and spoil the
+ * other slot's vector table, so the unit runs the slot being debugged whatever
+ * the records say - including the same build flashed again (named already) */
+static void test_debug_flash_one_slot(void)
+{
+  fwu_store_t store;
+  fwu_state_t s;
+  const uint32_t A1 = 0x0A000001UL, B1 = 0x0B000001UL, B2 = 0x0B000002UL;
+
+  testCase("test_debug_flash_one_slot");
+  simReset();
+  running = FWU_SLOT_NONE;
+  ShimFwu_scan(ops, &store, &s);
+
+  slotImage[0] = A1;
+  slotImage[1] = 0U;
+  expectU("slot A launch: adopted", bootOnce(&store, false, 0U), FWU_BOOT_ADOPT_AND_START);
+  expectU("runs A", running, FWU_SLOT_A);
+
+  slotImage[0] = 0U;
+  slotImage[1] = B1;
+  expectU("slot B launch: adopted", bootOnce(&store, false, 0U), FWU_BOOT_ADOPT_AND_START);
+  expectU("runs B", running, FWU_SLOT_B);
+
+  slotImage[0] = A1;
+  slotImage[1] = 0U;
+  expectU("slot A launch, same build", bootOnce(&store, false, 0U), FWU_BOOT_ADOPT_AND_START);
+  expectU("runs A again", running, FWU_SLOT_A);
+
+  slotImage[0] = 0U;
+  slotImage[1] = B1;
+  expectU("slot B launch, same build", bootOnce(&store, false, 0U), FWU_BOOT_ADOPT_AND_START);
+  expectU("runs B again", running, FWU_SLOT_B);
+  expectU("and keeps running it", bootOnce(&store, false, 0U), FWU_BOOT_START);
+  expectU("B", running, FWU_SLOT_B);
+
+  slotImage[1] = B2;
+  expectU("slot B launch, a new build", bootOnce(&store, false, 0U), FWU_BOOT_ADOPT_AND_START);
+  expectU("runs B", running, FWU_SLOT_B);
+
+  /* the combined hex of a build the records already name keeps the confirmed
+   * slot: B here, though the hex holds A too */
+  slotImage[0] = A1;
+  slotImage[1] = B2;
+  expectU("combined hex, both named: the confirmed slot", bootOnce(&store, false, 0U),
+      FWU_BOOT_START);
+  expectU("B", running, FWU_SLOT_B);
+}
+
 /* If the trial's starts cannot be recorded, the trial image never runs: an
  * uncounted trial could never be rolled back */
 static void test_trial_start_not_recorded(void)
@@ -1103,6 +1152,7 @@ int main(void)
   test_unknown_type_skipped();
   test_decide();
   test_whole_updates();
+  test_debug_flash_one_slot();
   test_trial_start_not_recorded();
   test_update_cut_everywhere();
   return hostTestReport("fwu");

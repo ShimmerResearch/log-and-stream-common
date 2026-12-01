@@ -263,8 +263,8 @@ All values are little-endian. Every SET is answered with the status reply
 |---|---|---|---|
 | `0x00` capability | GET | none | Reply: protocol version 1, layout 1 (A/B slots), boot stage version (2), largest image (4), largest data block (2: 112 over USB), **running slot** (1: 1 = A, 2 = B), 1 byte 0 |
 | `0x01` start | SET | image length (4), version major (2), minor (1), patch (1), image CRC-32 (4), flags (1: bit 0 = allow an older version) | Starts a session for this link, into the slot the unit is not running from |
-| `0x02` data | SET | offset (4), then 16 to 112 bytes, a multiple of 16 | Writes the block at the offset the unit expects. A block it already has is compared, not written again |
-| `0x03` end | SET | none | Checks the image (header, slot, length, CRC, version, battery), records the install, and resets about 2 s later |
+| `0x02` data | SET | offset (4), then 16 to 112 bytes, a multiple of 16 | Writes the block at the offset the unit expects. A block it already has is compared, not written again. The block that completes the image header (at `+0x400`) is followed by the header checks: slot, length and CRC against start, version |
+| `0x03` end | SET | none | Checks the image (the header checks again, the CRC of the whole image, battery), records the install, and resets about 2 s later |
 | `0x04` abort | SET | none | Ends the session |
 | `0x06` status | GET | none | The status reply |
 
@@ -287,8 +287,8 @@ Results: 0 ok, 2 refused while logging or streaming, 3 another link has a
 session, 4 too large, 5 older than the running firmware, 6 battery below the
 limit, 7 the running firmware is on trial, 8 bad offset (bytes 2-5 say which),
 9 bad length, 10 a repeated block differs, 11 flash error, 12 no session,
-13 bad image (including the build for the wrong slot), 14 the records are full
-(reset first), 15 older than the floor (section 7.3). Result 1 (busy) is not used
+13 bad image, 14 the records are full (reset first), 15 older than the floor
+(section 7.3), 16 the build for the slot the unit runs from (section 7.3). Result 1 (busy) is not used
 by this layout.
 
 ### 7.3 Rules
@@ -296,8 +296,10 @@ by this layout.
 - **One session at a time**, owned by the link that started it. A session with
   no command for 60 s ends.
 - **The build for the other slot.** The image must be the build linked for the
-  slot the unit is not running from. End refuses any other, and the slot's
-  image is then rejected, so it is never started.
+  slot the unit is not running from. The unit checks the header as soon as the
+  block that completes it arrives, about 1 KB in, and answers 16 to the build
+  for the running slot; End checks it again. A refused image ends the session
+  and is rejected, so it is never started.
 - **Battery:** start and end are refused below **40 %** charge, unless the unit
   is on USB power or docked. The percentage uses the same curve as the Java
   driver (`ShimmerBattStatusDetails.battPercentageToBattVoltage`): 40 % is
@@ -307,11 +309,12 @@ by this layout.
   unit logs or streams; the session stays, so the host carries on once it
   stops. A log started after end delays the reset until it stops.
 - **No older version** unless start sets bit 0. The same version is allowed.
-  End checks the version in the image's own header, not only what start said.
+  The version in the image's own header is checked too, not only what start
+  said: when the header arrives, and at End.
 - **Never below the floor**, `FWU_MIN_IMAGE_VERSION` in
   `FwUpdate/shimmer_fwu_session.h`: the first release with the boot stage. Bit 0
-  does not lift it. Start checks the version it is given and End the image's
-  own header, and both answer 15. The floor is `v1.01.028` for now, and is set
+  does not lift it. Start checks the version it is given, and the header
+  checks the image's own (section 7.1); both answer 15. The floor is `v1.01.028` for now, and is set
   to the first boot-stage release's version when that release is cut. It is
   raised if a later boot stage needs something older firmware lacks.
 - **No update while the running firmware is itself on trial.**
@@ -377,7 +380,8 @@ boot stage, but must not refuse it:
 
 [`Test/host/test_fwu_session.c`](../Test/host/test_fwu_session.c) runs the
 update session against a simulated 4 MB flash: whole updates from slot A to B
-and back, the build for the wrong slot, resume and repeated blocks, two links,
+and back, the build for the wrong slot (refused at the block that completes
+its header), resume and repeated blocks, two links,
 every refusal, logging during an update, a corrupt image, and the trial and
 confirm.
 
@@ -446,5 +450,3 @@ Pending, to settle while testing:
   boot stage resets on a torn record.
 - **The stall from bank 2 writes while running from slot B** (section 2): to be
   measured for a status record and a settings save.
-- **Debugging slot B** needs the symbols from `SlotB/LogAndStream_Shimmer3R_B.elf`;
-  the launch configurations load slot A's.
