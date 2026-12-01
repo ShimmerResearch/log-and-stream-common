@@ -7,6 +7,20 @@
 > retained for traceability; the **Verified against** block below names it
 > and says what a reader outside Shimmer can and cannot check.
 
+> **Source for copies:** this document is the one list of Shimmer3 and
+> Shimmer3R SR numbers (board ID and revision) and the parts fitted to each
+> that other documents and tools should copy from. Each copy should say that
+> this document is its source and link to it, rather than keep a list of its
+> own. It does not outrank the firmware: the gates in `Boards/shimmer_boards.c`
+> decide behaviour, the HIL board table in `Test/hil/rig/s3r_boards.py` ports
+> those gates, and where the firmware and this document disagree the firmware
+> wins (see **Verified against** below). Change this document in the same PR
+> as any board-gate change.
+>
+> The production base / `.1` / `.2` / `.3` family table under **Shimmer3R
+> revision quick reference** is read by Shimmer's production test station, so
+> keep its column layout.
+
 > **Verified against** — what these claims were read from. A pinned commit is
 > a citation, not a claim of currency.
 >
