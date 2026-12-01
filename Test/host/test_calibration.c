@@ -2102,6 +2102,51 @@ static void test_dump_to_config_unknown_sensor(void)
 }
 #endif
 
+#if defined(SHIMMER3R)
+/*
+ * The default LSM6DSV gyro records: one for every configuration range code,
+ * 0 to 5, with the datasheet's sensitivity for it (DEV-999). The seed loops
+ * over configuration codes, and the last of them, 4000 dps, is 5 - not the
+ * chip's own LSM6DSV_4000dps, which is 0x0C. A seed written against the chip's
+ * value (an else-if on LSM6DSV_4000dps, as the old comment there read) leaves
+ * code 5 with 2000 dps's sensitivity, which this catches; and a host that keys
+ * records on the chip's value finds nothing, which the last check pins down.
+ */
+static void test_lsm6dsv_gyro_seed_every_range(void)
+{
+  /* LSB per dps x 100, per code: 125, 250, 500, 1000, 2000, 4000 dps */
+  static const uint16_t sens[GYRO_RANGE_CFG_COUNT]
+      = { 22900, 11400, 5700, 2900, 1400, 700 };
+  static const int8_t align[9] = { -100, 0, 0, 0, 100, 0, 0, 0, -100 };
+  uint8_t want[IMU_LEN];
+  char what[96];
+  uint8_t range;
+  sc_t sc;
+
+  testCase("test_lsm6dsv_gyro_seed_every_range");
+  reset();
+  for (range = 0; range < GYRO_RANGE_CFG_COUNT; range++)
+  {
+    memset(want, 0, sizeof(want));
+    want[6] = want[8] = want[10] = sens[range] >> 8;
+    want[7] = want[9] = want[11] = sens[range] & 0xFF;
+    memcpy(want + 12, align, sizeof(align));
+    sc.id = SC_SENSOR_LSM6DSV_GYRO;
+    sc.range = range;
+    sc.data_len = IMU_LEN;
+    snprintf(what, sizeof(what), "range code %u has a default record", (unsigned) range);
+    expectU(what, ShimCalib_singleSensorRead(&sc), 0);
+    snprintf(what, sizeof(what), "range code %u holds its datasheet seed", (unsigned) range);
+    expectTrue(what, memcmp(sc.data.raw, want, IMU_LEN) == 0);
+  }
+  expectU("4000 dps is configuration code 5", GYRO_RANGE_CFG_4000DPS, 5);
+  sc.id = SC_SENSOR_LSM6DSV_GYRO;
+  sc.range = LSM6DSV_4000dps;
+  sc.data_len = IMU_LEN;
+  expectU("the chip's 4000 dps value keys no record", ShimCalib_singleSensorRead(&sc), 1);
+}
+#endif
+
 int main(void)
 {
   printf("shimmer_calibration host tests (" PLATFORM_NAME ")\n\n");
@@ -2134,6 +2179,7 @@ int main(void)
   test_ram2file_rewrites_in_place();
 #if defined(SHIMMER3R)
   test_dump_to_config_unknown_sensor();
+  test_lsm6dsv_gyro_seed_every_range();
 #endif
 #if defined(SHIMMER3)
   test_alt_blocks_reach_the_dump();

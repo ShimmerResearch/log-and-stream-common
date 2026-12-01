@@ -95,7 +95,8 @@ This repository is a submodule of both `shimmer3-firmware` (MSP430) and
 
 The suites in the Makefile's `DUAL_PLATFORM_SUITES` (`test_rtc`,
 `test_battery`, `test_boards`, `test_bt_reply`, `test_calibration`,
-`test_platform_seam`, `test_dock_args`, `test_leds` and `test_sd_cfg_file`)
+`test_platform_seam`, `test_dock_args`, `test_leds`, `test_sd_cfg_file` and
+`test_channel_rules`)
 are therefore built and run **twice**, once with
 `-DSHIMMER3` and once with `-DSHIMMER3R`. `make platform-check` goes further and compiles every host-clean module both ways
 without running it. That is the cheapest check there is that a change has not

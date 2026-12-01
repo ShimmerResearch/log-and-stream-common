@@ -40,7 +40,32 @@ except ImportError:
     sys.modules.update({"serial": _serial, "serial.tools": _tools, "serial.tools.list_ports": _lp})
 
 from rig import base6, ble, bt, config, dock, flash, power, s3_config, s3_flash, s3r_usb, sdfile, throughput  # noqa: E402
+from rig import lock as bench_lock  # noqa: E402
 import run_rc  # noqa: E402
+
+_ISOLATED = []
+
+
+def setUpModule():
+    """run_rc.main() takes the PC's bench lock and opens the ports it will
+    use, to check that nobody holds them (rig/lock.py). Here it gets a lock
+    file of its own, so these tests neither wait for nor disturb a run on the
+    bench PC, and its port check opens nothing: a test's stand-in port name can
+    be a real port on the bench. Every port reads as free (test_hil_bench_lock.py
+    tests the check itself)."""
+    import tempfile
+    d = tempfile.TemporaryDirectory()
+    _ISOLATED.append(d)
+    for patch in (mock.patch.dict(os.environ, {bench_lock.LOCK_ENV: str(Path(d.name) / "bench.lock")}),
+                  mock.patch.object(bench_lock, "_try_open", lambda port: None)):
+        patch.start()
+        _ISOLATED.append(patch)
+
+
+def tearDownModule():
+    for item in reversed(_ISOLATED):
+        (item.stop if hasattr(item, "stop") else item.cleanup)()
+    _ISOLATED.clear()
 
 
 def load_rig(text):
@@ -3058,6 +3083,327 @@ class Base6Refusals(unittest.TestCase):
     def test_a_query_that_goes_unanswered_is_asked_again(self):
         b = self.dock(**{"SDQ$": [self.NONE, (b"Q,111100\r\n", 0.2)]})
         self.assertEqual(b.occupied(), [1, 2, 3, 4])
+
+
+# --- the Shimmer3R release matrix's aside items -------------------------------------------
+
+def _s3r_release_module():
+    """tests/test_s3r_release.py, which imports pytest; None without it."""
+    import importlib.util
+    if "_s3r_release" in sys.modules:
+        return sys.modules["_s3r_release"]
+    if importlib.util.find_spec("pytest") is None or _toml is None:
+        return None
+    spec = importlib.util.spec_from_file_location("_s3r_release", HERE / "tests" / "test_s3r_release.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("HIL_MATRIX", None)
+        spec.loader.exec_module(mod)
+    return mod
+
+
+@unittest.skipIf(_s3r_release_module() is None, "needs pytest and a TOML reader")
+class S3rReleaseAsideNamesTheUnit(unittest.TestCase):
+    """release.sd_log_start and release.stop_ack collect notes from every unit
+    into one item, so each note says which unit and row it came from."""
+
+    def aside(self):
+        recorded = []
+        col = types.SimpleNamespace(record=lambda *a: recorded.append(a))
+        request = types.SimpleNamespace(config=types.SimpleNamespace(_hil_collector=col))
+        return _s3r_release_module()._Aside(request, "audio_fp_1024hz_both", "s3r-7a62"), recorded
+
+    def test_a_start_of_log_loss_names_the_unit_and_the_row(self):
+        aside, recorded = self.aside()
+        aside.log_start(79)
+        self.assertEqual(recorded, [("release.sd_log_start", "fail",
+                                     "s3r-7a62: audio_fp_1024hz_both: 79 samples lost in the first 1 s")])
+
+    def test_an_unacked_stop_names_the_unit_and_the_row(self):
+        aside, recorded = self.aside()
+        aside.stop(types.SimpleNamespace(stop_ack=False, after_stop=0), hung=True)
+        self.assertEqual(recorded[0][2], "s3r-7a62: audio_fp_1024hz_both: no ACK, link silent afterwards, "
+                                         "reconnected (0 packets after the stop)")
+
+    def test_a_clean_row_adds_no_note(self):
+        aside, recorded = self.aside()
+        aside.log_start(0)
+        aside.stop(types.SimpleNamespace(stop_ack=True, after_stop=0), hung=False)
+        self.assertEqual(recorded, [("release.sd_log_start", "pass", None), ("release.stop_ack", "pass", None)])
+
+
+# --- the session setup: one unit out of reach -----------------------------------------------
+
+def _have_pytest() -> bool:
+    import importlib.util
+    return importlib.util.find_spec("pytest") is not None
+
+
+@unittest.skipUnless(_have_pytest(), "conftest.py needs pytest")
+class OneUnitOutOfReach(unittest.TestCase):
+    """A unit whose dock does not answer when the session sets the units up fails
+    its own items, and the other units run. It used to error the whole session."""
+
+    def setUp(self):
+        import conftest
+        self.conftest = conftest
+        self.units = [types.SimpleNamespace(name=n) for n in ("s3-a", "s3-b", "s3-c")]
+
+    def item(self, unit, item_id="fleet.bt_stream"):
+        marker = types.SimpleNamespace(args=(item_id,), kwargs={}) if item_id else None
+        return types.SimpleNamespace(callspec=types.SimpleNamespace(params={"unit": unit}),
+                                     get_closest_marker=lambda name, m=marker: m if name == "hil" else None)
+
+    def test_the_other_units_are_still_set_up(self):
+        enabled, said = [], []
+
+        class Mode:
+            def enable(self, unit):
+                if unit.name == "s3-b":
+                    raise dock.DockError("COM14: no answer after 10 attempts")
+                enabled.append(unit.name)
+
+        failed = self.conftest._enable_units(Mode(), self.units, said.append)
+        self.assertEqual(enabled, ["s3-a", "s3-c"])
+        self.assertEqual(list(failed), ["s3-b"])
+        self.assertIn("DockError: COM14: no answer", failed["s3-b"])
+        self.assertEqual(len(said), 1)
+        self.assertTrue(said[0].startswith("s3-b: session setup could not reach it"))
+
+    def test_a_port_or_drive_that_never_came_is_out_of_reach_too(self):
+        class Mode:
+            def enable(self, unit):
+                if unit.name == "s3-a":
+                    raise TimeoutError("USB CDC port for 204E did not appear within 90 s")
+
+        failed = self.conftest._enable_units(Mode(), self.units, lambda text: None)
+        self.assertEqual(list(failed), ["s3-a"])
+
+    def test_anything_else_still_stops_the_run(self):
+        """A configuration that reads back changed is a finding, not a unit out of reach."""
+        from rig.btmode import BtModeError
+
+        class Mode:
+            def enable(self, unit):
+                raise BtModeError("s3-a: InfoMem read back differs at byte 9")
+
+        with self.assertRaises(BtModeError):
+            self.conftest._enable_units(Mode(), self.units, lambda text: None)
+
+    def test_only_the_unreached_units_items_fail_at_setup(self):
+        config = types.SimpleNamespace(_hil_setup_failed={"s3-b": "session setup could not reach it: x"})
+        a, b, _ = self.units
+        self.assertIsNone(self.conftest._setup_failure(config, self.item(a)))
+        self.assertEqual(self.conftest._setup_failure(config, self.item(b)), "session setup could not reach it: x")
+        self.assertIsNone(self.conftest._setup_failure(config, self.item(b, item_id=None)))
+
+    def test_shared_work_leaves_the_unreached_unit_out(self):
+        a, b, c = self.units
+        config = types.SimpleNamespace(_hil_setup_failed={"s3-b": "x"}, getoption=lambda name: None)
+        session = types.SimpleNamespace(items=[self.item(u, "soak.long_log") for u in (a, b, c)])
+        request = types.SimpleNamespace(config=config, session=session)
+        with mock.patch.object(self.conftest, "_missing", lambda cfg, unit, needs: set()):
+            units = self.conftest.hil_units.__wrapped__(request)("soak.long_log")
+        self.assertEqual([u.name for u in units], ["s3-a", "s3-c"])
+
+
+# --- smoke.sd_clock_set_midlog: a clock step judged from the stamps -----------------------
+
+def _s3r_smoke_module():
+    """tests/test_s3r_smoke.py, which imports pytest; None without it."""
+    import importlib.util
+    if "_s3r_smoke" in sys.modules:
+        return sys.modules["_s3r_smoke"]
+    if importlib.util.find_spec("pytest") is None:
+        return None
+    spec = importlib.util.spec_from_file_location("_s3r_smoke", HERE / "tests" / "test_s3r_smoke.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@unittest.skipIf(_s3r_smoke_module() is None, "needs pytest")
+class ClockSetMidlogLog(unittest.TestCase):
+    """The log's stamps say whether a clock set reached it and whether its end
+    is missing. Its length said neither, and against the host's open time it
+    also counted the start, which grows with the trial folder."""
+
+    PERIOD = 640                    # 51.2 Hz
+    PROBE = 3 * 32768               # midstream.PROBE_S
+
+    def log(self, records, step=0):
+        span = (records - 1) * self.PERIOD + step if records else 0
+        return types.SimpleNamespace(header=types.SimpleNamespace(divider=self.PERIOD), records=records,
+                                     span_ticks=span, max_gap_ticks=self.PERIOD + step if step else 0)
+
+    def problems(self, fc, end_s, open_s):
+        return _s3r_smoke_module()._clock_set_log_problems(fc, end_s, open_s)
+
+    def test_a_clean_log_that_ran_long_passes(self):
+        """The bench's case: 597 records on one grid, 11.64 s, read as a step before."""
+        self.assertEqual(self.problems(self.log(597), end_s=0.02, open_s=11.70), [])
+
+    def test_a_set_that_reached_the_log_shows_as_one_step_of_its_size(self):
+        got = self.problems(self.log(512, step=self.PROBE), end_s=0.02, open_s=10.40)
+        self.assertEqual(len(got), 1)
+        self.assertIn("one step of 3.02 s", got[0])
+        self.assertIn("the set stepped the log's stamps", got[0])
+
+    def test_a_gap_unlike_the_set_is_left_to_the_timing_checks(self):
+        self.assertEqual(self.problems(self.log(512, step=10 * self.PERIOD), end_s=0.02, open_s=10.40), [])
+
+    def test_a_log_that_stopped_early_has_its_end_missing(self):
+        got = self.problems(self.log(1), end_s=10.32, open_s=10.40)
+        self.assertEqual(got, ["the last record is 10.32 s before the STOP_LOGGING ACK, of a log the host held "
+                               "open 10.40 s: the end is missing"])
+
+    def test_a_log_with_no_records_is_reported(self):
+        got = self.problems(self.log(0), end_s=None, open_s=10.40)
+        self.assertEqual(got, ["the log holds no records, though the host held it open 10.40 s"])
+
+    def test_a_slow_start_from_a_full_trial_folder_is_not_a_missing_end(self):
+        """The bench's case: 517 records over 10.10 s of an 11.05 s open, the first
+        0.87 s after the START ACK (782 sessions in the trial folder), the last
+        0.01 s before the STOP ACK."""
+        self.assertEqual(self.problems(self.log(517), end_s=0.01, open_s=11.05), [])
+
+    def test_unplaced_records_leave_the_end_unjudged(self):
+        """A clock read too far off is a problem of its own; it does not also fail the end."""
+        self.assertEqual(self.problems(self.log(517), end_s=None, open_s=11.05), [])
+
+
+@unittest.skipIf(_s3r_smoke_module() is None, "needs pytest")
+class ClockSetMidlogStamps(unittest.TestCase):
+    """A record's stamp, the low 24 bits of the device's clock, against the host's clock."""
+
+    T = 32768
+
+    def to_host(self, stamp, host_ticks, offset_s=0.0):
+        return _s3r_smoke_module()._stamp_to_host_s(stamp, host_ticks, offset_s)
+
+    def test_a_record_before_the_host_time_is_positive(self):
+        host = 1_795_000_000 * self.T
+        self.assertAlmostEqual(self.to_host((host - self.T // 2) % (1 << 24), host), 0.5)
+
+    def test_a_record_after_the_host_time_is_negative(self):
+        host = 1_795_000_000 * self.T
+        self.assertAlmostEqual(self.to_host((host + self.T) % (1 << 24), host), -1.0)
+
+    def test_the_24_bit_wrap_between_them(self):
+        host = (1 << 24) * 1000 + 100           # the host just past a wrap, the record 200 ticks before it
+        self.assertAlmostEqual(self.to_host((1 << 24) - 100, host), 200 / self.T)
+
+    def test_the_device_offset_is_allowed_for(self):
+        """A device clock 40 ms behind the host's stamps its records 40 ms early."""
+        host = 1_795_000_000 * self.T
+        stamp = (host - round(0.04 * self.T) - self.T // 4) % (1 << 24)
+        self.assertAlmostEqual(self.to_host(stamp, host, offset_s=-0.04), 0.25, places=3)
+
+
+# --- GET_BT_TX_COUNTERS: stream loss the radio's RTS holds account for -------------------
+
+class TxCountersAttribution(unittest.TestCase):
+    """bt.radio_held_loss: the loss is the radio's flow control only when the
+    counters account for every lost sample and nothing else went missing."""
+
+    def counters(self, accepted=5000, rts=120, full=0, reply=0):
+        import struct as _struct
+        raw = _struct.pack("<6I2H4H", accepted, rts, full, reply, 2, 20000, 19000, rts, 0, 0, 0, 2)
+        return bt.TxCounters.parse(raw)
+
+    def stream(self, packets=5000, missing=120):
+        return types.SimpleNamespace(packets=packets, missing=missing, gaps=1 if missing else 0)
+
+    def test_the_reply_parses(self):
+        c = self.counters()
+        self.assertEqual((c.accepted, c.refused_rts, c.refused_full, c.refused_reply), (5000, 120, 0, 0))
+        self.assertEqual((c.rts_rises, c.rts_high_ticks, c.rts_max_ticks, c.max_run_refused), (2, 20000, 19000, 120))
+        self.assertEqual(c.rts_spans, (0, 0, 0, 2))
+
+    def test_loss_refused_while_the_radio_held_rts_is_the_radios(self):
+        note = bt.radio_held_loss(self.stream(), self.counters())
+        self.assertEqual(note, "120 samples refused while the radio held RTS: 2 holds, the longest 580 ms")
+
+    def test_a_refusal_for_a_full_queue_is_the_firmwares(self):
+        self.assertIsNone(bt.radio_held_loss(self.stream(), self.counters(full=1)))
+
+    def test_a_refusal_for_a_held_reply_is_the_firmwares(self):
+        self.assertIsNone(bt.radio_held_loss(self.stream(), self.counters(reply=1)))
+
+    def test_a_packet_queued_and_never_received_is_not_explained(self):
+        self.assertIsNone(bt.radio_held_loss(self.stream(packets=4999), self.counters()))
+
+    def test_more_lost_than_refused_is_not_explained(self):
+        """Samples gone before the radio path (a gather failure, say) never reach a refusal."""
+        self.assertIsNone(bt.radio_held_loss(self.stream(missing=150), self.counters(rts=120)))
+
+    def test_refusals_beyond_the_gaps_are_allowed(self):
+        """A refusal at the very start or end of a stream leaves no gap."""
+        self.assertIsNotNone(bt.radio_held_loss(self.stream(missing=118), self.counters(rts=120)))
+
+    def test_nothing_to_explain_without_loss_or_without_counters(self):
+        self.assertIsNone(bt.radio_held_loss(self.stream(missing=0), self.counters(rts=0)))
+        self.assertIsNone(bt.radio_held_loss(self.stream(), None))
+
+
+# --- soak.long_log: the Shimmer3's allowance for card write stalls ---------------------
+
+def _soak_module():
+    """tests/test_soak.py, which imports pytest; None without it."""
+    import importlib.util
+    if "_soak" in sys.modules:
+        return sys.modules["_soak"]
+    if importlib.util.find_spec("pytest") is None:
+        return None
+    spec = importlib.util.spec_from_file_location("_soak", HERE / "tests" / "test_soak.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@unittest.skipIf(_soak_module() is None, "needs pytest")
+class LongLogAllowance(unittest.TestCase):
+    """A Shimmer3 long log passes a little loss to card stalls; the Shimmer3R none."""
+
+    RECORDS = 1_160_000                # about 75 min at 256 Hz
+
+    def session(self, missing=0, gaps=0, stall_ms=0, dupes=0):
+        expected = self.RECORDS + missing
+        return types.SimpleNamespace(
+            header_mismatches=[], joins=[("001", 128)], header=types.SimpleNamespace(divider=128), zero_ts=0,
+            missing=missing, gaps=gaps, dupes=dupes, max_gap_ticks=round(stall_ms * 32.768), hours=1.26,
+            loss_fraction=lambda: missing / expected, gap_times_s=[475.2])
+
+    def s3(self, sc):
+        m = _soak_module()
+        return m._session_problems(sc, m.S3_LOG_MAX_LOSS, m.S3_LOG_MAX_STALL_S)
+
+    def test_the_v1_01_013_bench_sessions_pass_on_shimmer3(self):
+        """28 Nov 2026: A615, B8B6, D1E8."""
+        for missing, gaps, stall in ((121, 18, 55), (332, 19, 523), (160, 15, 250)):
+            self.assertEqual(self.s3(self.session(missing, gaps, stall)), [], (missing, stall))
+
+    def test_the_old_steady_loss_still_fails(self):
+        """0.10-0.13 % at 256 Hz, as on v1.01.010 before the gather-during-SD-wait fix."""
+        got = self.s3(self.session(1300, 900, 105))
+        self.assertEqual(len(got), 1)
+        self.assertIn("allowed: 0.050%", got[0])
+
+    def test_one_gap_longer_than_a_card_stall_fails(self):
+        self.assertEqual(len(self.s3(self.session(300, 1, 1170))), 1)
+
+    def test_duplicates_fail_whatever_the_allowance(self):
+        self.assertEqual(len(self.s3(self.session(0, 0, 0, dupes=1))), 1)
+
+    def test_the_shimmer3r_allows_no_loss(self):
+        self.assertEqual(len(_soak_module()._session_problems(self.session(121, 18, 55))), 1)
+
+    def test_a_clean_session_passes_either_way(self):
+        self.assertEqual(self.s3(self.session()), [])
+        self.assertEqual(_soak_module()._session_problems(self.session()), [])
 
 
 if __name__ == "__main__":

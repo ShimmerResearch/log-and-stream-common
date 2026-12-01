@@ -533,7 +533,8 @@ trial. Bytes 119-122 have no bitfield names at all in the firmware struct —
 they are plain `uint8_t` passthrough.
 
 Two flags in byte 31 do have a firmware consequence, indirectly:
-`chEnSkinTemp` and `chEnResAmp` force an internal ADC channel on (§10).
+`chEnSkinTemp` and `chEnResAmp` force an internal ADC channel on while GSR
+and ExG leave it free (§10.2).
 
 ## 7. Calibration blocks
 
@@ -745,11 +746,11 @@ Each also stands with bit 5 set, `0x20` added, which turns the TTL input on.
   `ShimSens_checkStartLoggingConditions`. The button, leaving the dock, a
   Bluetooth command and a single-touch sync start all pass through it. So
   logging off wins over a button mode that would start logging (`0x12`).
-  `START_LOGGING_COMMAND` and `START_SDBT_COMMAND` are NACKed and start
-  nothing, as they are with no card in (BT_COMMUNICATION_PROTOCOL §6.1), so a
-  host streams with `START_STREAMING_COMMAND`. Firmware before DEV-1431 ACKs
-  both; there `START_LOGGING_COMMAND` does nothing and `START_SDBT_COMMAND`
-  streams only. Streaming is unaffected. The SD-card error flash is not shown, since an empty slot is
+  `START_LOGGING_COMMAND` is ACKed and does nothing, and `START_SDBT_COMMAND`
+  is ACKed and streams only, as they are with no card in
+  (BT_COMMUNICATION_PROTOCOL §6.1), so a host streams with
+  `START_STREAMING_COMMAND`. A build with `LOG_START_REFUSAL_NACK` set, which
+  no release has, NACKs both and starts nothing. Streaming is unaffected. The SD-card error flash is not shown, since an empty slot is
   then expected (LED_FEEDBACK §4.3).
 - **`userButtonEnable` follows the mode.** While the button mode is not 0 the
   firmware ignores `userButtonEnable`, and the correction holds it at the
@@ -889,27 +890,49 @@ wins over 16-bit.
 ### 10.2 Forced-on channels
 
 `chEnSkinTemp` or `chEnResAmp` set forces `chEnIntADC1` (S3) /
-`chEnIntADC3` (S3R) **on**. This is the one rule that enables rather than
-disables, and it does not set the corrected flag, so it is applied without the
-image being written back on that account alone.
+`chEnIntADC3` (S3R) **on**, because the host derives skin temperature and the
+resistance amplifier from that channel. It is the one rule that enables rather
+than disables, and it applies **only while the input is free**: not with GSR
+on, and not with any ExG channel on, since §10.1 gives the same input to each
+of those. It sets the corrected flag when it changes the bit, like every other
+rule here.
 
-> **Ordering matters, and the two rules disagree.** The GSR exclusion runs
-> first (`Configuration/shimmer_config.c:807-821`) and clears the internal ADC
-> channel; the force-on rule runs afterwards (`:867-874`) and sets the same bit
-> straight back. Enable GSR and skin temperature together and the stored image
-> ends up with **both** `chEnGsr` and the internal ADC channel set — a
-> combination §10.1 exists to forbid — and because the force-on rule does not
-> raise `settingCorrected`, the image need never be written back for the host to
-> read it that way.
+So GSR plus skin temperature stores `chEnGsr` set and the internal ADC channel
+clear, `chEnSkinTemp` stays set, and skin temperature does not stream while GSR
+is on. ExG plus skin temperature is the same. The stored image, the channel
+list and the packet agree. The rule lives in
+`Configuration/shimmer_channel_rules.c` with the §10.1 rules, where
+`Test/host/test_channel_rules.c` checks every combination of the bits they
+read on both platforms.
+
+> **Before DEV-997 the force-on undid §10.1.** It ran after the GSR and ExG
+> exclusions and regardless of them, and did not set the corrected flag.
+> Firmware built from `log-and-stream-common` before that change (Shimmer3
+> v1.01.013 and Shimmer3R v1.01.029 included) therefore has three faults with
+> skin temperature or the resistance amplifier enabled:
 >
-> Nothing streams twice, though: the conflict is resolved again when the channel
-> list is built, and there GSR wins. Both packers emit `GSR_RAW` when
-> `chEnGsr` is set and `INTERNAL_ADC_3` only otherwise
-> (`shimmer3r-firmware` `Core/Src/spi.c:1639-1657` for the ADS7028 path,
-> `Shimmer_Driver/hal_adc.c:323-341` for the MCU path). So skin temperature
-> silently does not stream while GSR is on, and the stored bitmap is not a
-> reliable description of the packet. Take the channel list from the inquiry
-> response.
+> - **GSR or ExG with it stores the ADC channel on as well**, a combination
+>   §10.1 exists to forbid. On Shimmer3R the channel builder resolves it again
+>   and GSR wins: the packet carries `GSR_RAW` and no `INTERNAL_ADC_3`
+>   (`shimmer3r-firmware` `Core/Src/spi.c:1639-1657` for the ADS7028 path,
+>   `Shimmer_Driver/hal_adc.c:323-341` for the MCU path). **On Shimmer3 it does
+>   not**: `LogAndStream_Shimmer3/adc.c` `ADC_configureChannels` lists both
+>   `GSR_RAW` and `INTERNAL_ADC_1` and adds `MASK_INT_A1` to the conversion
+>   mask twice. The second addition clears the A1 bit and carries into the
+>   next one, so the input GSR reads is not converted at all
+>   (`Shimmer_Driver/5xx_HAL/hal_ADC.c` `ADC_init` builds the sequence from the
+>   mask) and the sequence no longer matches the channel list. Treat a
+>   Shimmer3 GSR stream with skin temperature enabled on that firmware as
+>   wrong.
+> - **It never settles with GSR on.** Each pass clears the bit for GSR, reports
+>   a correction, and sets it back, so every boot rewrites InfoMem
+>   (`ShimConfig_loadSensorConfigAndCalib`) and every read of `sdlog.cfg`
+>   writes the file again (`ShimSdCfgFile_parse`).
+> - **Skin temperature alone sets the bit without reporting it**, so the image
+>   need never be written back for a host to read it in that state.
+>
+> On that firmware the stored bitmap is not a reliable description of the
+> packet. Take the channel list from the inquiry response.
 
 ### 10.3 Value clamps
 

@@ -61,6 +61,13 @@ channel encodings are identical, only the framing around them differs.
 > - **When `center=` is written:** `log-and-stream-common` @ `f573f60` —
 >   `ShimSdCfgFile_generate()` in `SDCard/shimmer_sd_cfg_file.c`. Only that
 >   claim was checked at this revision.
+> - **FAT timestamps (§4.2) and the companion roots scanned for the session
+>   number (§1.2):** `log-and-stream-common` @ `e689112` —
+>   `ShimSd_setFileTimestamp` in `SDCard/shimmer_sd.c` and its callers,
+>   `sdCompanionRoots` in `SDCard/shimmer_sd_data_file.c`;
+>   `shimmer3-firmware` @ `6db4fae` — `get_fattime()` in
+>   `LogAndStream_Shimmer3/Shimmer_Driver/FatFs/mmc.c`. Only those claims were
+>   checked at these revisions.
 
 > **How to read this document.** **S3** = Shimmer3 (MSP430, LogAndStream);
 > **S3R** = Shimmer3R (STM32U5). Where the two generations differ, both are
@@ -96,7 +103,7 @@ A card in service holds up to five things:
 │           ├── 000                     binary data file
 │           ├── 001
 │           └── ...
-└── events/                            only when presses are recorded (§1.5)
+└── events/                            only when presses or TTL edges are recorded (§1.5)
     └── <experimentId>_<configTime>/    the same names as under data/
         └── <shimmerName>-<NNN>/
             ├── 000                     events for data/.../000
@@ -142,11 +149,13 @@ directory already exists, and `f_mkdir` fails.
 
 The counter is chosen by scanning the experiment directory for existing
 directories whose name matches this device's name, taking the highest suffix
-found and adding one. The same experiment directory under `events/` is scanned
-too, because a host that deletes only `data/` leaves a session's event files
-there ([EVENT_CHANNEL](SHIMMER3_EVENT_CHANNEL.md) §4.1). So each time logging
-starts, a **new** session directory appears, and its event files never land
-among an old session's; nothing is ever appended to an existing one.
+found and adding one. The same experiment directory is scanned under every
+companion root too (`sdCompanionRoots`: `events/` and `audio/`), because a host
+that deletes only `data/` leaves a session's event and audio files there
+([EVENT_CHANNEL](SHIMMER3_EVENT_CHANNEL.md) §4.1,
+[AUDIO](SHIMMER3R_AUDIO.md) §2). So each time logging starts, a **new** session
+directory appears, and its companion files never land among an old session's;
+nothing is ever appended to an existing one.
 
 > **The scan compares with `strncmp(fname, shimmerName, strlen(fname) - 4)`** —
 > the length is taken from the *directory entry*, not from the device name.
@@ -726,10 +735,19 @@ power failure to about a minute. Every 3600 seconds a new file is opened.
 
 ### 4.2 Timestamps on the files themselves
 
-`ShimSd_setFileTimestamp` sets the FAT modification timestamp on the experiment
-directory, the session directory, and each data file as it is closed. This is
-derived from the real-world clock, so if the clock has not been set the FAT
-timestamps are meaningless while the in-file timestamps remain valid.
+**Shimmer3R:** `ShimSd_setFileTimestamp` sets the FAT modification timestamp
+from the real-world clock on `/data`, the experiment directory, the session
+directory, each data file as it is closed, `sdlog.cfg`, the calibration file,
+the companion directories it creates and the event files. If the clock has not
+been set those FAT timestamps are meaningless, while the in-file timestamps
+remain valid.
+
+**Shimmer3:** `ShimSd_setFileTimestamp` does nothing; its body is inside
+`#if defined(SHIMMER3R)` in `SDCard/shimmer_sd.c`. FatFs stamps every file and
+directory through the platform's `get_fattime()`, which returns one fixed date,
+1981-09-11 04:30:00 (`Shimmer_Driver/FatFs/mmc.c`). FAT timestamps on a
+Shimmer3 card therefore carry no information, whether or not the clock is set.
+Use the in-file timestamps.
 
 ### 4.3 Ordering at file creation
 
@@ -741,10 +759,33 @@ The initial timestamp in the header is therefore captured *before* the header
 is written but *after* the configuration snapshot — the header describes the
 configuration in force at file creation, which cannot change while logging.
 
-`fileInit` runs after the sample timer has started (`ShimSens_startSensing`),
-so the samples taken meanwhile wait in the packet ring. If the file takes longer
-to open than the ring can hold, the rest are lost, as one gap after the first
-sample. What makes it slow is in §7.1.
+Opening a log's first file can take seconds. Numbering the session reads every
+session folder in the trial (about 4 s for 531), and making the session folder
+reads the FAT from FatFs's free-cluster hint (§7.1). Nothing drains the packet
+ring while the file opens, so where `fileInit` runs against the sample timer
+decides what a slow open costs:
+
+- **A log that starts sensing** opens its file first. That covers a log started
+  by command, at undock or by the button, and `START_SDBT`.
+  `ShimSens_startSensing` runs `fileInit` before it starts the sample timer
+  (DEV-1098), so a slow open delays the first sample and loses none. The initial
+  timestamp then comes before the first record, by at least the 65 ms
+  `TICKS_TO_SKIP` window: the first record is the first sample taken that long
+  after the first tick. On a Shimmer3R it came 154 ms before at 1024 Hz and
+  185 ms before at 51.2 Hz.
+- **A log added to a sensing session that is already running**, such as a
+  stream, opens its file with the timer running, as every log did before
+  DEV-1098. The samples taken meanwhile wait in the ring and are written first,
+  so the first records are older than the initial timestamp. If the open
+  outlasts the ring (1,022 packets on Shimmer3R: 998 ms at 1024 Hz), the rest
+  are lost as one gap. On Shimmer3R that gap comes `1022 - ceil(2130 /
+  divider)` records into the file, 955 at 1024 Hz, because the ring filled
+  before anything drained it.
+- **A file opened at the hourly split** (§4.1) is stamped at the split. The
+  buffers still queued for it hold records sampled before then.
+
+So a parser must not assume either order. Place the first record's 24-bit stamp
+on the wrap of the initial timestamp nearest it, not on the one before.
 
 ## 5. `sdlog.cfg`
 
@@ -867,11 +908,17 @@ fitted sensor:
 Trial and sync:
 
 `user_button_enable`, `button_mode`, `log_triggers`, `ttl_input_enable`,
-`rtc_error_enable`, `sd_error_enable`, `iammaster`, `sync`, `singletouch`,
+`rtc_error_enable`, `sd_error_enable`, `iammaster`, `sync`,
 `low_battery_autostop`, `interval`, `bluetoothDisabled`, `max_exp_len`,
 `est_exp_len`, `node`, `center`, `myid`, `Nshimmer`, `shimmername`,
 `experimentid`, `configtime`,
 `derived_channels`
+
+> **`singletouch` is neither written nor read.** The key exists
+> (`CFG_KEY_SINGLETOUCH`), but both uses are inside
+> `#if IS_SUPPORTED_SINGLE_TOUCH`, which is 0 in every build
+> ([SD_SYNC](SHIMMER3_SD_SYNC.md) §4.2). A `singletouch=` line in a
+> hand-edited file is ignored.
 
 > **`button_mode`, `log_triggers` and `ttl_input_enable` are configuration
 > byte 232** (CONFIGURATION_INFOMEM §8.3): bits 0-2, 3-4 and 5, written as
@@ -939,10 +986,12 @@ sector. Each card read covers one 512-byte FAT sector, which is 128 clusters.
 hint back to them. Both FatFs releases do this (R0.08b and R0.12c, "Reuse the
 cluster hole" in `f_open`). These two files are among the first on a card, so
 the next cluster to be allocated is found only after a read through every
-cluster in use. That cluster is the next log's session directory, made after
-sampling has started (§4.3). Before the change, every log after a
+cluster in use. That cluster is the next log's session directory, made as the
+log opens its first file (§4.3). Before the change, every log after a
 configuration write paid for this, because the configuration write rewrites
-`sdlog.cfg`.
+`sdlog.cfg`. The measurements below were made while the file still opened after
+sampling had started, so the read cost samples. Since DEV-1098 a log that
+starts sensing pays it as a later first sample instead.
 
 Measured on Shimmer3R, 512 Hz with every sensor on (DEV-1429, 2026-11-11). The
 FAT sectors read were worked out from each card's FAT, and the read cost about
@@ -964,7 +1013,18 @@ hint, because it saves its own value in FSINFO. Windows set it to cluster 1908
 of a well-used card after appending to `sdlog.cfg`, and the next log paid the
 same read once (0.84 s on a 32 KB-cluster card). After creating and deleting a
 file on a card with no free clusters below its used region, Windows left the
-hint where it was. The firmware does not guard against this case.
+hint where it was.
+
+A delete can cost the same. On a Shimmer3R card with 4 KB clusters, 14% used,
+from which the test harness had been deleting WAV files, every log after
+Windows wrote and deleted a 1 MB file opened 0.95-0.99 s later than the logs
+with no write before them: 5 of 5 against none (DEV-1098, 2026-11-26). That is
+the time a read of every FAT sector in use takes on that card. The hint's value
+was not read.
+
+The firmware does not guard against a host's hint. A log that starts sensing
+pays for it with a later first sample, and a log added to a running stream
+with lost samples (§4.3).
 
 ## Still unverified / not found in code
 

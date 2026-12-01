@@ -360,12 +360,71 @@ following bytes to `RN4678_parseStatusString` rather than to the command parser.
 no legitimate host command collides with it. It does, however, mean that on a
 Shimmer3 with status strings enabled, a host that transmits arbitrary bytes while
 trying to resynchronise can put the parser into status-string mode and stall it
-until the expected number of bytes arrives. There is no receive timeout to wait
-out (see [§2.3](#23-framing-guarantees-per-transport), point 4): the parser
-leaves status-string mode only when it has the bytes the matched prefix asks
-for, or drops the string when it would grow past the longest one the module
-sends (`BT_STAT_STR_LEN_LARGEST`). Reconnecting resets it
-([§8.1](#81-what-a-connect-and-a-disconnect-reset)).
+until the expected number of bytes arrives. Up to v1.01.011 there is no receive
+timeout to wait out (see [§2.3](#23-framing-guarantees-per-transport), point 4):
+the parser leaves status-string mode only when it has the bytes the matched
+prefix asks for, or drops the string when it would grow past the longest one the
+module sends (`BT_STAT_STR_LEN_LARGEST`). Reconnecting does not reset it on an
+RN4678 classic link, whose connect is announced only by a status string on this
+same path ([§8.1](#81-what-a-connect-and-a-disconnect-reset)). Later firmware
+drops a status string that gains no byte for about 0.2 s, so a host that pauses
+that long is read from a clean state again.
+
+**A lost byte can leave the parser out of step with the module (Shimmer3).**
+A status string that loses a byte (to a UART overrun while the device is busy
+logging, for one) is not recognised. The parser asks for bytes that belong to
+the next string, so a string's closing `%` can be read in command position,
+where it opens a status string the module never sent. That string takes the
+start of the module's next real one. The real one's remaining letters are parsed
+as commands, and its own closing `%` opens the next phantom. Each connection's
+strings end the same way, so the module's `%RFCOMM_OPEN%` is never recognised
+again and the host's bytes go into the phantom strings. The device stays silent
+across reconnects and docking until it is reset: firmware up to v1.01.011 has no
+way out of this. On the bench, a single byte lost from `%RFCOMM_CLOSE%` was
+enough.
+
+Later firmware recovers in two ways:
+- **Re-sync.** No status string has a `%` among its first seven characters
+  except the one it opens with. So a `%` found there marks where the string
+  really starts, and `RN4678_parseStatusString` restarts the string at it.
+- **Stale strings are dropped.** A string the module has stopped sending is
+  dropped within about 0.2 s ([§2.3](#23-framing-guarantees-per-transport),
+  point 4).
+
+A string damaged in this way still costs the connection it was announcing. If
+`%RFCOMM_OPEN%` itself loses a byte, that connection is not seen and its replies
+are not sent, but the next connection is. The commands the host sends on it are
+still carried out ([§8.4](#84-timeouts-and-error-recovery)).
+
+**Why bytes are lost while sensing (Shimmer3).** The receive DMA is armed for one
+block at a time, and CTS holds the module off only once the DMA's interrupt
+runs. Until then the module keeps sending, so the second byte after a block
+overruns the first in `UCA1RXBUF`. The interrupt must start within about 6 µs at
+the RN4678 V1.23's 1 Mbps, and about 18 µs at the V1.00.5's 460800. While the
+device samples, three interrupts run long enough to make it late:
+- the sample timer's, the highest-priority maskable interrupt, which runs for
+  tens of microseconds;
+- the ADC completion's, served before the receive on the shared DMA vector;
+- the I2C interrupt's, which polls in place for a START or STOP to go out. A
+  one-byte read's START goes out with its address byte, and a board whose
+  sensors are read with a one-byte status check each sample (the ICM-20948's
+  magnetometer) does one every sample.
+
+On the bench, logging at 512 Hz, 7 (V1.23) and 4 (V1.00.5) of 46 connections
+lost their `%RFCOMM_OPEN%` this way. With the first two interrupts held off
+(below), every overrun that remained came straight after the I2C interrupt.
+
+Later firmware does two things about it:
+- **It holds the module off with CTS while those interrupts run**
+  (`BT_rxIsrHold` in `Shimmer_Driver/RN4X/RN4X.h`; for the I2C interrupt, only
+  while it polls, `I2C_waitSentRxHeld` in `Shimmer_Driver/5xx_HAL/hal_I2C.c`). A
+  string that arrives then waits instead of losing bytes. This applies on an
+  RN4678 once the module is set up.
+- **It no longer reads a `%RFCOMM_CLOSE%` that lost its `_` as an open.**
+  `%RFCOMMCLOSE%` is as long as `%RFCOMM_OPEN%` and ends in `%` where that does.
+  Firmware up to v1.01.011 tested only that `%`, so it took the string for an
+  open and marked itself connected to a host that had gone. It now matches the
+  whole `_OPEN%`, and takes `%RFCOMMCLOSE%` as the close it is.
 
 **Status strings during a configuration write (Shimmer3).** The module sends a
 status string whenever its link changes, not only in reply to the host. The
@@ -575,6 +634,15 @@ implementation's error handling.
    until a response arrives - up to 131 bytes, the longest command's arguments
    (`SET_INFOMEM_COMMAND` with a 128-byte payload) - knowing that the stuck
    command then runs with those bytes as its arguments.
+
+   One exception on Shimmer3, after v1.01.011: a module status string left
+   open is dropped. Ten times a second the blink timer looks for a status
+   string that has gained no byte since the last look. The module sends each
+   string back to back, so it never leaves one like that
+   (`ShimBt_rxDropStaleStatusString`, `Comms/shimmer_bt_stale_str.h`). The
+   module is held off with CTS for a final look, then the receive is re-armed
+   for one byte. A host's command arguments are never dropped this way, since
+   they come over the air and can pause.
 5. **`DUMMY_COMMAND` (0xB5) is the only completely inert byte.** It is consumed
    with no response and no side effect ([§7.12](#712-control-and-test)), which
    makes it the safe choice for padding. It is not a resynchronisation marker —
@@ -1035,6 +1103,8 @@ The **Notes** column carries comparison flags, all of which are statements about
 | `0xBB` | `EVENT_RECORD_RESPONSE` | RSP |  |  |  | both |  |  |  | FW_ONLY |
 | `0xBC` | `GET_AUDIO_STATUS_COMMAND` | GET | 0 | `AUDIO_STATUS_RESPONSE` | 32 | S3R |  |  |  | FW_ONLY |
 | `0xBD` | `AUDIO_STATUS_RESPONSE` | RSP |  |  |  | S3R |  |  |  | FW_ONLY |
+| `0xCD` | `GET_BT_TX_COUNTERS_COMMAND` | GET | 0 | `BT_TX_COUNTERS_RESPONSE` | 36 | both |  |  |  | FW_ONLY |
+| `0xCE` | `BT_TX_COUNTERS_RESPONSE` | RSP |  |  |  | both |  |  |  | FW_ONLY |
 | `0xFE` | `NACK_COMMAND_PROCESSED` | ACK | 0 |  |  | both |  |  |  | FW_ONLY |
 | `0xFF` | `ACK_COMMAND_PROCESSED` | ACK | 1 |  |  | both |  |  |  | permitted while SD syncing |
 
@@ -1211,7 +1281,7 @@ the only per-command refusals in the protocol:
 | `SET_CALIB_DUMP_COMMAND` 0x98 | The chunk is out of range; a start is at offset 1, is shorter than the 2-byte length header, or declares a dump larger than the calibration RAM or shorter than its 8-byte version header; or a chunk at offset ≥ 2 arrives with no transfer in progress ([§7.6](#76-calibration-dump-and-per-sensor-calibration)) |
 | `RESET_BT_ERROR_COUNTS` 0xB6 | Shimmer3R always; Shimmer3 without an EEPROM |
 | `SET_FEATURE` 0xB7 | Unrecognised feature id |
-| `START_SDBT_COMMAND` 0x70, `START_LOGGING_COMMAND` 0x92 | No log is running and none can start ([§6.1](#61-the-six-startstop-commands)); nothing starts. Firmware before DEV-1431 ACKs it |
+| `START_SDBT_COMMAND` 0x70, `START_LOGGING_COMMAND` 0x92 | Only in a build with `LOG_START_REFUSAL_NACK` set, which no release has: no log is running and none can start ([§6.1](#61-the-six-startstop-commands)); nothing starts. Releases ACK it |
 | `SET_SD_SYNC_COMMAND` 0xE0 | Not actually in a running sync session |
 | `ACK_COMMAND_PROCESSED` 0xFF | Received outside a running sync session |
 | `GET_BMP180_CALIBRATION_COEFFICIENTS_COMMAND` 0x59 | Shimmer3R (no such sensor) |
@@ -1402,18 +1472,22 @@ answer with a bare ACK.
 > `ShimTask_setStartStreamingIfReady()`, `ShimTask_setStartLoggingIfReady()` or
 > `ShimTask_setStartStreamingAndLoggingIfReady()` — the *IfReady* is load-bearing.
 >
-> - **A log start that cannot be carried out is refused.** `START_LOGGING_COMMAND`
->   and `START_SDBT_COMMAND` are NACKed when no log is running and
->   `ShimSens_checkStartLoggingConditions()` will not start one: logging turned
->   off by configuration byte 232 (CONFIGURATION_INFOMEM §8.3), no card, a bad
->   file, the card not ready, or docked or on USB. Nothing starts, and
->   `START_SDBT_COMMAND` does not start the stream either
+> - **A log start that cannot be carried out is ACKed and does nothing.** When
+>   no log is running and `ShimSens_checkStartLoggingConditions()` will not
+>   start one (logging turned off by configuration byte 232,
+>   CONFIGURATION_INFOMEM §8.3; no card; a bad file; the card not ready; or
+>   docked or on USB), `START_LOGGING_COMMAND` is ACKed and nothing starts, and
+>   `START_SDBT_COMMAND` is ACKed and streams alone. A host cannot take the ACK
+>   as a log.
+> - **A build switch NACKs it instead, and no release has it on.** With
+>   `LOG_START_REFUSAL_NACK` set (`log_and_stream_definitions.h`), both are
+>   NACKed and nothing starts, not even the stream for `START_SDBT_COMMAND`
 >   (`ShimSens_isLogStartRefused`, `Sensing/shimmer_sensing.c`). A start sent
->   while a log is already running is ACKed, so `START_SDBT_COMMAND` can add a
->   stream to a log the button started.
-> - **Firmware before DEV-1431 ACKs such a start** and quietly does nothing;
->   `START_SDBT_COMMAND` then streams alone. A host that has to work with that
->   firmware cannot take the ACK as a log.
+>   while a log is already running is ACKed either way, so `START_SDBT_COMMAND`
+>   can add a stream to a log the button started. The switch is off because
+>   host APIs without the NACK handling mishandle it: an Android API without it
+>   drops the connection on a refused `START_SDBT_COMMAND`, and a C# API without
+>   it gets no stream and takes the unit for logging.
 > - **Otherwise the ACK still does not mean "started".** A stream start that
 >   cannot proceed (not connected for streaming, already streaming) is ACKed and
 >   does nothing. **Confirm with the status bits**: bit 4 for streaming, bit 3
@@ -1528,6 +1602,9 @@ take priority over data packets:
 
 A reply can therefore arrive late when the link is slow, but it arrives. A host
 should time out on the link, not on a single reply under load.
+
+`GET_BT_TX_COUNTERS_COMMAND` ([§7.12](#712-control-and-test)) counts every
+data packet refused, and why: the radio holding RTS, no room, or a held reply.
 
 The SD file transfer's data frames follow the same rule as data packets
 ([§7.13](#713-sd-file-transfer-shimmer3r)). Its status frames wait while a reply
@@ -2312,6 +2389,19 @@ MPU before reading them.
 
 > `Comms/shimmer_bt_uart.c:2125-2151`.
 
+✅ **Fixed: an idle unit now answers this command.**
+- **The defect:** the read runs over I2C, which is powered off while nothing is
+  sensing. On earlier firmware an idle unit sent nothing back, not even the ACK,
+  and stopped answering Bluetooth and the dock until it was reset.
+- **The fix:**
+  - The platform (`I2C_readMpu9150MagSensAdj()`, declared in
+    `log_and_stream_externs.h`) now starts the bus and its timeout timer for
+    the read, then stops them again.
+  - While sensing, it leaves the bus running. An MPU that was awake for the
+    gyro or alt accel stays awake, and one that was asleep goes back to sleep.
+- **One cost while sensing:** the read takes the compass through power-down
+  and fuse-ROM mode, so one alt mag sample can be stale.
+
 ✅ **Fixed in the command-handler fixes: on a board without an MPU-9x50 this
 command now NACKs.** The rest of this note describes the earlier behaviour,
 which fielded units may still have and which an unframed host must still guard
@@ -2649,7 +2739,10 @@ The correction pass resolves mutually exclusive channels rather than rejecting
 them: GSR wins over the internal ADC channel it shares a pin with, the bridge
 amplifier wins over its two ADC channels, a 24-bit ExG enable wins over the
 16-bit enable for the same chip, and skin temperature or the resistance
-amplifier force their shared ADC channel on. None of this is reported back.
+amplifier force their shared ADC channel on while GSR and ExG leave it free
+(from DEV-997; before it, the force-on overrode the GSR and ExG rules —
+[InfoMem](SHIMMER3_CONFIGURATION_INFOMEM.md) §10.2). None of this is reported
+back.
 
 > `ShimConfig_checkAndCorrectConfig`, `Configuration/shimmer_config.c:432-504`.
 
@@ -3131,6 +3224,57 @@ answer.
 
 ⚠️ **No Java constant exists for 0xB5** (`FW_ONLY`, [§4.1](#41-core)).
 
+#### `GET_BT_TX_COUNTERS_COMMAND` (0xCD)
+
+What happened to each streamed data packet since sensing last started. Any GET
+answers this, on both platforms, while streaming or not. A data packet the
+firmware cannot queue for the radio is dropped from the stream, though it is
+still in the SD log ([§6.3](#63-interleaving)). These counters say why each one
+was dropped, so a host or a test can tell samples the radio would not take
+from samples the firmware lost by itself.
+
+The response is `BT_TX_COUNTERS_RESPONSE` (0xCE) and 36 bytes, little-endian:
+
+| Bytes | Type | Field |
+|---|---|---|
+| 0–3 | uint32 | Data packets queued for the radio |
+| 4–7 | uint32 | Refused while the radio module held RTS, its flow-control line, or within 8 ms after it let go |
+| 8–11 | uint32 | Refused with RTS low: no room in the queue |
+| 12–15 | uint32 | Refused with RTS low: a command reply was held |
+| 16–19 | uint32 | Times the module raised RTS |
+| 20–23 | uint32 | Total time RTS was high, in 32768 Hz ticks |
+| 24–25 | uint16 | Longest RTS-high span, in ticks, saturating at 0xFFFF (2 s) |
+| 26–27 | uint16 | Most data packets refused in a row |
+| 28–29 | uint16 | RTS-high spans under 4 ms |
+| 30–31 | uint16 | RTS-high spans of 4–64 ms |
+| 32–33 | uint16 | RTS-high spans of 64–256 ms |
+| 34–35 | uint16 | RTS-high spans of 256 ms or longer |
+
+The first four fields cover every data packet: queued plus the three kinds of
+refusal is the number the firmware offered to the radio. A refusal within 8 ms
+of RTS falling counts as an RTS refusal, because the queue is still full of
+the hold's backlog then.
+
+**Only Shimmer3 times RTS.** Its RTS interrupt reports each edge. Shimmer3R
+has no such interrupt, so there the five RTS fields stay 0, and every refusal
+counts as no room or a held reply.
+
+All the counters reset when sensing starts, so read them after the stream
+stops to cover the whole of it. A span that runs on past the read is counted
+only when it ends.
+
+> `Comms/shimmer_bt_uart.c` (`ShimBt_txCountersFill()` and the counters before
+> it), `Sensing/shimmer_sensing.c` (where data packets are counted). On
+> Shimmer3, `shimmer3-firmware` `Shimmer_Driver/RN4X/RN4X.c`
+> (`BT_rtsInterrupt()`).
+
+**Seen on the bench.** An RN4678 Shimmer3 drops data packets only while the
+module holds RTS, and the module can hold it for 0.25–0.8 s. That is several
+kilobytes at streaming rates, and no MCU queue can hold that much.
+
+⚠️ **No Java constant exists for 0xCD or 0xCE** (`FW_ONLY`). Older firmware
+ignores the command byte, so gate it on `GET_FW_VERSION_COMMAND`.
+
 ### 7.13 SD file transfer (Shimmer3R)
 
 Eleven opcodes let a host walk the SD card and pull file content over the same
@@ -3599,7 +3743,7 @@ re-establish them every time the link comes up.
 
 | Reset on connect | Reset on disconnect | Detail |
 |---|---|---|
-| Receive parser | Receive parser (Shimmer3) | `gAction` set to an unsupported value, `waitingForArgs` cleared (`ShimBt_resetBtRxVariablesOnConnect`, `Comms/shimmer_bt_uart.c:203-209`). On Shimmer3 the receive DMA is also re-armed for one byte, if it was armed, so a command the old link left half-received does not take the new link's first bytes as its arguments; firmware up to v1.01.006 left it counting. Shimmer3 also does this on a disconnect, because on a classic link with status strings the connect is announced only by a status string, which a DMA still counting would swallow. A status string the module is part-way through is left to finish, since the module sends it without a break |
+| Receive parser | Receive parser (Shimmer3) | `gAction` set to an unsupported value, `waitingForArgs` cleared (`ShimBt_resetBtRxVariablesOnConnect`, `Comms/shimmer_bt_uart.c:203-209`). On Shimmer3 the receive DMA is also re-armed for one byte, if it was armed, so a command the old link left half-received does not take the new link's first bytes as its arguments; firmware up to v1.01.006 left it counting. Shimmer3 also does this on a disconnect, because on a classic link with status strings the connect is announced only by a status string, which a DMA still counting would swallow. A status string the module is part-way through is left to finish, since the module sends it without a break. A byte that completes the armed transfer while the DMA is being stopped is still serviced: firmware up to v1.01.011 masked its interrupt there and left the receive off for good, which on an RN4678 classic link made the device silent to every later connection until reset |
 | — | CRC mode | Forced to `CRC_OFF` (`:2618`) |
 | — | ACK prefix for pushes | Back to on (`ShimBt_resetBtResponseVars`, `:2620`) |
 | — | Streaming | Stopped unconditionally (`:2609`) |
@@ -3743,6 +3887,14 @@ reach its SD card while docked. Shimmer3R can, so the read proceeds there.
   after writing it.** A connection-parameter status string from the radio that
   arrives during the flash write desynchronises the parser
   ([§2.1](#21-classic-bluetooth-spp)).
+- **A command that timed out may still have run (Shimmer3 with an RN4678).**
+  A connection whose `%RFCOMM_OPEN%` the firmware missed carries out the host's
+  commands but sends no replies ([§2.1](#21-classic-bluetooth-spp)). It
+  happens up to v1.01.011, mostly while the device is logging. Before
+  repeating a command that changes state, such as `START_LOGGING_COMMAND` or
+  `STOP_LOGGING_COMMAND`, reconnect and read `GET_STATUS_COMMAND`. A build with
+  `LOG_START_REFUSAL_NACK` set, which no release has, NACKs a repeated start
+  that has already run.
 - **Correlate replies by response opcode, not by counting ACKs.** Unsolicited
   status pushes carry a leading `0xFF` by default
   ([§5.4](#54-in-stream-responses)), and 0x5D on unsupported hardware emits a

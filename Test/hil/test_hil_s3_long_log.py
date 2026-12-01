@@ -11,6 +11,7 @@ would.
 
 import contextlib
 import importlib.util
+import os
 import sys
 import tempfile
 import threading
@@ -362,10 +363,40 @@ class OperatorDockTests(unittest.TestCase):
                          ["a", "a and b", "a, b and c"])
 
 
+class Keys:
+    """The console, as rig/operator.ConsoleKeys: Enter after `enter_after` polls, or never."""
+
+    def __init__(self, enter_after=None, log=None):
+        self.polls, self.enter_after, self.drained, self.log = 0, enter_after, 0, log
+
+    def drain(self):
+        self.drained += 1
+
+    def enter(self):
+        self.polls += 1
+        if self.log is not None:
+            self.log.append("polled")
+        return self.enter_after is not None and self.polls > self.enter_after
+
+
+def answer_file(test) -> Path:
+    d = tempfile.TemporaryDirectory()
+    test.addCleanup(d.cleanup)
+    return Path(d.name) / "answer"
+
+
 class OperatorAsk(unittest.TestCase):
-    """conftest's hil_ask reads the answer from stdin, so stdin must be out of
-    pytest's capture too: global_and_fixture_disabled() alone leaves it in,
-    and input() failed at once on the bench (24 Nov 2026)."""
+    """conftest's hil_ask: spoken, one line past pytest's capture, then answered
+    by Enter or by the answer file (rig/operator.py). stdin is out of pytest's
+    capture while it waits, since away from Windows Enter is read from it:
+    global_and_fixture_disabled() alone leaves it in, and input() failed at
+    once on the bench (24 Nov 2026)."""
+
+    def operator(self, keys, said, on_sleep=None):
+        from rig.operator import Operator
+        self.answer = answer_file(self)
+        return Operator(say=said.append, answer_file=self.answer, keys=keys, poll_s=0,
+                        sleep=on_sleep or (lambda s: None))
 
     @unittest.skipUnless(importlib.util.find_spec("pytest"), "conftest.py needs pytest")
     def test_stdin_is_released_for_the_answer_and_taken_back_after(self):
@@ -383,12 +414,89 @@ class OperatorAsk(unittest.TestCase):
                 calls.append(f"suspend in_={in_}")
 
         said = []
-        ask = conftest._asker(said.append, Capman(), read=lambda: calls.append("read"))
+        ask = conftest._asker(said.append, Capman(), operator=self.operator(Keys(0, calls), said))
         with mock.patch.object(conftest, "speak", lambda text: calls.append(f"spoke {text}")):
-            ask("Undock the units", "take a and b out of the Base6")
-        self.assertEqual(calls, ["spoke Undock the units", "out released", "suspend in_=True", "read",
+            how = ask("Undock the units", "take a and b out of the Base6")
+        self.assertEqual(how, "enter")
+        self.assertEqual(calls, ["spoke Undock the units", "out released", "suspend in_=True", "polled",
                                  "all taken back"])
-        self.assertEqual(said, [">>> Undock the units: take a and b out of the Base6, then press Enter"])
+        self.assertEqual(said, [">>> Undock the units: take a and b out of the Base6, then press Enter "
+                                f"(or create {self.answer})"])
+
+    @unittest.skipUnless(importlib.util.find_spec("pytest"), "conftest.py needs pytest")
+    def test_a_run_with_no_console_is_answered_by_the_answer_file(self):
+        """Another session, a script or SSH has no console to press Enter in;
+        input() failed at once there."""
+        import conftest
+        said = []
+        op = self.operator(Keys(), said, on_sleep=lambda s: self.answer.write_text("", encoding="utf-8"))
+        ask = conftest._asker(said.append, None, operator=op)
+        with mock.patch.object(conftest, "speak", lambda text: None):
+            self.assertEqual(ask("Dock the unit", "put it back in the Base6: a in slot 1"), "file")
+        self.assertFalse(self.answer.exists())
+        self.assertEqual(said[1:], ["    answered by the answer file"])
+
+
+class OperatorRequests(unittest.TestCase):
+    """rig/operator.py, as the Verisense harness has it: the request names the
+    answer file, and an answer from before the request is not taken for it."""
+
+    def operator(self, keys, said, on_sleep=None):
+        from rig.operator import Operator
+        self.answer = answer_file(self)
+        return Operator(say=said.append, answer_file=self.answer, keys=keys, poll_s=0,
+                        sleep=on_sleep or (lambda s: None))
+
+    def test_the_request_is_one_line_naming_the_answer_file(self):
+        said = []
+        self.assertEqual(self.operator(Keys(0), said).ask("Undock s3r-x", "disconnect its USB-C"), "enter")
+        self.assertEqual(len(said), 1)
+        self.assertIn(">>> Undock s3r-x: disconnect its USB-C, then press Enter", said[0])
+        self.assertIn(str(self.answer), said[0])
+
+    def test_an_answer_file_answers_and_is_removed(self):
+        said = []
+        op = self.operator(Keys(), said, on_sleep=lambda s: self.answer.write_text("done", encoding="utf-8"))
+        self.assertEqual(op.ask("Dock s3r-x"), "file")
+        self.assertFalse(self.answer.exists())
+
+    def test_an_answer_from_before_the_request_is_not_taken(self):
+        said, keys = [], Keys(3)
+        op = self.operator(keys, said)
+        self.answer.parent.mkdir(parents=True, exist_ok=True)
+        self.answer.write_text("stale", encoding="utf-8")
+        self.assertEqual(op.ask("Dock s3r-x"), "enter")
+        self.assertFalse(self.answer.exists())
+        self.assertEqual(keys.drained, 1, "keys pressed before the request are discarded")
+
+    def test_the_answer_file_sits_beside_the_bench_lock(self):
+        """The lock keeps the run alone on the PC, so one run's answer cannot
+        reach another's request. The Verisense harness uses the same file."""
+        from rig.operator import ANSWER_ENV, answer_path
+        lock = Path(tempfile.gettempdir()) / "hil-x" / "bench.lock"
+        with mock.patch.dict(os.environ, {"HIL_BENCH_LOCK": str(lock)}):
+            os.environ.pop(ANSWER_ENV, None)
+            self.assertEqual(answer_path(), lock.with_name("answer"))
+            os.environ[ANSWER_ENV] = str(lock.with_name("elsewhere"))
+            self.assertEqual(answer_path(), lock.with_name("elsewhere"))
+        with mock.patch.dict(os.environ):
+            for k in ("HIL_BENCH_LOCK", ANSWER_ENV):
+                os.environ.pop(k, None)
+            if sys.platform == "win32":
+                self.assertEqual(answer_path().parts[-2:], ("shimmer-hil", "answer"))
+
+    def test_a_script_outside_pytest_asks_through_the_operator(self):
+        """ManualPower's own default, console_ask, takes the answer file too."""
+        asked = []
+
+        class Stub:
+            def ask(self, text, detail=""):
+                asked.append((text, detail))
+                return "file"
+
+        with mock.patch.object(power, "Operator", Stub):
+            power.ManualPower().off(1, "s3r-x")
+        self.assertEqual(asked, [("Undock s3r-x", "disconnect its USB-C")])
 
     @unittest.skipUnless(importlib.util.find_spec("pytest"), "conftest.py needs pytest")
     def test_a_progress_line_is_written_with_the_capture_suspended(self):

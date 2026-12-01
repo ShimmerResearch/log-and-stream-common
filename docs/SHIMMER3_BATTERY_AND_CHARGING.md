@@ -14,6 +14,8 @@ the cell is nearly flat.
 >   pin reads that feed `ShimBatt_updateStatus`.
 > - **Cell capacities:** hardware facts, not in the firmware; recorded
 >   2026-09-24.
+> - **Byte 2 while undocked (§1, §3):** re-read at `log-and-stream-common` @
+>   `e689112` — `ShimBatt_updateStatus`. It was already so at `ff242a6`.
 
 > **How to read this document.** **S3** = Shimmer3 (MSP430); **S3R** =
 > Shimmer3R (STM32U5). LogAndStream only.
@@ -68,6 +70,13 @@ These are packed into `BattStatusRaw`, a three-byte union:
 and over the dock — the raw counts and the raw charger pins, not the derived
 classification. A host that wants the band or the charging state must apply the
 rules below itself, or read the derived LED colour.
+
+> **Byte 2 carries the charger pins only while docked or on USB.**
+> `ShimBatt_updateStatus` copies `STAT1`/`STAT2` only when
+> `LogAndStream_isDockedOrUsbIn()`; on every other read it writes
+> `CHRG_CHIP_STATUS_UNKNOWN` (`0xFF`). So an undocked unit that is not on USB
+> always reports byte 2 as `0xFF`, which maps to `CHARGING_STATUS_UNKNOWN`
+> (§3).
 
 > **The classification thresholds are in raw ADC counts, not millivolts.** Only
 > the two error bounds (§3) are expressed in mV. Comparing a stored threshold
@@ -215,8 +224,9 @@ Mapping to the reported status:
 
 > **`CHRG_CHIP_STATUS_UNKNOWN` is `0xFF`, which is not a reachable pin
 > combination** — bits 5-0 are unused and would read zero. It is a sentinel the
-> firmware writes itself, in `ShimBatt_resetBatteryChargingStatus`, to mean "not
-> yet determined".
+> firmware writes itself: in `ShimBatt_resetBatteryChargingStatus`, to mean "not
+> yet determined", and in `ShimBatt_updateStatus` on every read while the unit
+> is neither docked nor on USB, when the charger pins are not read (§1).
 
 ### 3.1 The voltage override
 
@@ -331,7 +341,8 @@ See
 [SHIMMER3_BT_COMMUNICATION_PROTOCOL.md](SHIMMER3_BT_COMMUNICATION_PROTOCOL.md)
 for the command and reply framing.
 
-A host receives raw counts and raw charger pins. To present a charge band it
+A host receives raw counts and, while docked or on USB, raw charger pins (§1).
+To present a charge band it
 must implement §2 itself, including keeping the previous band for the
 hysteresis — or accept a single-reading approximation that will disagree with
 the device's own LED near a boundary.

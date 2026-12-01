@@ -13,6 +13,12 @@ pin, a timer channel or an EXTI line.
 >   `Shimmer_Driver/hal_FactoryTest.h` (which enumerates the bus-to-part
 >   mapping as test IDs).
 > - `log-and-stream-common` @ `f3cf73e`.
+> - **Re-read at `shimmer3r-firmware` @ `a1ca4cb9` (v1.01.029):** the GPDMA
+>   channel users (`Core/Src/gpdma.c`, `linked_list.c`,
+>   `Shimmer_Driver/hal_Audio.c`), the IWDG (`MX_IWDG_Init` in
+>   `Core/Src/main.c`, `iwdg.c`), the initialiser list (`Core/Src/`), and the
+>   pins Appendix A lacked (`LogAndStream_Shimmer3R_UBGA132_SMPS.ioc`). Only
+>   these claims were checked at this revision.
 
 > **Shimmer3R only.** The Shimmer3 equivalent is an MSP430 allocation and is
 > not covered here.
@@ -21,7 +27,7 @@ pin, a timer channel or an EXTI line.
 
 | Layer | File |
 |---|---|
-| Peripheral initialisers | `Core/Src/{spi,i2c,adc,tim,sdmmc,usart,gpdma,gpio,crc,rng,iwdg,mdf}.c` |
+| Peripheral initialisers | `Core/Src/{spi,i2c,adc,tim,sdmmc,usart,gpdma,linked_list,gpio,rng,iwdg,mdf}.c` (`crc.c` until the hardware CRC was removed) |
 | Bus-to-part mapping | `Core/Src/spi.c`, `Core/Src/i2c.c`; `Shimmer_Driver/hal_FactoryTest.h` |
 | Channel ordering | [SHIMMER3_STREAMING_DATA_FORMAT.md](SHIMMER3_STREAMING_DATA_FORMAT.md) §4.2 |
 | Test IDs | [SHIMMER3R_FACTORY_TEST_REPORT.md](SHIMMER3R_FACTORY_TEST_REPORT.md) §4 |
@@ -68,7 +74,7 @@ From the `Core/Src` initialisers:
 | SDMMC | `hsd1` | SD card |
 | UART | `huart1`, `huart3` (`huart6` initialised, used only under `SHIMMER4_SDK`) | `huart1` dock (115200), `huart3` Bluetooth; no debug UART |
 | TIM | `htim2`, `htim3`, `htim6`, `htim7`; `TIM1`, `TIM16` and `TIM17` set up register by register, outside the HAL (§3) | LED PWM and blink, delays; TTL input capture; factory-test LSE measurement |
-| GPDMA | multiple | SPI and SDMMC transfers; channel 11 carries the microphone (ADF1) into a circular ring of linked-list nodes, one interrupt per block (DEV-99) |
+| GPDMA | multiple | SPI, USART3 and I2C1 transfers, and ADC1 (channel 2, a linked list); channel 11 carries the microphone (ADF1) into a circular ring of linked-list nodes, one interrupt per block (DEV-99). SDMMC1 uses its own internal DMA |
 | CRC | — in the firmware; the boot stage drives it register by register | **Removed from the firmware (DEV-1003).** Was configured (poly `0x1021`, init `0xB0CA`) but never called; the firmware's checksums run the shared software CRC by design. See `SHIMMER3_ARCHITECTURE_OVERVIEW` for the measurements, and for the conditions that would justify bringing it back. **The boot stage uses it (DEV-699)**: `BootStage/boot_hw.c` sets it up without the HAL for the image CRC-32 (zlib polynomial, input reversed by word, output reversed), after checking it against the software CRC on a test block, and falls back to the software CRC if they differ. See [SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) §6 |
 | RNG | `hrng` | Initialised, no consumer |
 | IWDG | `hiwdg` | Independent watchdog, 10 s (LSI / 128, reload 2499), started by `Watchdog_start()` and fed once per main-loop pass; long operations are bracketed so the LED timer feeds it meanwhile. The boot stage starts it first with about 65 s (LSI / 512) to cover the firmware's start-up (DEV-699). See [SHIMMER3_POWER_MANAGEMENT.md](SHIMMER3_POWER_MANAGEMENT.md) |
@@ -131,8 +137,8 @@ so they appear in no `MX_*_Init` and in no `.ioc`:
 2. **Check the pin's alternate functions** for a timer channel or bus signal
    that already claims it.
 3. **Check the EXTI line, by pin number, across all ports** (§4).
-4. **Check DMA channel availability** — SPI and SDMMC already consume GPDMA
-   channels.
+4. **Check DMA channel availability** — SPI, USART3, I2C1, ADC1 and the
+   microphone already consume GPDMA channels (channels 3 and 12-15 are free).
 5. **Add the channel to the right configurator**, in the position you want it
    in the packet — ordering is by append order, not by channel ID
    ([SHIMMER3_STREAMING_DATA_FORMAT.md](SHIMMER3_STREAMING_DATA_FORMAT.md) §4).
@@ -145,7 +151,9 @@ so they appear in no `MX_*_Init` and in no `.ioc`:
 
 Extracted from `LogAndStream_Shimmer3R_UBGA132_SMPS.ioc` at the pinned revision.
 "Signal" is the CubeMX alternate function; a bare `GPIO_*` signal is a plain
-input or output. Pins not listed are unassigned.
+input or output. Pins not listed are unassigned. The debug pins (PA13, PA14,
+PB3) and the oscillator pins (PC14, PC15, PH0, PH1) were added from the `.ioc`
+at `a1ca4cb9`; they are unchanged since the pin.
 
 | Pin | Signal | Label | Notes |
 |---|---|---|---|
@@ -159,8 +167,11 @@ input or output. Pins not listed are unassigned.
 | PA10 | GPIO out | CS_HIGH_G | high-g accelerometer chip select |
 | PA11 | USB_OTG_HS_DM | | internal HS PHY |
 | PA12 | USB_OTG_HS_DP | | internal HS PHY |
+| PA13 | DEBUG_JTMS-SWDIO | | SWD |
+| PA14 | DEBUG_JTCK-SWCLK | | SWD |
 | PB1 | GPIO in | GPIO_INTERNAL3 | expansion |
 | PB2 | GPIO in | GPIO_INTERNAL4 | expansion |
+| PB3 | DEBUG_JTDO-SWO | | SWO trace |
 | PB4 | SPI3_MISO | | EXG bus |
 | PB5 | SPI3_MOSI | | EXG bus |
 | PB6 | USART1_TX | DOCK_TXD | |
@@ -183,6 +194,8 @@ input or output. Pins not listed are unassigned.
 | PC8-PC11 | SDMMC1_D0-D3 | | 4-bit SD bus |
 | PC12 | SDMMC1_CK | | |
 | PC13 | GPIO | GPIO_INTERNAL0 | EXTI |
+| PC14 | RCC_OSC32_IN | | 32.768 kHz LSE crystal |
+| PC15 | RCC_OSC32_OUT | | 32.768 kHz LSE crystal |
 | PD0 | GPIO in | SD_DETECT_N | EXTI |
 | PD1 | GPIO out | SW_FLASH | |
 | PD2 | SDMMC1_CMD | | |
@@ -221,6 +234,8 @@ input or output. Pins not listed are unassigned.
 | PF14 | I2C4_SCL | | factory-test rig bus |
 | PF15 | I2C4_SDA | | factory-test rig bus |
 | PG9 | SPI3_SCK | | EXG bus |
+| PH0 | RCC_OSC_IN | | 16 MHz HSE crystal |
+| PH1 | RCC_OSC_OUT | | 16 MHz HSE crystal |
 | PH3 | | | BOOT0 |
 
 Bus ownership as wired in `spi.c` / `i2c.c`: `hspi1` → `hspiSensing1`, `hspi2`
@@ -232,12 +247,14 @@ per-sensor drivers, not in the pin map.
 ## Still unverified / not found in code
 
 - ~~The full pin map~~ — resolved: the appendix below reproduces every pin the
-  CubeMX project assigns (75 pins, `LogAndStream_Shimmer3R_UBGA132_SMPS.ioc`,
+  CubeMX project assigns (83 pins since the debug and oscillator pins were added, `LogAndStream_Shimmer3R_UBGA132_SMPS.ioc`,
   STM32U5A5QJIxQ).
 - ~~Which GPDMA channel serves which peripheral~~ — resolved (`Core/Src`):
-  `GPDMA1` channel 0 `USART3_RX`, 1 `USART3_TX`, 4 `SPI1_RX`, 5 `SPI1_TX`,
-  6 `SPI2_RX`, 7 `SPI2_TX`, 8 `SPI3_RX`, 9 `SPI3_TX`, 10 `I2C1_RX`.
-  Channels 2, 3 and 11-15 are free. SDMMC1 uses its own internal DMA.
+  `GPDMA1` channel 0 `USART3_RX`, 1 `USART3_TX`, 2 `ADC1` (linked list,
+  `MX_ADCQueue_Config`), 4 `SPI1_RX`, 5 `SPI1_TX`, 6 `SPI2_RX`, 7 `SPI2_TX`,
+  8 `SPI3_RX`, 9 `SPI3_TX`, 10 `I2C1_RX`, 11 `ADF1` (the microphone ring,
+  `hal_Audio.c`). Channels 3 and 12-15 are free. SDMMC1 uses its own internal
+  DMA. Channels 2 and 11 were already configured at `a8f105e5`.
 - ~~What `htim1` currently drives~~ — resolved: no HAL handle; `TIM1` is the
   TTL input capture, set up outside the HAL (§3). The LED PWM timers are
   `TIM2` (upper RGB,

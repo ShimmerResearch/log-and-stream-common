@@ -20,6 +20,7 @@
 #include "5xx_HAL/hal_RTC.h"
 #include "RN4X/RN4678.h"
 #include "RN4X/RN4X.h"
+#include "shimmer_bt_stale_str.h"
 
 #elif defined(SHIMMER3R) || defined(SHIMMER4_SDK)
 #include "BMP3/BMP3_SensorAPI/bmp3_defs.h"
@@ -251,11 +252,25 @@ void ShimBt_resetBtRxVariablesOnConnect(void)
    * ran out. Re-arm it for one byte at the buffer start. Only a
    * DMA that is armed is touched; one that is off stays off, for the caller
    * to arm as before. If a transfer has just completed, the channel is off
-   * and its ISR is pending, and that re-arms from the reset state itself. */
+   * and its ISR is pending, and that re-arms from the reset state itself.
+   *
+   * A transfer can also complete after the DMAEN test and before the disable,
+   * when the module is sending as this runs - on a disconnect the connection
+   * pin reports, it is often in the middle of its status strings. The
+   * disable masks the channel's interrupt (DMA2_disable() clears DMAIE), so
+   * that completion would never be serviced: the DMA would stay off, with CTS
+   * holding the module, for good, since on an RN4678 classic link only a
+   * status string on this same path announces the next connect. Unmask it
+   * instead, and its ISR takes the byte from the reset state, as when the
+   * byte lands before the test. */
   if (!isStatusStrInProgress && (DMA2CTL & DMAEN))
   {
     DMA2AndCtsDisable();
-    if (!(DMA2CTL & DMAIFG))
+    if (DMA2CTL & DMAIFG)
+    {
+      DMA2CTL |= DMAIE;
+    }
+    else
     {
       DMA2_repeatTransfer((uint16_t *) &UCA1RXBUF, (uint16_t *) btRxBuff, 1U);
       setDmaWaitingForResponse(1U);
@@ -263,6 +278,53 @@ void ShimBt_resetBtRxVariablesOnConnect(void)
   }
 #endif
 }
+
+#if defined(SHIMMER3)
+/* Drop a status string the module has stopped sending. One left open (see
+ * shimmer_bt_stale_str.h) takes the start of the module's next status string,
+ * the connect's "%RFCOMM_OPEN%" for one, or the host's next command. The rest
+ * of that string is then parsed as commands, and its closing '%' opens the
+ * next such string, so the parser can stay out of step with the module, and
+ * the device silent, across every later connection until it is reset. The
+ * receive DMA stays armed throughout, waiting for bytes that are not coming.
+ *
+ * Called from the 10 Hz blink timer interrupt. The module is held off with CTS
+ * for the last look, so no byte lands while the string is dropped; one already
+ * in flight is left in UCA1RXBUF and taken as the first byte of the re-armed
+ * receive. Only status strings are dropped: a host's command arguments come
+ * over the air and can pause. Returns 1 if it dropped one. */
+uint8_t ShimBt_rxDropStaleStatusString(void)
+{
+  static ShimBtStaleStr_t watch;
+  uint16_t dmaCtl = DMA2CTL;
+  uint16_t remaining = DMA2SZ;
+  uint8_t isOpen = (gAction == RN4678_STATUS_STRING_SEPARATOR) && waitingForArgs
+      && (dmaCtl & DMAEN) && !(dmaCtl & DMAIFG) && !areBtSetupCommandsRunning();
+  uint8_t wasClearToSend;
+
+  if (!ShimBt_staleStatusStrTick(&watch, isOpen, remaining, RN4678_getStatusStrIndex()))
+  {
+    return 0;
+  }
+
+  wasClearToSend = BT_rxPause();
+  if (DMA2SZ != remaining || (DMA2CTL & (DMAIFG | DMAEN)) != DMAEN)
+  {
+    /* A byte arrived after all: the string is live */
+    BT_rxResume(wasClearToSend);
+    return 0;
+  }
+
+  DMA2_disable();
+  gAction = ACK_COMMAND_PROCESSED - 1U;
+  waitingForArgs = 0;
+  waitingForArgsLength = 0;
+  RN4678_dropStatusString();
+  DMA2_repeatTransfer((uint16_t *) &UCA1RXBUF, (uint16_t *) btRxBuff, 1U);
+  setDmaWaitingForResponse(1U);
+  return 1;
+}
+#endif
 
 void ShimBt_resetBtRxBuffs(void)
 {
@@ -768,6 +830,7 @@ uint8_t ShimBt_dmaConversionDone(uint8_t *rxBuff)
           case GET_ALT_MAG_CALIBRATION_COMMAND:
           case GET_ALT_MAG_SAMPLING_RATE_COMMAND:
           case GET_EVENT_CHANNEL_STATUS_COMMAND:
+          case GET_BT_TX_COUNTERS_COMMAND:
           case RESET_BT_ERROR_COUNTS:
 #if defined(SHIMMER3R)
           case GET_AUDIO_STATUS_COMMAND:
@@ -1038,6 +1101,7 @@ void ShimBt_processCmd(void)
       case GET_ALT_MAG_CALIBRATION_COMMAND:
       case GET_ALT_MAG_SAMPLING_RATE_COMMAND:
       case GET_EVENT_CHANNEL_STATUS_COMMAND:
+      case GET_BT_TX_COUNTERS_COMMAND:
 #if defined(SHIMMER3R)
       case GET_AUDIO_STATUS_COMMAND:
 #endif
@@ -1062,6 +1126,7 @@ void ShimBt_processCmd(void)
       }
       case START_SDBT_COMMAND:
       {
+#if LOG_START_REFUSAL_NACK
         /* Refused, not ACKed and dropped, when no log is running and none can
          * start: nothing starts, not even the stream (DEV-1431). */
         if (ShimSens_isLogStartRefused())
@@ -1069,17 +1134,20 @@ void ShimBt_processCmd(void)
           sendNack = 1;
           break;
         }
+#endif
         sensingStateChangeFromBtCmd = 1;
         ShimTask_setStartStreamingAndLoggingIfReady();
         break;
       }
       case START_LOGGING_COMMAND:
       {
+#if LOG_START_REFUSAL_NACK
         if (ShimSens_isLogStartRefused())
         {
           sendNack = 1;
           break;
         }
+#endif
         sensingStateChangeFromBtCmd = 1;
         ShimTask_setStartLoggingIfReady();
         break;
@@ -2303,11 +2371,11 @@ void ShimBt_sendRsp(void)
         //Mag sensitivity adj feature is not present in ICM-20948
         if (ShimBrd_isGyroInUseMpu9x50())
         {
-          MPU9150_init();
-          MPU9150_wake(1);
-          MPU9150_wake(0);
+          /* The platform powers the I2C bus for the read when nothing is
+           * sensing. Reading with the bus off never completes, and the unit
+           * stops answering. */
           *(resPacket + packet_length++) = MPU9150_MAG_SENS_ADJ_VALS_RESPONSE;
-          MPU9150_getMagSensitivityAdj(resPacket + packet_length);
+          I2C_readMpu9150MagSensAdj(resPacket + packet_length);
           packet_length += 3;
         }
         else
@@ -2352,6 +2420,12 @@ void ShimBt_sendRsp(void)
       {
         *(resPacket + packet_length++) = DEVICE_VERSION_RESPONSE;
         *(resPacket + packet_length++) = DEVICE_VER;
+        break;
+      }
+      case GET_BT_TX_COUNTERS_COMMAND:
+      {
+        *(resPacket + packet_length++) = BT_TX_COUNTERS_RESPONSE;
+        packet_length += ShimBt_txCountersFill(&resPacket[packet_length]);
         break;
       }
       case GET_FW_VERSION_COMMAND:
@@ -3236,6 +3310,141 @@ void ShimBt_loadTxBufForDataRateTest(void)
    * a phantom gap in the counter sequence. */
   btDataRateTestCounter = counter;
 #endif
+}
+
+/* Bluetooth transmit counters (GET_BT_TX_COUNTERS_COMMAND).
+ *
+ * A streamed data packet the firmware cannot queue for the radio is dropped
+ * from the stream (it is still in the SD log). These count each one, and why:
+ * whether the radio module was holding RTS, its flow-control line, at the
+ * time, or the queue was full, or a command reply was held. They also time
+ * every span the module held RTS. A host or a test can then tell samples the
+ * radio would not take from samples the firmware lost by itself.
+ *
+ * RTS edges reach ShimBt_txCountRts() from the platform's RTS interrupt
+ * (Shimmer3). Without one (Shimmer3R) the RTS fields stay 0 and every refusal
+ * is counted as full or reply. Reset when sensing starts. */
+/* 8 ms: a refusal this soon after RTS falls is the hold's backlog */
+#define BT_TX_RTS_TAIL_TICKS 262U
+#define BT_TX_SPAN_4MS       131U
+#define BT_TX_SPAN_64MS      2097U
+#define BT_TX_SPAN_256MS     8389U
+
+static struct
+{
+  uint32_t accepted;
+  uint32_t refusedRts;
+  uint32_t refusedFull;
+  uint32_t refusedReply;
+  uint32_t rtsRises;
+  uint32_t rtsHighTicks;
+  uint32_t rtsChangeTime; /* RTC_get32() at the last RTS edge */
+  uint16_t rtsMaxTicks;
+  uint16_t maxRunRefused;
+  uint16_t runRefused;
+  uint16_t rtsSpans[4]; /* < 4 ms, < 64 ms, < 256 ms, longer */
+  uint8_t rtsHigh;
+} btTxCounters;
+
+void ShimBt_txCountersReset(void)
+{
+  uint8_t high = btTxCounters.rtsHigh;
+  memset(&btTxCounters, 0, sizeof(btTxCounters));
+  btTxCounters.rtsHigh = high;
+  /* An RTS span already running counts from now; otherwise no backlog. */
+  btTxCounters.rtsChangeTime = RTC_get32() - (high ? 0U : BT_TX_RTS_TAIL_TICKS);
+}
+
+void ShimBt_txCountAccepted(void)
+{
+  btTxCounters.accepted++;
+  btTxCounters.runRefused = 0U;
+}
+
+void ShimBt_txCountRefused(void)
+{
+  if (btTxCounters.rtsHigh || (RTC_get32() - btTxCounters.rtsChangeTime) < BT_TX_RTS_TAIL_TICKS)
+  {
+    btTxCounters.refusedRts++;
+  }
+  else if (gBtReplyPendingLen != 0U)
+  {
+    btTxCounters.refusedReply++;
+  }
+  else
+  {
+    btTxCounters.refusedFull++;
+  }
+  if (++btTxCounters.runRefused > btTxCounters.maxRunRefused)
+  {
+    btTxCounters.maxRunRefused = btTxCounters.runRefused;
+  }
+}
+
+void ShimBt_txCountRts(uint8_t high)
+{
+  uint32_t now, span;
+
+  high = high ? 1U : 0U;
+  if (high == btTxCounters.rtsHigh)
+  {
+    return; /* a repeated edge: no change of state */
+  }
+  now = RTC_get32();
+  if (high)
+  {
+    btTxCounters.rtsRises++;
+  }
+  else
+  {
+    span = now - btTxCounters.rtsChangeTime;
+    btTxCounters.rtsHighTicks += span;
+    if (span > btTxCounters.rtsMaxTicks)
+    {
+      btTxCounters.rtsMaxTicks = (span > 0xFFFFU) ? 0xFFFFU : (uint16_t) span;
+    }
+    btTxCounters.rtsSpans[(span < BT_TX_SPAN_4MS) ? 0U :
+            (span < BT_TX_SPAN_64MS)              ? 1U :
+            (span < BT_TX_SPAN_256MS)             ? 2U :
+                                                    3U]++;
+  }
+  btTxCounters.rtsHigh = high;
+  btTxCounters.rtsChangeTime = now;
+}
+
+static uint8_t ShimBt_put32(uint8_t *buf, uint32_t v)
+{
+  buf[0] = v & 0xFF;
+  buf[1] = (v >> 8) & 0xFF;
+  buf[2] = (v >> 16) & 0xFF;
+  buf[3] = (v >> 24) & 0xFF;
+  return 4U;
+}
+
+/* BT_TX_COUNTERS_LEN bytes, little-endian: accepted, refused while RTS was
+ * held, refused full, refused for a reply, RTS rises, RTS-high time in ticks
+ * (uint32 each); the longest RTS-high span in ticks (saturating), the most
+ * packets refused in a row (uint16 each); RTS-high spans under 4 ms, 64 ms,
+ * 256 ms and longer (uint16 each). */
+uint8_t ShimBt_txCountersFill(uint8_t *buf)
+{
+  uint8_t n = 0U, i;
+  n += ShimBt_put32(&buf[n], btTxCounters.accepted);
+  n += ShimBt_put32(&buf[n], btTxCounters.refusedRts);
+  n += ShimBt_put32(&buf[n], btTxCounters.refusedFull);
+  n += ShimBt_put32(&buf[n], btTxCounters.refusedReply);
+  n += ShimBt_put32(&buf[n], btTxCounters.rtsRises);
+  n += ShimBt_put32(&buf[n], btTxCounters.rtsHighTicks);
+  buf[n++] = btTxCounters.rtsMaxTicks & 0xFF;
+  buf[n++] = btTxCounters.rtsMaxTicks >> 8;
+  buf[n++] = btTxCounters.maxRunRefused & 0xFF;
+  buf[n++] = btTxCounters.maxRunRefused >> 8;
+  for (i = 0U; i < 4U; i++)
+  {
+    buf[n++] = btTxCounters.rtsSpans[i] & 0xFF;
+    buf[n++] = btTxCounters.rtsSpans[i] >> 8;
+  }
+  return n;
 }
 
 #if defined(SHIMMER3R)
