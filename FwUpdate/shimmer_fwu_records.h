@@ -42,27 +42,27 @@
 
 #include "shimmer_fwu_layout.h"
 
-#define FWU_PAGE_MAGIC          0x31555746UL /* "FWU1" in memory order */
-#define FWU_RECORD_FORMAT       1U
-#define FWU_ENTRIES_PER_PAGE    512U /* entry 0 is the header */
+#define FWU_PAGE_MAGIC         0x31555746UL /* "FWU1" in memory order */
+#define FWU_RECORD_FORMAT      1U
+#define FWU_ENTRIES_PER_PAGE   512U /* entry 0 is the header */
 /* The boot stage compacts when fewer entries than this are left, so the
  * firmware, which never compacts, always has room for a whole update */
-#define FWU_COMPACT_BELOW_FREE  32U
+#define FWU_COMPACT_BELOW_FREE 32U
 
 /* Record types. Values are fixed for ever; 0x00 and 0xFF are never used, and
  * 0x09 and 0x0A are left unused. */
 typedef enum
 {
   FWU_REC_DL_START = 0x01, /* firmware: before the first erase of a download into a slot */
-  FWU_REC_INSTALL = 0x02,  /* firmware: the slot's image is complete and checked: start it on trial */
-  FWU_REC_TRIAL = 0x03,    /* boot stage: the slot's image is on trial */
-  FWU_REC_ATTEMPT = 0x04,  /* boot stage: one start of the trial image. count = starts so far */
-  FWU_REC_CONFIRM = 0x05,  /* firmware: the trial image is healthy */
+  FWU_REC_INSTALL = 0x02, /* firmware: the slot's image is complete and checked: start it on trial */
+  FWU_REC_TRIAL = 0x03, /* boot stage: the slot's image is on trial */
+  FWU_REC_ATTEMPT = 0x04, /* boot stage: one start of the trial image. count = starts so far */
+  FWU_REC_CONFIRM = 0x05,      /* firmware: the trial image is healthy */
   FWU_REC_TRIAL_FAILED = 0x06, /* boot stage: the trial image used up its starts */
-  FWU_REC_ADOPT = 0x07,  /* boot stage: the slot's image becomes the confirmed firmware */
+  FWU_REC_ADOPT = 0x07, /* boot stage: the slot's image becomes the confirmed firmware */
   FWU_REC_REJECT = 0x08, /* either: the slot's image must never be started */
   FWU_REC_RESULT = 0x0B, /* outcome of the last update. count = fwu_result_t */
-  FWU_REC_KNOWN = 0x0C,  /* boot stage: a valid image kept in the slot as a fallback */
+  FWU_REC_KNOWN = 0x0C, /* boot stage: a valid image kept in the slot as a fallback */
 } fwu_rec_type_t;
 
 typedef enum
@@ -108,13 +108,13 @@ typedef enum
 {
   FWU_SLOT_EMPTY = 0,   /* nothing the records know of */
   FWU_SLOT_DOWNLOADING, /* a download was started into it */
-  FWU_SLOT_READY,       /* a checked image, to start on trial at the next reset */
-  FWU_SLOT_TRIAL,       /* the image on trial */
-  FWU_SLOT_CONFIRMED,   /* the confirmed firmware */
-  FWU_SLOT_FALLBACK,    /* a good image that is not the confirmed one: the previous
-                           firmware, or the other half of a full flash */
-  FWU_SLOT_REJECTED,    /* an image that must never be started: a failed trial,
-                           or a download that was refused */
+  FWU_SLOT_READY,     /* a checked image, to start on trial at the next reset */
+  FWU_SLOT_TRIAL,     /* the image on trial */
+  FWU_SLOT_CONFIRMED, /* the confirmed firmware */
+  FWU_SLOT_FALLBACK, /* a good image that is not the confirmed one: the previous
+                        firmware, or the other half of a full flash */
+  FWU_SLOT_REJECTED, /* an image that must never be started: a failed trial,
+                        or a download that was refused */
 } fwu_slot_status_t;
 
 typedef struct
@@ -128,7 +128,7 @@ typedef struct
 typedef struct
 {
   fwu_slot_state_t slot[2]; /* [0] = FWU_SLOT_A, [1] = FWU_SLOT_B */
-  uint8_t confirmedSlot;    /* fwu_slot_t, FWU_SLOT_NONE when nothing is confirmed */
+  uint8_t confirmedSlot; /* fwu_slot_t, FWU_SLOT_NONE when nothing is confirmed */
   bool trialActive;
   uint8_t trialSlot; /* fwu_slot_t */
   uint8_t attempts;

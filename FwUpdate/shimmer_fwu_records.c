@@ -385,8 +385,8 @@ bool ShimFwu_compact(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_s
   if (ok && state->confirmedSlot != FWU_SLOT_NONE)
   {
     const fwu_slot_state_t *s = ShimFwu_slotState(state, (fwu_slot_t) state->confirmedSlot);
-    ok = putRecord(ops, target, &entry, FWU_REC_ADOPT, (fwu_slot_t) state->confirmedSlot,
-        0U, s->crc, s->length);
+    ok = putRecord(ops, target, &entry, FWU_REC_ADOPT,
+        (fwu_slot_t) state->confirmedSlot, 0U, s->crc, s->length);
   }
   for (uint8_t i = 0U; ok && i < 2U; i++)
   {
@@ -405,8 +405,8 @@ bool ShimFwu_compact(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_s
         ok = putRecord(ops, target, &entry, FWU_REC_TRIAL, slot, 0U, s->crc, s->length);
         if (ok && state->attempts != 0U)
         {
-          ok = putRecord(ops, target, &entry, FWU_REC_ATTEMPT, slot, state->attempts,
-              s->crc, 0U);
+          ok = putRecord(ops, target, &entry, FWU_REC_ATTEMPT, slot,
+              state->attempts, s->crc, 0U);
         }
         break;
       case FWU_SLOT_READY:
@@ -418,7 +418,8 @@ bool ShimFwu_compact(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_s
   }
   if (ok)
   {
-    ok = putRecord(ops, target, &entry, FWU_REC_RESULT, FWU_SLOT_NONE, state->lastResult, 0U, 0U);
+    ok = putRecord(ops, target, &entry, FWU_REC_RESULT, FWU_SLOT_NONE,
+        state->lastResult, 0U, 0U);
   }
 
   /* the commit */

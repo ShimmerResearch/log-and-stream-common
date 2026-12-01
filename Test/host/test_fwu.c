@@ -197,7 +197,8 @@ typedef struct
   uint32_t len;
 } step_t;
 
-#define CRC_OLD   0x11111111UL /* the release a unit was flashed with, slot A build */
+#define CRC_OLD \
+  0x11111111UL /* the release a unit was flashed with, slot A build */
 #define CRC_OLD_B 0x1111111BUL /* the same release, slot B build */
 #define CRC_NEW   0x22222222UL /* the next release, slot B build */
 #define LEN_OLD   400000UL
@@ -234,7 +235,8 @@ static void applyStep(fwu_state_t *state, const step_t *s)
   ShimFwu_apply(state, &rec);
 }
 
-static void applyRecord(fwu_state_t *state, fwu_rec_type_t type, fwu_slot_t slot, uint32_t crc, uint32_t len)
+static void
+applyRecord(fwu_state_t *state, fwu_rec_type_t type, fwu_slot_t slot, uint32_t crc, uint32_t len)
 {
   step_t s = { type, slot, 0U, crc, len };
 
@@ -424,7 +426,8 @@ static void test_records_name_images(void)
     applyStep(&s, &updateSteps[i]);
   }
   expectTrue("adopted image named", ShimFwu_slotNamed(&s, FWU_SLOT_A, CRC_OLD));
-  expectTrue("the other half of the flash named", ShimFwu_slotNamed(&s, FWU_SLOT_B, CRC_OLD_B));
+  expectTrue("the other half of the flash named",
+      ShimFwu_slotNamed(&s, FWU_SLOT_B, CRC_OLD_B));
   expectFalse("another image in A is not", ShimFwu_slotNamed(&s, FWU_SLOT_A, CRC_NEW));
   expectFalse("a slot's image is not named for the other slot",
       ShimFwu_slotNamed(&s, FWU_SLOT_B, CRC_OLD));
@@ -657,7 +660,8 @@ static void test_unknown_type_skipped(void)
   ShimFwu_stateInit(&expect);
   applyStep(&expect, &updateSteps[0]);
   applyStep(&expect, &updateSteps[1]);
-  expectTrue("a record type this layout does not use is skipped", statesEqual(&state, &expect));
+  expectTrue("a record type this layout does not use is skipped",
+      statesEqual(&state, &expect));
 }
 
 /* ---- boot decision -------------------------------------------------------- */
@@ -713,14 +717,14 @@ static void test_decide(void)
   expectDecision("slot A only: adopt A", ShimFwu_decide(&s, &in),
       FWU_BOOT_ADOPT_AND_START, FWU_SLOT_A);
   in = inputs(CRC_OLD, CRC_OLD_B, false);
-  expectDecision("a full flash: keep B as the fallback first", ShimFwu_decide(&s, &in),
-      FWU_BOOT_KEEP_AS_FALLBACK, FWU_SLOT_B);
+  expectDecision("a full flash: keep B as the fallback first",
+      ShimFwu_decide(&s, &in), FWU_BOOT_KEEP_AS_FALLBACK, FWU_SLOT_B);
   in = inputs(0U, CRC_OLD_B, false);
   expectDecision("slot B only: adopt B", ShimFwu_decide(&s, &in),
       FWU_BOOT_ADOPT_AND_START, FWU_SLOT_B);
   in = inputs(0U, 0U, true);
-  expectDecision("nothing valid, on USB: ST bootloader", ShimFwu_decide(&s, &in),
-      FWU_BOOT_ENTER_ST_BOOTLOADER, FWU_SLOT_NONE);
+  expectDecision("nothing valid, on USB: ST bootloader",
+      ShimFwu_decide(&s, &in), FWU_BOOT_ENTER_ST_BOOTLOADER, FWU_SLOT_NONE);
   in = inputs(0U, 0U, false);
   expectDecision("nothing valid, on battery: wait", ShimFwu_decide(&s, &in),
       FWU_BOOT_WAIT_FOR_POWER, FWU_SLOT_NONE);
@@ -730,7 +734,8 @@ static void test_decide(void)
   in = inputs(CRC_OLD, CRC_OLD_B, false);
   expectDecision("confirmed A: start it", ShimFwu_decide(&s, &in), FWU_BOOT_START, FWU_SLOT_A);
   in.stBootloaderRequested = true;
-  expectDecision("0x09 on battery is ignored", ShimFwu_decide(&s, &in), FWU_BOOT_START, FWU_SLOT_A);
+  expectDecision("0x09 on battery is ignored", ShimFwu_decide(&s, &in),
+      FWU_BOOT_START, FWU_SLOT_A);
   in.externalPower = true;
   expectDecision("0x09 with power: ST bootloader", ShimFwu_decide(&s, &in),
       FWU_BOOT_ENTER_ST_BOOTLOADER, FWU_SLOT_NONE);
@@ -757,7 +762,8 @@ static void test_decide(void)
   /* a download into B, not finished: its image is never adopted */
   s = stateAfter(3U);
   in = inputs(CRC_OLD, CRC_NEW, false);
-  expectDecision("a complete image the records name as downloading: not adopted",
+  expectDecision(
+      "a complete image the records name as downloading: not adopted",
       ShimFwu_decide(&s, &in), FWU_BOOT_START, FWU_SLOT_A);
 
   /* install pending */
@@ -769,8 +775,8 @@ static void test_decide(void)
   expectDecision("install pending, B damaged: refused", ShimFwu_decide(&s, &in),
       FWU_BOOT_REFUSE_INSTALL, FWU_SLOT_B);
   in = inputs(CRC_OLD, 0x77777777UL, false);
-  expectDecision("install pending, B holds another image: refused", ShimFwu_decide(&s, &in),
-      FWU_BOOT_REFUSE_INSTALL, FWU_SLOT_B);
+  expectDecision("install pending, B holds another image: refused",
+      ShimFwu_decide(&s, &in), FWU_BOOT_REFUSE_INSTALL, FWU_SLOT_B);
   {
     fwu_state_t odd = stateAfter(2U);
     applyRecord(&odd, FWU_REC_INSTALL, FWU_SLOT_A, CRC_OLD, LEN_OLD);
@@ -872,7 +878,8 @@ static fwu_boot_action_t bootOnce(fwu_store_t *store, bool power, uint32_t faile
         continue;
       case FWU_BOOT_REFUSE_INSTALL:
         ShimFwu_append(ops, store, FWU_REC_REJECT, d.slot, 0U, ss->crc, ss->length);
-        ShimFwu_append(ops, store, FWU_REC_RESULT, FWU_SLOT_NONE, FWU_RESULT_INCOMPLETE, 0U, 0U);
+        ShimFwu_append(ops, store, FWU_REC_RESULT, FWU_SLOT_NONE,
+            FWU_RESULT_INCOMPLETE, 0U, 0U);
         continue;
       case FWU_BOOT_FAIL_TRIAL:
         ShimFwu_append(ops, store, FWU_REC_TRIAL_FAILED, d.slot, 0U, ss->crc, 0U);
@@ -1056,8 +1063,8 @@ static void test_debug_flash_one_slot(void)
    * slot: B here, though the hex holds A too */
   slotImage[0] = A1;
   slotImage[1] = B2;
-  expectU("combined hex, both named: the confirmed slot", bootOnce(&store, false, 0U),
-      FWU_BOOT_START);
+  expectU("combined hex, both named: the confirmed slot",
+      bootOnce(&store, false, 0U), FWU_BOOT_START);
   expectU("B", running, FWU_SLOT_B);
 }
 

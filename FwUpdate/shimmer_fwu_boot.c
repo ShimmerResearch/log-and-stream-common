@@ -54,7 +54,8 @@ static bool holdsUnnamed(const fwu_state_t *state, const fwu_boot_inputs_t *in, 
   return img->valid && !ShimFwu_slotNamed(state, slot, img->crc);
 }
 
-static fwu_boot_decision_t startOrLeave(const fwu_boot_inputs_t *in, fwu_boot_action_t start, fwu_slot_t slot)
+static fwu_boot_decision_t
+startOrLeave(const fwu_boot_inputs_t *in, fwu_boot_action_t start, fwu_slot_t slot)
 {
   if (in->failedStarts >= FWU_BOOT_LOOP_LIMIT && in->externalPower)
   {

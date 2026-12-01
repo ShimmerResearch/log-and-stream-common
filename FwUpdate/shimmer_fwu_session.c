@@ -155,8 +155,8 @@ static fwu_result_code_t checkArrivedHeader(const fwu_image_header_t *hdr, uint3
     return FWU_REFUSED_BELOW_FLOOR;
   }
   if (!s.allowOlder && readRunningHeader(&running)
-      && compareVersion(hdr->verMajor, hdr->verMinor, hdr->verPatch, running.verMajor,
-             running.verMinor, running.verPatch)
+      && compareVersion(hdr->verMajor, hdr->verMinor, hdr->verPatch,
+             running.verMajor, running.verMinor, running.verPatch)
           < 0)
   {
     return FWU_REFUSED_OLDER;
@@ -521,8 +521,8 @@ void ShimFwu_sessionHealthy(void)
 
   ShimFwu_scan(plat->flash, &store, &rec);
   hs = ShimFwu_slotState(&rec, here);
-  if (rec.trialActive && rec.trialSlot == here && hs != NULL && readRunningHeader(&running)
-      && running.imageCrc32 == hs->crc)
+  if (rec.trialActive && rec.trialSlot == here && hs != NULL
+      && readRunningHeader(&running) && running.imageCrc32 == hs->crc)
   {
     append(FWU_REC_CONFIRM, here, 0U, hs->crc, hs->length);
   }
