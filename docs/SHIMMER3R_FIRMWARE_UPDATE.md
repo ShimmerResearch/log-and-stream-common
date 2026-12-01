@@ -42,7 +42,21 @@ is about 345 KB and the Debug build about 510 KB.
 
 A firmware running from slot B shares bank 2 with the status pages and infomem.
 Writing either stalls its code for the length of the write; a firmware in slot A
-never sees that.
+never sees that. In practice:
+
+- **A settings save** already runs with interrupts off (`InfoMem_update`), so
+  nothing else runs during it from either slot: slot B adds nothing.
+- **The update records** are a handful of 16-byte writes per update (download
+  start, install, confirm, result). From slot B each holds off interrupts for
+  one write. Updates are refused while logging or streaming, so no sample is
+  at stake.
+- **The download itself** goes into the other slot, in the other bank, so it
+  never stalls the running firmware.
+- **Compaction** of the records is done only by the boot stage, which runs
+  from bank 1.
+
+How long one record write holds off interrupts from slot B is to be measured
+on the bench.
 
 ## 3. Image header
 

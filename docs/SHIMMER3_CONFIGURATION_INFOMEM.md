@@ -154,8 +154,11 @@ The rest of bank 2, below infomem, belongs to the firmware update (DEV-699,
 Nothing in the update touches infomem: the firmware's update writes are limited
 to the slot it is not running from and the status pages, the boot stage writes
 only the status pages, and the release file does not cover it. A firmware
-update keeps the configuration and the calibration. A mass erase does not, so
-tools must not use one. A firmware running from slot B shares bank 2 with
+update keeps the configuration and the calibration. A mass erase wipes
+infomem and the update records, so a tool that uses one must write the
+configuration and calibration back afterwards, as Consensys's dock route does
+(it reads them before the flash and writes them back over the dock once the
+unit restarts). A firmware running from slot B shares bank 2 with
 infomem, so a settings save stalls its code for the length of the write, as it
 already turns interrupts off for it.
 
