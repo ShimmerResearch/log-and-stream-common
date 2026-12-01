@@ -90,7 +90,7 @@ something that "should work".
 | Zeros or unpowered noise on GSR / PPG / bridge / skin temp, with the IMU channels fine | The expansion-power bit is off, and no firmware rule derives it — [InfoMem](SHIMMER3_CONFIGURATION_INFOMEM.md) §10.7 |
 | ExG millivolts exactly 2x too large in 16-bit mode | The 16-bit word is bits 22:7 of the 24-bit conversion, so the denominator needs a factor of 2 — [streaming](SHIMMER3_STREAMING_DATA_FORMAT.md) §7.5 |
 | Shimmer3R ADC or battery millivolts 4x too small | The channel is 12-bit at 3.0 V; the div-by-four belongs to the MCU's own VBAT debug channel — [streaming](SHIMMER3_STREAMING_DATA_FORMAT.md) §7.2, [battery](SHIMMER3_BATTERY_AND_CHARGING.md) §1 |
-| Skin temperature does not stream although its bit is set | GSR wins the shared ADC input when the channel list is built — [InfoMem](SHIMMER3_CONFIGURATION_INFOMEM.md) §10.2 |
+| Skin temperature does not stream although its bit is set | GSR or ExG holds the shared ADC input, and the force-on yields to them — [InfoMem](SHIMMER3_CONFIGURATION_INFOMEM.md) §10.2 |
 | Uncalibrated magnetometer reads about 3x high, X and Y swapped, on a Shimmer3 | LSM303AH boards are clamped to mag range 0, whose default seed up to v1.01.009 carries the LSM303DLHC's ±8.1 Ga values; later firmware seeds and repairs it (DEV-995) — [calibration](SHIMMER3_CALIBRATION.md) §6.1 |
 | `GET_ALT_ACCEL_CALIBRATION` returns 21 zeros after a successful write | On Shimmer3 up to v1.01.009 those two blocks are write-only; later firmware answers them (DEV-996) — [calibration](SHIMMER3_CALIBRATION.md) §4.1 |
 | VBATT is not the last channel on a Shimmer3R | An SR48-6.0 uses the MCU ADCs, which are configured first — [streaming](SHIMMER3_STREAMING_DATA_FORMAT.md) §4.2 |
@@ -99,6 +99,7 @@ something that "should work".
 | A newer command gets no response at all | Older firmware ignores unknown opcodes rather than NACKing — [versioning](SHIMMER3_RELEASE_AND_VERSIONING.md) §6 |
 | `sdlog.cfg` edit reset unrelated settings | Parsing starts from a blank configuration; the file is authoritative — [SD card](SHIMMER3_SD_CARD_FORMAT.md) §5.2 |
 | A Shimmer3 file is missing a run of consecutive samples at roughly every block boundary | Older Shimmer3 firmware had one SD write buffer and dropped records while it waited for the card — [SD card](SHIMMER3_SD_CARD_FORMAT.md) §4.1 |
+| A Shimmer3R SD log loses one run of samples about 1 s in at 1024 Hz, often after files were deleted from the card over USB | The file opened after sampling had started, and a slow open overflowed the packet ring; a log that starts sensing now opens first (DEV-1098) — [SD card](SHIMMER3_SD_CARD_FORMAT.md) §4.3, §7.1 |
 | Records decode correctly at the start of a Shimmer3 file and drift into nonsense | Blocks are not 512 bytes, and a 9-byte sync offset leads each one when the trial has sync enabled — [SD card](SHIMMER3_SD_CARD_FORMAT.md) §2.1 |
 | Headless Shimmer3R build fails with `no file system for scheme: C` | `-import` needs backslashes — [build](SHIMMER3_BUILD_AND_PROGRAMMING.md) §5.1 |
 | Shimmer3 Release configuration will not build | Fixed: it now matches Debug apart from its `-O2` optimisation, and releases now ship from **Release** — [build](SHIMMER3_BUILD_AND_PROGRAMMING.md) §4.2 |

@@ -21,12 +21,18 @@ it, and the linker requirement that has broken it before.
 >   `shimmer3r-firmware` @ `b12f711` — `build-release-firmware.yml` and
 >   `promote-release.yml`, on their release-gate pull-request branches;
 >   `log-and-stream-common` @ `42c4d9f` — `Test/hil/`.
+> - **How `version.h` is produced (§1) and the Shimmer3R `.version`
+>   placement:** re-read at `log-and-stream-common` @ `e689112` —
+>   `scripts/increment_version.sh`; `shimmer3-firmware` @ `6db4fae` and
+>   `shimmer3r-firmware` @ `a1ca4cb9` — `build/version.txt`,
+>   `Shimmer_Driver/version.h`, `STM32U5A5VJTXQ_FLASH.ld`. The generator and
+>   the linker section were already so at the pins above.
 
 **Source references:**
 
 | Layer | File |
 |---|---|
-| Version numbers | platform `Shimmer_Driver/version.h` |
+| Version numbers | platform `build/version.txt`, generated into `Shimmer_Driver/version.h` by this repository's `scripts/increment_version.sh` |
 | Hardware and firmware identifiers | platform `Shimmer_Driver/shimmer_definitions.h` |
 | The linkable version record | `shimmer3r-firmware` `Core/Src/main.c` |
 | Where the version is reported | [SHIMMER3_BT_COMMUNICATION_PROTOCOL.md](SHIMMER3_BT_COMMUNICATION_PROTOCOL.md) |
@@ -36,13 +42,16 @@ it, and the linker requirement that has broken it before.
 
 ## 1. The version numbers
 
-`version.h`, one per platform repository:
+`version.h`, one per platform repository (Shimmer3 v1.01.013 shown):
 
 ```c
-#define FW_VERSION_MAJOR  1  //16-bit
-#define FW_VERSION_MINOR  1  //8-bit
-#define FW_VERSION_PATCH  12 //8-bit
-#define FW_VERSION_STRING "v1.01.012"
+/* Auto-generated version header */
+...
+/* MAJOR is 16-bit, MINOR and PATCH 8-bit, as in firmware_version_t below. */
+#define FW_VERSION_MAJOR  1
+#define FW_VERSION_MINOR  1
+#define FW_VERSION_PATCH  13
+#define FW_VERSION_STRING "v1.01.013"
 ```
 
 | Field | Width | Notes |
@@ -51,8 +60,12 @@ it, and the linker requirement that has broken it before.
 | `FW_VERSION_MINOR` | 8 bits | |
 | `FW_VERSION_PATCH` | 8 bits | Called "internal" in some interfaces |
 
-> **`FW_VERSION_STRING` is maintained by hand alongside the three numbers.** It
-> is not generated from them, so the two can disagree. Change all four together.
+> **`version.h` is generated, not edited.** `scripts/increment_version.sh` in
+> this repository, run from each platform, reads and bumps the platform's
+> `build/version.txt` (with `build/version_base.txt`) and rewrites the whole of
+> `Shimmer_Driver/version.h`, all four values together. The release workflow
+> runs it (§7). A hand edit to `version.h` is overwritten at the next bump, so
+> change the version through the script, never in the header.
 
 > **The string's zero-padding is part of the convention** — `v1.01.012`, not
 > `v1.1.12`. Host code that string-matches will break on an unpadded value.
@@ -246,7 +259,8 @@ traceable to a tag.
   places it (`.version : {} > FLASH`).
 - **The `.version` section's address.** Now read on both platforms and it is
   **not fixed**: Shimmer3 allocates `.version` into `FLASH` wherever the
-  linker puts it, and Shimmer3R uses `INSERT AFTER .text`. A tool must take
+  linker puts it, and Shimmer3R has an ordinary `.version` output section in
+  `FLASH`, after `.fini_array` (`STM32U5A5VJTXQ_FLASH.ld`). A tool must take
   the address from the `.map` file of the specific build, or search the image
   for the record; no constant offset exists to document. Shimmer3R builds with
   the boot stage (DEV-699) also carry the version in the image header, at

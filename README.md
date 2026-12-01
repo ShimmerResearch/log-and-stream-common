@@ -23,6 +23,7 @@ log_and_stream_globals.h     – Declares the global state (shimmerStatus, batte
 log_and_stream_externs.h     – External function declarations (implemented by platform)
 log_and_stream_includes.h    – Convenience header that includes all modules
 
+Audio/          – Shimmer3R audio recording files and the sound level
 Battery/        – Battery voltage monitoring
 Boards/         – Hardware revision detection and board-level helpers
 Button/         – Button debounce and event handling
@@ -31,6 +32,7 @@ Comms/          – Bluetooth UART and dock USART drivers
 Configuration/  – Device configuration (shimmer_config)
 CRC/            – CRC calculation utilities
 EEPROM/         – EEPROM read/write abstraction
+Events/         – Button and TTL input edges, and the event file beside each data file
 GSR/            – Galvanic skin response sensor support
 LEDs/           – LED state and blink management
 Platform/       – Platform abstraction API (platform_api.h / platform_api.c)
@@ -39,7 +41,7 @@ SDCard/         – SD card management, data files, config files, and file heade
 SDSync/         – SD card synchronisation over Bluetooth
 Sensing/        – Peripheral sensor start/stop and polling coordination
 TaskList/       – Cooperative task list for the main firmware loop
-Test/           – LED state and factory test helpers
+Test/           – LED state and factory test helpers; host/ host tests, hil/ the hardware-in-the-loop harness, conformance/ test vectors
 Util/           – General utility functions
 Extras/         – Python scripts and calibration tools
 scripts/        – Firmware version management scripts
@@ -72,21 +74,22 @@ must match, ahead of any host-side driver.
 "things that catch people out" table that maps a symptom to the document and
 section that explains it. Start there.
 
-Twenty documents cover the firmware in five groups:
+Twenty-three documents cover the firmware in five groups:
 
 | Group | Documents |
 |---|---|
 | **Start here** | Architecture overview; board revisions |
-| **Host integration** | Bluetooth protocol; dock protocol; streaming data format; SD card format; configuration (InfoMem); calibration; SD file transfer; timekeeping; SD sync |
+| **Host integration** | Bluetooth protocol; dock protocol; streaming data format; SD card format; event channel; Shimmer3R audio; configuration (InfoMem); calibration; SD file transfer; timekeeping; SD sync |
 | **Device behaviour** | LED feedback; battery and charging; power management; GSR range control |
 | **Hardware and production** | EEPROM memory map; Shimmer3R peripheral allocation; Shimmer3R factory test report |
-| **Development** | Build and programming; release and versioning |
+| **Development** | Build and programming; test procedure; release and versioning |
 
-Every one of the twenty carries a **Verified against** block naming the
-firmware revisions its claims were read from, and a
+All but two carry a **Verified against** block naming the firmware revisions
+their claims were read from; the event channel and Shimmer3R audio documents do
+not have one yet. Most also carry a
 **Still unverified / not found in code** section listing what could not be
-confirmed from the source. Treat the second as part of the content: it is
-where the open questions are recorded rather than guessed at.
+confirmed from the source. Treat it as part of the content: it is where the
+open questions are recorded rather than guessed at.
 
 ## Integration
 

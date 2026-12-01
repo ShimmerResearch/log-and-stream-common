@@ -20,7 +20,10 @@ firmware's only use of it is to phase its LEDs with the centre's (§7).
 >   `ShimSdSync_ledPhaseOffsetPtrGet` in `SDSync/shimmer_sd_sync.c` and
 >   `ShimLeds_getLedTime` in `LEDs/shimmer_leds.c`. §6.3 also postdates it;
 >   it was read from `ShimSdSync_startBtForSync`, each platform's
->   `ShimSdSync_init` call and its `BtStop()`.
+>   `ShimSdSync_init` call and its `BtStop()`. §6.2.1 was read at `e689112`:
+>   `ShimSens_startSdLog` in `Sensing/shimmer_sensing.c`, and
+>   `ShimSdSync_start`, `ShimSdSync_handleSyncTimerTriggerCenter` and
+>   `ShimSdSync_handleSyncTimerTriggerNode` in `SDSync/shimmer_sd_sync.c`.
 > - **Platform firmware:** `shimmer3-firmware` @ `2765ff4`;
 >   `shimmer3r-firmware` @ `a8f105e5`. §6.3's Shimmer3 side postdates `2765ff4`,
 >   whose `ShimSdSync_init` start callback is still `InitialiseBtAfterBoot`. It
@@ -34,6 +37,12 @@ firmware's only use of it is to phase its LEDs with the centre's (§7).
 >   and connect steps on Shimmer3 (DEV-1486) were read from the DEV-1486
 >   branches: `Shimmer_Driver/RN4X/RN4X.c` in `shimmer3-firmware`, and
 >   `ShimBt_dmaConversionDone` and `ShimBt_stopCommon` here.
+> - **Where a host reads the offset (§7) and single-touch start (§4.2):**
+>   `log-and-stream-common` @ `e689112` — `ShimSdDataFile_writeToBuff` in
+>   `SDCard/shimmer_sd_data_file.c`, `ShimSdHead_config2SdHead` in
+>   `SDCard/shimmer_sd_header.c`, `IS_SUPPORTED_SINGLE_TOUCH` in
+>   `log_and_stream_definitions.h`, `ShimSdSync_nodeR10`. Only those claims
+>   were checked at this revision; both were already so at `f3cf73e`.
 
 > **How to read this document.** **S3** = Shimmer3 (MSP430); **S3R** =
 > Shimmer3R (STM32U5). LogAndStream only. All times are in 32768 Hz ticks
@@ -200,11 +209,15 @@ else                                    { flag = 1; diff = centre - local; }
 
 **Flag 0 means the node is ahead of the centre; flag 1 means behind.**
 
-> **The centre's `sensing` flag in byte 1 is what makes single-touch start
-> work.** A node with `singleTouchStart` set, not currently sensing, that
-> receives a packet whose flag byte is set, calls
-> `ShimTask_setStartLoggingIfNotAlready`. So starting the centre starts every
-> node it reaches. This is inside `#if IS_SUPPORTED_SINGLE_TOUCH`.
+> **The centre's `sensing` flag in byte 1 was meant for single-touch start, and
+> no build acts on it.** The node-side handler — a node with
+> `singleTouchStart` set, not sensing, that receives a set flag byte calls
+> `ShimTask_setStartLoggingIfNotAlready` — is inside
+> `#if IS_SUPPORTED_SINGLE_TOUCH`, and `log_and_stream_definitions.h` defines
+> that as 0 on both platforms. Starting the centre does not start the nodes.
+> The centre still sends the byte, and the configuration correction clears
+> `singleTouchStart` ([CONFIGURATION_INFOMEM](SHIMMER3_CONFIGURATION_INFOMEM.md)
+> §8.3).
 
 ### 4.3 The first result is discarded
 
@@ -335,6 +348,44 @@ below the limit, so a node in active conversation keeps its window open.
 
 `rcNodeReboot` bounds how long a node waits before restarting its radio.
 
+### 6.2.1 When each unit's radio comes on
+
+Every unit counts its sync cycle from the moment it starts logging, not from a
+time it shares with the others. `ShimSens_startSdLog()`
+(`Sensing/shimmer_sensing.c`) calls `ShimSdSync_start()`, and that zeroes
+`syncCnt` (`ShimSdSync_resetSyncVariablesDuringSyncStart()`). When a log starts
+on leaving the dock, the cycle starts at the undock. From there:
+
+| Unit | Radio on |
+|---|---|
+| Centre | At `syncCnt` = 1 of every cycle, for the whole log. It then works through the node table from `SYNC_BOOT` (§6.1) |
+| Node, before it has synced | At `syncCnt` = `SYNC_CD`, for `SYNC_WINDOW_N` seconds at a time, with `SYNC_CD` off between windows (the restarts at `SYNC_CD * (n + 1) + SYNC_WINDOW_N * n`). It is listening almost all the time |
+| Node that has synced | Off, then on again about one cycle after the centre last reached it (below) |
+
+**A node is re-timed from each sync.** Its first result is discarded (§4.3),
+and it listens again at once. After the next, it turns its radio off and moves
+`syncCnt` to `SYNC_CD * rcNodeReboot + SYNC_WINDOW_N * (SYNC_NEXT2MATCH - 1)`.
+Its next cycle therefore starts `estLen3` minus that after the sync, and its
+radio comes on `SYNC_CD` later. With a 200 s cycle (`rcNodeReboot` 4, so
+`syncCnt` 58), that is 144 s after the sync. The node expects the centre about
+one cycle after it was last reached, and opens its window early in case the
+centre's pass takes longer.
+
+What this does:
+
+- **Radios start at different times.** In the first cycle each node's radio
+  comes on `SYNC_CD` after its own log start. A group undocked one after
+  another lights the blue indication (LED_FEEDBACK §3.4) on a different second
+  on each unit. From a node's first sync on, its radio follows the time the
+  centre reached it, which differs from node to node by the centre's order
+  through the table.
+- **The time between one node's offsets varies around `estLen3`.** It depends
+  on when in each pass the centre reaches that node, and whether the node is
+  between two windows then. On the bench (Nov 2026) the group was six units,
+  four Shimmer3s lifted out by hand and two Shimmer3Rs undocked together, with
+  a 200 s cycle. The time between one node's offsets ranged from 2.5 to 4.6 min.
+  In a 30 min log three nodes had nine offsets and one had eight.
+
 ### 6.3 Starting and stopping the radio
 
 Where the schedule runs differs:
@@ -385,8 +436,14 @@ The radio is not handled the same way in both directions:
 
 ## 7. What a host must do
 
-1. Read each node's 9-byte offset (§5) — over Bluetooth, or from the
-   `SDH_RTC_DIFF` field in the file header on Shimmer3.
+1. Read each node's 9-byte offset (§5) from its SD data file. While the trial
+   has sync enabled, the firmware writes the node's current offset at the
+   start of every block, before its first record, and then resets it to all
+   `0xFF` until the next sync round publishes a new one
+   ([SD_CARD_FORMAT](SHIMMER3_SD_CARD_FORMAT.md) §2.1). An all-`0xFF` head
+   means no new offset since the previous block. No Bluetooth command returns
+   the offset, and the header's `SDH_RTC_DIFF` bytes hold the real-world-clock
+   offset ([TIMEKEEPING](SHIMMER3_TIMEKEEPING.md)), not the sync offset.
 2. Convert: `offsetTicks = magnitude`, negated when the sign flag is 0
    (node ahead).
 3. Add the offset to that node's timestamps to place them on the centre's

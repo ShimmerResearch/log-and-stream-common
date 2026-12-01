@@ -49,6 +49,7 @@
 
 #include "log_and_stream_externs.h"
 #include "log_and_stream_includes.h"
+#include "shimmer_channel_rules.h"
 #include "shimmer_definitions.h"
 
 #if defined(SHIMMER3R)
@@ -197,7 +198,7 @@ void ShimConfig_setDefaultConfig(void)
   storedConfig.altMagRange = LIS3MDL_4_GAUSS;
   ShimConfig_configByteAltMagRateSet(LIS3MDL_UHP_80Hz);
   /* LSM6DSV Gyro +/-500 degrees per second */
-  ShimConfig_gyroRangeSet(LSM6DSV_500dps);
+  ShimConfig_gyroRangeSet(GYRO_RANGE_CFG_500DPS);
   storedConfig.lnAccelRange = LSM6DSV_2g;
   ShimConfig_configBytePressureOversamplingRatioSet(BMP3_NO_OVERSAMPLING);
 #endif
@@ -323,7 +324,7 @@ void ShimConfig_gyroRangeSet(uint8_t value)
 #if defined(SHIMMER3)
   value = (value <= MPU9X50_GYRO_2000DPS) ? value : MPU9X50_GYRO_500DPS;
 #elif defined(SHIMMER3R)
-  value = (value <= (LSM6DSV_2000dps + 1)) ? value : LSM6DSV_500dps;
+  value = (value <= GYRO_RANGE_CFG_4000DPS) ? value : GYRO_RANGE_CFG_500DPS;
 #endif
   storedConfig.gyroRangeLsb = value & 0x03;
 #if defined(SHIMMER3R)
@@ -811,74 +812,9 @@ uint8_t ShimConfig_checkAndCorrectConfig(void)
   uint8_t i = 0;
   uint8_t buttonLogMode, userButtonEnable, audioMode;
 
-  if (storedConfig.chEnGsr
-#if defined(SHIMMER3)
-      && storedConfig.chEnIntADC1)
-#elif defined(SHIMMER3R)
-      && storedConfig.chEnIntADC3)
-#endif
-  {
-#if defined(SHIMMER3)
-    //they are sharing Shimmer3 adc1, so ban intch1 when gsr is on
-    storedConfig.chEnIntADC1 = 0;
-#elif defined(SHIMMER3R)
-    storedConfig.chEnIntADC3 = 0;
-#endif
-    settingCorrected = 1;
-  }
-  if (storedConfig.chEnBridgeAmp
-#if defined(SHIMMER3)
-      && (storedConfig.chEnIntADC13 || storedConfig.chEnIntADC14))
-#elif defined(SHIMMER3R)
-      && (storedConfig.chEnIntADC1 || storedConfig.chEnIntADC2))
-#endif
-  {
-#if defined(SHIMMER3)
-    //they are sharing adc13 and adc14
-    storedConfig.chEnIntADC13 = 0;
-    storedConfig.chEnIntADC14 = 0;
-#elif defined(SHIMMER3R)
-    storedConfig.chEnIntADC1 = 0;
-    storedConfig.chEnIntADC2 = 0;
-#endif
-    settingCorrected = 1;
-  }
-  if (storedConfig.chEnExg1_24Bit && storedConfig.chEnExg1_16Bit)
-  {
-    storedConfig.chEnExg1_16Bit = 0;
-    settingCorrected = 1;
-  }
-  if (storedConfig.chEnExg2_24Bit && storedConfig.chEnExg2_16Bit)
-  {
-    storedConfig.chEnExg2_16Bit = 0;
-    settingCorrected = 1;
-  }
-  if ((storedConfig.chEnExg1_24Bit || storedConfig.chEnExg2_24Bit
-          || storedConfig.chEnExg1_16Bit || storedConfig.chEnExg2_16Bit)
-#if defined(SHIMMER3)
-      && (storedConfig.chEnIntADC1 || storedConfig.chEnIntADC14))
-#elif defined(SHIMMER3R)
-      && (storedConfig.chEnIntADC3 || storedConfig.chEnIntADC2))
-#endif
-  {
-#if defined(SHIMMER3)
-    storedConfig.chEnIntADC1 = 0;
-    storedConfig.chEnIntADC14 = 0;
-#elif defined(SHIMMER3R)
-    storedConfig.chEnIntADC3 = 0;
-    storedConfig.chEnIntADC2 = 0;
-#endif
-    settingCorrected = 1;
-  }
-
-  if (storedConfig.chEnSkinTemp || storedConfig.chEnResAmp)
-  {
-#if defined(SHIMMER3)
-    storedConfig.chEnIntADC1 = 1;
-#elif defined(SHIMMER3R)
-    storedConfig.chEnIntADC3 = 1;
-#endif
-  }
+  /* Channels that share an input, and the one channel forced on
+   * (docs/SHIMMER3_CONFIGURATION_INFOMEM.md 10.1-10.2) */
+  settingCorrected |= ShimChannelRules_correct(&storedConfig);
 
   if (storedConfig.gsrRange > 4)
   { //never larger than 4

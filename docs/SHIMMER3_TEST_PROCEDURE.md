@@ -208,10 +208,11 @@ What the suites cover today:
 | `test_leds` | `LEDs/shimmer_leds.c` | ×2 | The lower LED's priority order (button, host override, SD-card error, battery or charging), drawn through a recording LED driver; the SD-card error shown only out of the dock and off USB |
 | `test_util` | `Util/shimmer_util.c` | ×1 | SD directory naming, config-file 64-bit values, config-file sample rate round trip (every divider), BT response lengths, MAC byte order |
 | `test_sd_cfg_file` | `SDCard/shimmer_sd_cfg_file.c` | ×2 | `sdlog.cfg` written and read back through a fake card: the alternative accel and mag enables survive the round trip; the older `accel_mpu`/`mag_mpu` names still load on Shimmer3 and are ignored on Shimmer3R; range and rate keys are not taken for enables (DEV-1326) |
+| `test_channel_rules` | `Configuration/shimmer_channel_rules.c` | ×2 | The sensor-enable rules of the correction pass, at every combination of the eleven bits they read: no shared input left with two owners, the skin-temperature force-on yields to GSR and ExG, the return value says exactly whether a bit changed, and one pass settles (DEV-997) |
 | `test_rtc` | `RTC/shimmer_rtc.c` | ×2 | Every day from 2000 to 2099 round-trips; leap years; date validation |
 | `test_battery` | `Battery/shimmer_battery.c` | ×2 | Charge-band hysteresis, charger states, LED colours, low-battery auto-stop |
 | `test_boards` | `Boards/shimmer_boards.c` | ×2 | Every revision gate, across 25 board revisions |
-| `test_calibration` | `Calibration/shimmer_calibration.c` | ×2 | The length and offset bounds on the calibration dump: Bluetooth chunk reads and writes, record copies against the caller's slot, the dump's declared end and the RAM end, the SD calibration file's size, and a card that stops answering |
+| `test_calibration` | `Calibration/shimmer_calibration.c` | ×2 | The length and offset bounds on the calibration dump: Bluetooth chunk reads and writes, record copies against the caller's slot, the dump's declared end and the RAM end, the SD calibration file's size, and a card that stops answering; the Shimmer3R gyro seed at every configuration range code, keyed on 0-5 rather than the chip's 0x0C for 4000 dps (DEV-999) |
 | `test_cat24c16` | `EEPROM/cat24c16.c` | ×1 | The CAT24C16 driver against a fake part that NACKs during its 5 ms write cycle: page and block splitting, that every write returns with the part idle, the bounds, a failed read reading as `0xFF`; and the factory self-test under injected faults, which must put bytes 16-143 back whatever fails (DEV-1494, DEV-1495) |
 | `test_platform_seam` | `Platform/platform_api.c`, `Boards/shimmer_boards.c` | ×2 | A platform's override of a weak hook beats the default even when the default links first; `log_and_stream_globals.h` declares its globals rather than defining them |
 
@@ -661,7 +662,7 @@ and a bench unit is the only place the whole chain runs:
 | 5.4.4c | Configure each supported sampling rate with `samplingRate.py`, then stream at each | The divider reads back as written. The rate measured from the packet timestamps is `32768 / samplingRateTicks`, or on Shimmer3R with an odd `samplingRateTicks` `32768 / (2 × floor(samplingRateTicks / 2))`, one tick fast by design ([streaming](SHIMMER3_STREAMING_DATA_FORMAT.md) §2.1). Shimmer3 v1.01.006 and earlier re-arm from the counter, so their measured rate reads slightly low under load; record it rather than fail on it. `samplingRate.py` only sets and reads the divider and prints the configured rate, so it cannot show the measured one |
 | 5.4.4d | GSR boards with reversed control pins (SR48-4-1) | The reversal flag applied — values not out by a large constant factor ([GSR](SHIMMER3_GSR_AUTORANGE.md) §2) |
 | 5.4.4e | Set an illegal channel combination | Silently corrected, and corrected the same way the InfoMem document says ([InfoMem](SHIMMER3_CONFIGURATION_INFOMEM.md) §10) |
-| 5.4.4f | Enable skin temperature alongside GSR | GSR wins the shared ADC input — documented, and the config read-back should show it (§10.2) |
+| 5.4.4f | Enable skin temperature alongside GSR | GSR wins the shared ADC input, and the config read-back shows it: `chEnGsr` set, the internal ADC channel clear, `chEnSkinTemp` still set (§10.2, DEV-997). Firmware before DEV-997 reads back the ADC channel set, and on Shimmer3 also streams it |
 | 5.4.4g | Clear the expansion-power bit with GSR/PPG enabled | Those channels read as unpowered noise. No firmware rule derives this bit — confirm the behaviour rather than expecting a correction (§10.7) |
 
 **Existing scripts, worth using rather than rewriting**, all under
@@ -1017,7 +1018,7 @@ steps are all by hand.
 |---|---|---|---|
 | 5.12.1 | Write byte 232 values of every kind, with `userButtonEnable` on and off, and read them back | Kept or corrected as §8.3 says; `userButtonEnable` held at the mode's equivalent; `singleTouchStart` cleared | `release.evt_config` |
 | 5.12.2 | Log with an input recorded (`0x24`, `0x20`, `0x05`) and nobody touching anything | SD header byte 225 is byte 232; an event file at the data file's path under `events/`, paired with it, opening and closing with it, a heartbeat at least every two minutes, no edges. With nothing recorded, no event file | Shimmer3R: the matrix's `events_*` rows. Shimmer3: by hand |
-| 5.12.3 | `0x11`: undock, then send `START_LOGGING` | Nothing logs; the command is NACKed (ACKed before DEV-1431) | Shimmer3R: `release.evt_log_triggers`. Shimmer3: by hand |
+| 5.12.3 | `0x11`: undock, then send `START_LOGGING` | Nothing logs; the command is ACKed (NACKed only in a build with `LOG_START_REFUSAL_NACK` set) | Shimmer3R: `release.evt_log_triggers`. Shimmer3: by hand |
 | 5.12.4 | `0x09` and `0x01`: undock | `0x09` starts a log; `0x01` does not, but `START_LOGGING` does | As 5.12.3 |
 | 5.12.5 | Delete only `data/` from a card (as Consensys' Clear SD does), then log | The new session is numbered past the event file still on the card | Shimmer3R: `release.evt_session_number`. Shimmer3: by hand |
 | 5.12.6 | Over Bluetooth, set `0x24` with a one-byte `SET_INFOMEM`, opt in, opt out, reconnect | The initial state as one frame at sequence 0; the status agrees and the TTL input is armed; nothing more while nothing is connected; the opt-out disarms it; a new connection starts opted out | `release.evt_bt_stream` |
@@ -1197,6 +1198,7 @@ case earns a permanent place here.
 | SD error on USB | A Shimmer3R on USB-C, out of the dock and with no card, flashed the SD-card error instead of its charging colour: the error was gated on the dock alone | `test_leds` |
 | DEV-1494, DEV-1495 | A factory EEPROM self-test that failed part-way left test data in daughter-card bytes 0-127, which a host may have stored data in | `test_cat24c16` |
 | DEV-1326 | A Shimmer3 reading back its own `sdlog.cfg` turned the alternative accel and mag off: the file says `accel_alt`/`mag_alt`, and the Shimmer3 parser read only `accel_mpu`/`mag_mpu`. Seen on a unit on 20 Nov 2026 | `test_sd_cfg_file` |
+| DEV-997 | Skin temperature's force-on undid the GSR and ExG exclusions: both bits stored, a correction reported on every pass, and on Shimmer3 GSR and `INTERNAL_ADC_1` packed together with the GSR input never converted | `test_channel_rules` — plus 5.4.4f |
 
 **When a fault escapes, add its case here and a test for it in the same PR.** A
 regression list that only grows by hand stops growing.
@@ -1381,7 +1383,8 @@ A `waiver` is the issue key under which someone accepted a failure or a gap, and
 the issue is where the reason is kept.
 
 An automated report also has `run`: the markers, the programs found running that
-distort Bluetooth figures, the image's hash, and `run.hardware`. That last names
+distort Bluetooth figures (`interference`), how the run held the bench
+(`bench_lock`, §10.4), the image's hash, and `run.hardware`. That last names
 the hardware the session used, so a figure can be traced to what gave it and
 reports from different benches told apart:
 
@@ -1437,8 +1440,30 @@ A test the bench cannot run is reported `not_covered` rather than passed, so
 the gate knows another bench must supply it. A known failure blocks the
 release like any other (§10.2, rule 3) unless it is accepted:
 `run_rc.py <tag> --waive <item>=<issue>` writes the issue key into that item's
-result, as a sign-off's waiver does (§10.1). Setup and layout are in
+result, as a sign-off's waiver does (§10.1). `--waive <item>@<unit>=<issue>`
+accepts it on that unit only, and the item counts as waived only when every
+unit that did not pass it is named under one issue. Use that for a known fault
+of one radio or board, so the waiver can't also hide a regression on another
+unit. Each result lists every unit's status under `units`. A waiver decided
+after the run goes in with `hil_report.py waive <report> --waive
+<item>[@<unit>]=<issue>`, under the same rules. It records who added the waiver
+and when under `run.waived_after_run`, and keeps the original report beside it. Setup and layout are in
 `Test/hil/README.md`.
+
+**One run on a bench PC at a time** (DEV-1603). In November 2026 two runs on
+one bench opened the same COM port, and both reports were invalid: each
+recorded the other's interference as firmware faults. So a run holds the PC's
+bench lock, `%PROGRAMDATA%\shimmer-hil\bench.lock` (`Test/hil/rig/lock.py`):
+- **Whole runs.** `run_rc.py` takes the lock before it downloads or flashes,
+  and holds it to the end. pytest takes it once an item will run on the bench,
+  or inherits it from `run_rc.py`.
+- **Both harnesses.** The Verisense harness in verisense-firmware takes the same
+  file, so neither product's run can share the PC's Bluetooth adapter, hub or
+  ports with the other's.
+- **Held ports.** A run also refuses to start when another program holds a port
+  it will open: a Shimmer3R's USB port, or the Base6's multiplexer or dock UART.
+- **Evidence.** A run that did not hold the lock writes no report. The report
+  records how the lock was held under `run.bench_lock`.
 
 **Every Shimmer3R starts the run from one configuration** (DEV-1463). The smoke
 and soak tests set only what they measure, the sensors and the sampling rate,
@@ -1465,6 +1490,9 @@ the button on, no auto-stop, and bytes 232 and 233 at 0.
 - **A read-back that differs stops the run.** The calibration the firmware
   recomputes for the configured ranges, and `flagWriteCfgToSd`, are allowed
   to differ.
+- **A unit the run cannot reach fails its own items only.** That means its dock
+  doesn't answer, or its port or drive is gone or never came. The other units
+  run, and the reason heads each of the unit's items in the report.
 - **The unit is reset only if its own configuration had SD sync or
   `bluetoothDisable` set**, the one setting the firmware reads at boot.
 - **The unit's own InfoMem goes back at the end of the run.**
@@ -1532,7 +1560,7 @@ The **smoke** tier, Shimmer3R over USB-C:
 | `smoke.sd_log` | Undock, log 15 s by Bluetooth command, re-dock; the new session's header matches the inquiry, and the records have no lost samples |
 | `smoke.sd_start_midstream` | Undocked, six 2 s SD logs started and stopped inside one 256 Hz stream, link CRC on, each started with `START_LOGGING` alone, as hosts start a log on a live stream. The clock is set before the stream, never during it: no host software sends `SET_RWC` mid-stream. The stream's stamps must never step back or sideways: no stamp at or behind the one before, no move of the sampling grid, no lost or duplicate samples, jitter within a quarter period. Each problem is reported with the cycle it followed. A status query must show logging, and the card must hold one new session per cycle. The same session with `SET_RWC` before every other start is `smoke.sd_clock_set_midstream` |
 | `smoke.sd_clock_set_midstream` | `smoke.sd_start_midstream` with `SET_RWC` before every other start, as the reference host once did before every log start; the plain cycles stay in as the control. The last of those asks for the host's time plus 3 s. The stream's stamps must never step back or sideways: no stamp at or behind the one before, no move of the sampling grid, no lost or duplicate samples, jitter within a quarter period. Each problem is reported with the cycle it followed, and with how many clock-set and plain starts disturbed the stream. Once the stream has stopped, the clock must read the host's time plus 3 s within 0.25 s: a set made while sensing takes effect at the stop (DEV-1539). The clock is then set to the host's time and must read it. A status query must show logging, and the card must hold one new session per cycle |
-| `smoke.sd_clock_set_midlog` | Undocked, the clock set to the host's time, then a 10 s SD log by Bluetooth command with a `SET_RWC` 5 s in, asking for the host's time plus 3 s: a host connecting to a unit that is already logging, and setting its clock. While the log runs, `GET_RWC` must still read the host's time within 0.25 s; after the stop, the host's time plus 3 s; then the clock is put back. Re-docked, the new session's records must sit on one grid, with no lost or duplicate samples, jitter within a quarter period, and span the log's 10 s, not 13 (DEV-1539) |
+| `smoke.sd_clock_set_midlog` | Undocked, the clock set to the host's time, then a 10 s SD log by Bluetooth command with a `SET_RWC` 5 s in, asking for the host's time plus 3 s: a host connecting to a unit that is already logging, and setting its clock. While the log runs, `GET_RWC` must still read the host's time within 0.25 s; after the stop, the host's time plus 3 s; then the clock is put back. Re-docked, the new session's records must sit on one grid, with no lost or duplicate samples, jitter within a quarter period, and no step the size of the 3 s set (DEV-1539). Their last record, placed by its stamp against the host's clock (set just before the log), must come within 0.75 s of the `STOP_LOGGING` ACK. The start is reported, not judged: before its first sample the unit makes the session folder and opens the file, and that takes longer the more sessions the trial folder already holds, about 0.2 s with none and 0.9 s with 780 |
 | `smoke.sd_inquiry_midlog` | §5.6.7, the DEV-1363 regression case (§7), and the one smoke item on the required list. 1024 Hz with every sensor the board has fitted; undocked, `START_LOGGING`, then `INQUIRY` every 0.25 s for 60 s, then stop and re-dock. The new session must have no lost or duplicate samples, jitter within a quarter period, and its whole 60 s; every inquiry must report the layout the log started with. A gap of `TIMEOUT_100_MS / divider + 2` samples (104 at 1024 Hz, a 3,360-tick step) is named as the packet ring's fail-safe. The note says how many inquiries went out. A clean log after fewer than 120 is `not_covered`: v1.01.024 lost samples on about one inquiry in 17, so fewer could miss it by luck. InfoMem is saved to disk and put back |
 | `smoke.bt_throughput` | §5.5 against this unit's baseline (below): the data-rate test's bytes per second, with no counter gaps and its stop obeyed and ACKed; then samples delivered per second of a 1024 Hz stream with LN accel, gyro, mag, WR accel and VBatt. Lost samples are the figure, not a defect, but every byte must frame, no stamp may repeat or step back, and none may be more than a quarter period off its slot. First, the IF820 must report the version that the unit's `radio` in `rig.toml` names, and the test build too when `radio` names one, because `radio` picks the baseline. A test build reported but not named, or named but not reported, goes into the note (`Test/hil/README.md`, Throughput baselines) |
 | `smoke.ble_throughput` | As `smoke.bt_throughput`, over BLE (the IF820's CYSPP service, data as notifications), against this unit's BLE baseline. `not_covered` when the unit's EEPROM has BLE off (`bleEnabled`, EEPROM memory map §4.2) |
@@ -1573,7 +1601,7 @@ raised, since the fleet items judge the firmware's clock handling themselves.
 | `fleet.bt_stream` | At 51.2 Hz, set by the test, with the unit's own channels: no lost or duplicate samples over 10 s |
 | `fleet.bt_throughput` | As `smoke.bt_throughput`, per radio. The 1024 Hz load outruns every one of them, so the stream figure is what the link delivers when saturated |
 | `fleet.ble_throughput` | As `fleet.bt_throughput`, over BLE (the RN4678's transparent UART service), on the units with an RN4678. `not_covered` on an RN41 or RN42, or when the EEPROM has BLE off |
-| `fleet.sd_start_midstream` | `smoke.sd_clock_set_midstream`'s commands at 51.2 Hz. A Shimmer3's stamps do not step on a clock set, so they stay in here. A Shimmer3 starts logging only undocked, and a Base6 cannot undock one slot, so the log starts are refused: NACKed by firmware with DEV-1431 ([BT protocol §6.1](SHIMMER3_BT_COMMUNICATION_PROTOCOL.md#61-the-six-startstop-commands)), ACKed and ignored before it. Each command must get one reply, an ACK or, for a log start only, a NACK. The clock sets still arrive mid-stream, so the stream is judged the same way, and the clock is checked after the stop as `smoke.sd_clock_set_midstream` checks it, which is how this item sees the set wait for the stop. A disturbed stream or a wrong clock fails; a clean one is `not_covered`, because no log started, and says how many starts were NACKed |
+| `fleet.sd_start_midstream` | `smoke.sd_clock_set_midstream`'s commands at 51.2 Hz. A Shimmer3's stamps do not step on a clock set, so they stay in here. A Shimmer3 starts logging only undocked, and a Base6 cannot undock one slot, so the log starts are refused: ACKed and ignored, or NACKed by a build with `LOG_START_REFUSAL_NACK` set ([BT protocol §6.1](SHIMMER3_BT_COMMUNICATION_PROTOCOL.md#61-the-six-startstop-commands)). Each command must get one reply, an ACK or, for a log start only, a NACK. The clock sets still arrive mid-stream, so the stream is judged the same way, and the clock is checked after the stop as `smoke.sd_clock_set_midstream` checks it, which is how this item sees the set wait for the stop. A disturbed stream or a wrong clock fails; a clean one is `not_covered`, because no log started, and says how many starts were NACKed |
 | `fleet.reads_midstream` | A minute at 256 Hz, LN accel only, 1-byte CRC, set by the test and put back, with a battery read every 0.5 s and a status read between them, about 115 of each. Every read is answered, no sample is lost and every packet frames. A gap is attributed to the reply beside it, if any. Firmware up to v1.01.011 lost one sample at about 5% of these replies on an RN4678 v1.00.5 ([BT protocol §6.3](SHIMMER3_BT_COMMUNICATION_PROTOCOL.md#63-interleaving)) |
 | `fleet.ble_reads_midstream` | `fleet.reads_midstream` over BLE, on the units with an RN4678, after the settling wait `fleet.ble_throughput` uses. Every RN4678 takes the grouped write path over BLE, so this covers v1.23 too; firmware up to v1.01.011 lost a sample at about two replies in three. `not_covered` on an RN41 or RN42, or when the EEPROM has BLE off |
 
@@ -1733,7 +1761,9 @@ logs. Each row is its own item, `release.<row>`:
 Two observations are kept as their own items so they do not fail every row
 they touch: `release.sd_log_start` (samples lost in the first second of a log)
 and `release.stop_ack` (a stream stop that goes unACKed, or leaves the link
-silent until a reconnect).
+silent until a reconnect). Each of their notes starts with the unit and the
+row, for example `s3r-7a62: audio_fp_1024hz_both: 79 samples lost in the first
+1 s`, because one item gathers them from every unit.
 
 On **Shimmer3** the matrix is `Test/hil/matrix/s3_release.toml`, 13 rows run on
 each Base6 unit, one per shipped radio. `run_rc.py --tier release` picks it for
@@ -1778,6 +1808,19 @@ four ways:
   `rig.toml` says a row does not fit, that row is `not_covered` on that unit,
   with the figures. The MCU has a ceiling of its own, about 950 Hz with 13
   channels (DEV-1308), so the 1024 Hz rows carry only the LN accel.
+- **Loss the radio refused is reported, not failed.** After each stream the
+  row reads `GET_BT_TX_COUNTERS_COMMAND` (BT_COMMUNICATION_PROTOCOL §7.12),
+  which counts every data packet the firmware refused, and why. An RN4678
+  module can hold RTS, its flow-control line, for 0.25–0.8 s, several
+  kilobytes at these rates. The firmware refuses samples meanwhile, and no MCU
+  queue can hold that much.
+  - **When it passes:** every sample the stream lost was refused while the
+    module held RTS, nothing was refused for any other reason, and every packet
+    the firmware queued arrived. The loss is then the radio's, the note says
+    how many samples and the longest hold, and the loss does not fail the row.
+  - **Anything else still fails:** a refusal for a full queue or a held reply,
+    a packet queued and never received, or more lost than the radio refused.
+  - **Older firmware:** without the counters, every loss fails as before.
 
 The checks after the stream are the Shimmer3R tier's:
 
@@ -1809,13 +1852,16 @@ leave no event file. Four items of their own are in
 |---|---|---|
 | `release.evt_config` | Both | 19 values of byte 232, each written with `singleTouchStart` set: kept, reserved, invalid and legacy, with `userButtonEnable` on and off. Each must read back as §8.3 keeps it, `userButtonEnable` held at the mode's equivalent and `singleTouchStart` cleared. Shimmer3R writes the whole image over the USB dock; Shimmer3 writes one byte at a time over Bluetooth, as §8.3 tells a host to. SR48-6-0's rules apply on that board |
 | `release.evt_bt_stream` | Both | `0x24` written with a one-byte `SET_INFOMEM`, then BT protocol §7.15: the opt-out probe is ACKed and brings nothing; the opt-in brings the initial state as one CRC-checked frame at sequence 0; the status shows the stream on, the TTL input armed and nothing lost; nothing more arrives in 10 s; the opt-out disarms; a second opt-in starts at sequence 0 again; a new connection starts opted out. The initial state must show the input low on Shimmer3R. In a Base6 the input is the dock's pin 10, so there its level is noted, and an edge fails with that named |
-| `release.evt_log_triggers` | Shimmer3R | Undocked by the hub port: `0x11` NACKs `START_LOGGING` and puts no session on the card; `0x09` starts a log on the undock; `0x01` does not, and `START_LOGGING` then does |
+| `release.evt_log_triggers` | Shimmer3R | Undocked by the hub port: `0x11` ACKs `START_LOGGING` (NACKs it in a build with `LOG_START_REFUSAL_NACK` set) and puts no session on the card; `0x09` starts a log on the undock; `0x01` does not, and `START_LOGGING` then does |
 | `release.evt_session_number` | Shimmer3R | A short log with presses recorded, its `data/` session folder deleted over USB, then another: the second must be numbered past the first, whose event folder is still there |
 
-Run release-tier rows with STM32CubeIDE and Consensys closed. The suite warns
-when they are open. On USB arrival the IDE pages every Bluetooth COM port,
+Run release-tier rows with STM32CubeIDE, Consensys and Phone Link closed. The
+suite warns when they, or the Phone Service, are running, and lists them under
+`run.interference`. On USB arrival the IDE pages every Bluetooth COM port,
 which holds classic throughput near 20 KB/s for most of a minute, below what
-the high-rate rows need.
+the high-rate rows need. Phone Link and the Phone Service use the PC's one
+Bluetooth adapter to reach a phone, and this bench's Bluetooth figures moved
+while they ran (November 2026).
 
 The **soak** tier is the §5.11 soak, made repeatable: what shows only over
 time or repetition. It runs unattended, with durations scaled by
@@ -1828,9 +1874,9 @@ compared, and each item still fails if anything happened.
 | Item | Checks |
 |---|---|
 | `soak.long_log` | Shimmer3R, undocked, logging at 256 Hz for 75 min × scale. Every Shimmer3R logs at the same time: each is configured and undocked, the logs are started over Bluetooth one unit at a time, and after one wait each is stopped, re-docked and has its InfoMem put back. Each unit is still judged on its own. The session's files are checked as one recording, and each file must join the next at exactly one sample period across the hourly rollover |
-| `soak.long_log` (Shimmer3, `--attended`) | The same log on every Base6 Shimmer3 at once: 256 Hz, low-noise accel, gyro, mag and VBatt, 75 min × scale. The Base6 cannot undock a slot, so the operator takes every unit out with one spoken request and puts them back with another. Each unit is configured over the dock with the button and single touch off, so leaving the dock starts its log (CONFIGURATION_INFOMEM §8.1-§8.3), and with no auto-stop. Bluetooth confirms each log is running and stops it after the wait. Each card is read through the Base6's card reader, and the session found by name: every unit logs into one new trial folder, `HIL_longlog_<config time>`, because a Shimmer3 without its clock set dates its files 1981. The session is copied off the card and checked as the Shimmer3R's is. A Shimmer3 file does not list its channels, so the record layout comes from the header's sensor bitmaps, and the header must also show the log's rate and sensors and span the whole wait. Units are found by MAC wherever they were put back, and the operator is asked to move any not in its own slot. A move is an undock, and the log's configuration is still in the unit, so it may write a short session of its own. The log's session is then the lowest-numbered new one, and the rest are noted, not judged. Two new sessions on a unit that was not asked to move still fail |
+| `soak.long_log` (Shimmer3, `--attended`) | The same log on every Base6 Shimmer3 at once: 256 Hz, low-noise accel, gyro, mag and VBatt, 75 min × scale. The Base6 cannot undock a slot, so the operator takes every unit out with one spoken request and puts them back with another. Each unit is configured over the dock with the button and single touch off, so leaving the dock starts its log (CONFIGURATION_INFOMEM §8.1-§8.3), and with no auto-stop. Bluetooth confirms each log is running and stops it after the wait. Each card is read through the Base6's card reader, and the session found by name: every unit logs into one new trial folder, `HIL_longlog_<config time>`, because a Shimmer3 without its clock set dates its files 1981. The session is copied off the card and checked as the Shimmer3R's is. A Shimmer3 file does not list its channels, so the record layout comes from the header's sensor bitmaps, and the header must also show the log's rate and sensors and span the whole wait. Lost samples pass up to 0.05 % of the samples, with no single gap over 1 s: a Shimmer3 loses a few while its card stalls a write longer than the firmware can buffer (0.010-0.029 % over 75 min at 256 Hz on v1.01.013, the longest gap 523 ms). More, or a longer gap, fails, as do duplicates, zero stamps, bad joins and a header that disagrees. The Shimmer3R allows no loss. Units are found by MAC wherever they were put back, and the operator is asked to move any not in its own slot. A move is an undock, and the log's configuration is still in the unit, so it may write a short session of its own. The log's session is then the lowest-numbered new one, and the rest are noted, not judged. Two new sessions on a unit that was not asked to move still fail |
 | `soak.dock_cycles` | Repeated hub-port undock/re-dock. Every cycle, the CDC port, the dock protocol and the SD drive must return; re-enumeration time is recorded. A cycle whose dock exchange failed inside a host service stall (§10.4) is counted apart and noted, not failed |
-| `soak.bt_reconnect` | On every unit, connect → status → 3 s stream at 51.2 Hz → stop → status → close, repeated. Counts connect failures, stops without an ACK, links left silent, and lost samples. On Shimmer3, two failed connects in a row trigger a reset through the Base6 and a retry, and the count records whether the reset brought Bluetooth back |
+| `soak.bt_reconnect` | On every unit, connect → status → 3 s stream at 51.2 Hz → stop → status → close, repeated. Counts connect failures, stops without an ACK, links left silent, and lost samples. On Shimmer3, two failed connects in a row trigger a reset through the Base6 and a retry, and the count records whether the reset brought Bluetooth back. A cycle whose loss the radio's RTS holds account for, by the release tier's rule, is counted as `radio_held` and reported, not failed |
 | `soak.long_stream` | A long Shimmer3R stream at 256 Hz: lost samples, duplicates, resyncs, jitter, and whether the stop is ACKed |
 
 Only the long logs share time. A unit logging undocked needs nothing from the
@@ -1843,7 +1889,9 @@ Shimmer3R run takes the 75-minute log once and then about 50 minutes per
 unit: about 2 hours with one Shimmer3R, 4.5 hours with four. A Shimmer3 run is
 the reconnect loop on each unit, plus, with `--attended`, the 75-minute log
 once. The operator is needed only at its start and end, and each request is
-spoken aloud as well as printed.
+spoken aloud as well as printed. It is answered by Enter in the run's console,
+or by creating the answer file the request names, so someone away from that
+console can answer it too (Test/hil/README.md, "Requests to the operator").
 
 Smoke, fleet and release items are not yet on the required lists. They join once they have run
 clean across a few candidates, so a flaky check never blocks a release on its

@@ -66,7 +66,7 @@ STANDALONE_SUITES := test_swcrc test_packet_ring test_util test_sd_pressure_id \
                      test_leds_phase test_sd_card_id test_autostop test_cat24c16 \
                      test_event_record test_button_gesture test_button_log_mode \
                      test_audio_mode test_audio_file test_audio_level test_fwu \
-                     test_fwu_session
+                     test_fwu_session test_bt_stale_str
 
 # Suites built once per SD write-buffer count. That count is a compile-time
 # constant because the buffers are a fixed array, so covering more than one
@@ -87,7 +87,7 @@ SINGLE_PLATFORM_SUITES := test_crc test_sd_data_file test_events
 # Suites built twice, once per platform. See the note above.
 DUAL_PLATFORM_SUITES := test_rtc test_battery test_boards test_bt_reply \
                         test_calibration test_platform_seam test_dock_args \
-                        test_leds test_sd_cfg_file
+                        test_leds test_sd_cfg_file test_channel_rules
 
 PLATFORMS := SHIMMER3 SHIMMER3R
 
@@ -110,6 +110,7 @@ SRC_test_cat24c16    := test_cat24c16.c $(REPO)/EEPROM/cat24c16.c
 SRC_test_sd_write_buf := test_sd_write_buf.c \
                         $(REPO)/SDCard/shimmer_sd_write_buf.c
 SRC_test_leds_phase  := test_leds_phase.c $(REPO)/LEDs/shimmer_leds_phase.c
+SRC_test_bt_stale_str := test_bt_stale_str.c
 SRC_test_event_record := test_event_record.c $(REPO)/Events/shimmer_event_record.c \
                         $(REPO)/CRC/shimmer_swCrc.c
 SRC_test_button_gesture := test_button_gesture.c \
@@ -149,6 +150,8 @@ SRC_test_battery     := test_battery.c $(REPO)/Battery/shimmer_battery.c
 SRC_test_boards      := test_boards.c $(REPO)/Boards/shimmer_boards.c
 SRC_test_bt_reply    := test_bt_reply.c $(REPO)/Comms/shimmer_bt_reply.c
 SRC_test_dock_args   := test_dock_args.c $(REPO)/Comms/shimmer_dock_args.c
+SRC_test_channel_rules := test_channel_rules.c \
+                        $(REPO)/Configuration/shimmer_channel_rules.c
 # The real button-log-mode, audio-mode and util modules (host-clean, each with
 # its own suite); the configuration and SD-sync helpers are stand-ins in the
 # test file.
@@ -175,6 +178,7 @@ SRC_test_platform_seam := $(REPO)/Platform/platform_api.c \
 INC_test_swcrc       := -I $(REPO)/CRC
 INC_test_packet_ring := -I $(REPO)
 INC_test_util        := -I . -I $(REPO)
+INC_test_bt_stale_str := -I . -I $(REPO)
 INC_test_sd_write_buf := -I . -I $(REPO)
 INC_test_sd_pressure_id := -I . -I $(REPO)
 INC_test_sd_card_id  := -I . -I $(REPO)
@@ -324,6 +328,8 @@ test: build
 	  failed="$$failed test_hil_s3_slots.py"; fi; \
 	if ! $(PYTHON) $(REPO)/Test/hil/test_rig_offline.py; then \
 	  failed="$$failed test_rig_offline.py"; fi; \
+	if ! $(PYTHON) $(REPO)/Test/hil/test_hil_bench_lock.py; then \
+	  failed="$$failed test_hil_bench_lock.py"; fi; \
 	if ! $(PYTHON) check_weak_decls.py; then \
 	  failed="$$failed check_weak_decls.py"; fi; \
 	echo ""; \
@@ -386,6 +392,7 @@ DUAL_COMPILE_MODULES := \
   Events/shimmer_event_record.c \
   Configuration/shimmer_button_log_mode.c \
   Configuration/shimmer_audio_mode.c \
+  Configuration/shimmer_channel_rules.c \
   Audio/shimmer_audio_file.c \
   Audio/shimmer_audio_level.c \
   Comms/shimmer_dock_args.c \

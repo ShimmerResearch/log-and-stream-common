@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 
 from .config import RigError
+from .operator import Operator
 
 
 def import_hubctl(bench_tools: Path):
@@ -118,18 +119,19 @@ class HubPower(Power):
             self.hub.close()
 
 
-def console_ask(text: str, detail: str = "") -> None:
-    """A request to the operator at a console: printed, then Enter. Under pytest
-    use conftest's hil_ask instead, which speaks it and reads stdin past the
-    capture."""
-    input(f"\n>>> {text}{f': {detail}' if detail else ''}, then press Enter ")
+def console_ask(text: str, detail: str = "") -> str:
+    """A request to the operator from a script: printed, then answered by Enter
+    in its console or by the answer file it names (rig/operator.py). Under
+    pytest use conftest's hil_ask instead, which also speaks it and writes it
+    past the capture."""
+    return Operator().ask(text, detail)
 
 
 class ManualPower(Power):
     """For a bench without a hub: the operator is the switch.
 
-    `ask(text, detail)` as OperatorDock's: conftest passes its hil_ask, since a
-    bare input() under pytest's capture fails at once."""
+    `ask(text, detail)` as OperatorDock's: conftest passes its hil_ask, so the
+    request is seen under pytest's capture and through run_rc.py."""
 
     def __init__(self, ask=console_ask):
         self.ask = ask
@@ -159,7 +161,8 @@ class OperatorDock(Power):
     twice, at the start and the end, rather than once per unit.
 
     `ask(text, detail)` puts a request to the operator and returns once it is
-    done (conftest's hil_ask: `text` spoken aloud, both printed, then Enter).
+    done (conftest's hil_ask: `text` spoken aloud, both printed, then Enter or
+    the answer file, rig/operator.py).
     The spoken part is short, "Undock the units" or "Dock the units", and the
     printed detail names them and their slots. A unit counts as out from just
     before its request, as shared_log counts a hub port, so a request cut short
