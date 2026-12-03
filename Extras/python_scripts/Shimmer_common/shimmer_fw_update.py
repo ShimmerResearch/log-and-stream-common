@@ -17,27 +17,35 @@ Everything else - the header, the commands, the status reply, the result
 codes, the host's sequence - is the same for both, so one test drives both and
 asserts only where they differ.
 
-Three parts:
-  - FwuLink: the commands, over a rig.dock.DockLink. SETs answer with the status
-    reply, not a bare ACK, so this uses DockLink.request(), not set().
+Four parts:
+  - DockSerial and FwuLink: the dock protocol frames on the unit's COM port, and
+    the update commands over them. The SETs answer with the status reply, not a
+    bare ACK, and a 344 KB image is about 3,000 blocks, so this has its own frame
+    exchange rather than ShimmerUart.send_uart(), which waits 0.1 s per command.
   - Image / release_image(): reading the image a host sends out of a release
     hex, and the header and CRC rule (section 3).
   - Test images: valid images that fail in a chosen way at a chosen point - a
     corrupt CRC, a wrong product or link address, another version, or code that
     hangs or resets itself at start-up - made from a real build by patching its
     header and restamping the CRC. No special firmware build is needed for them.
+  - SWD helpers: reading the update records and erasing them through an ST-Link
+    (STM32_Programmer_CLI), without stopping the unit.
 
-Standard library only, apart from rig.dock's pyserial.
+Standard library and pyserial. pyserial is imported only when a port is opened,
+so the image and test-image code runs without it.
 """
 
 from __future__ import annotations
 
 import re
 import struct
+import subprocess
 import time
 import zlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
+
+from Shimmer_common import shimmer_crc
 
 # --- protocol constants (shimmer_fwu_session.h, SHIMMER3R_FIRMWARE_UPDATE.md §7) --
 
@@ -188,16 +196,127 @@ def parse_version(text: str) -> tuple[int, int, int]:
     return int(m[1]), int(m[2]), int(m[3])
 
 
+# --- the dock protocol on the COM port ------------------------------------------
+# docs/SHIMMER3_DOCK_PROTOCOL.md: [$] [cmd] [len] [component] [property] [data] [crc lo] [crc hi]
+
+START = 0x24
+CMD_SET, CMD_RSP, CMD_GET = 0x01, 0x02, 0x03
+ACK, BAD_CMD, BAD_ARG, BAD_CRC = 0xFF, 0xFC, 0xFD, 0xFE
+CODE_NAMES = {CMD_RSP: "RSP", ACK: "ACK", BAD_CMD: "BAD_CMD", BAD_ARG: "BAD_ARG", BAD_CRC: "BAD_CRC"}
+
+
+class DockError(Exception):
+    """A frame that is cut short, fails its CRC or is not a frame at all."""
+
+
+def crc16(buf: bytes) -> int:
+    return shimmer_crc.calc_crc(len(buf), list(buf))
+
+
+def frame(cmd: int, comp: int, prop: int, data: bytes = b"") -> bytes:
+    body = bytes([START, cmd, 2 + len(data), comp, prop]) + bytes(data)
+    return body + struct.pack("<H", crc16(body))
+
+
+@dataclass
+class Reply:
+    """One frame from the unit: a response with its component, property and
+    value, or a bare ACK or error code."""
+    code: int
+    comp: int = 0
+    prop: int = 0
+    data: bytes = b""
+
+    @property
+    def name(self) -> str:
+        return CODE_NAMES.get(self.code, f"{self.code:#04x}")
+
+
+def parse_reply(read) -> Reply | None:
+    """Read one frame with `read(n)` (returns up to n bytes). None if nothing
+    starts arriving; DockError if a frame starts and then goes wrong."""
+    first = read(1)
+    if not first:
+        return None
+
+    def exact(n):
+        b = read(n)
+        if len(b) != n:
+            raise DockError(f"timed out: wanted {n} bytes, got {len(b)} ({b.hex()})")
+        return b
+
+    head = first + exact(1)
+    if head[0] != START:
+        raise DockError(f"expected '$', got {head.hex()}")
+    code = head[1]
+    if code in (ACK, BAD_CMD, BAD_ARG, BAD_CRC):
+        if struct.unpack("<H", exact(2))[0] != crc16(head):
+            raise DockError("CRC mismatch on ACK/NACK")
+        return Reply(code)
+    if code != CMD_RSP:
+        raise DockError(f"unexpected response code {code:#x}")
+    n = exact(1)[0]
+    rest = exact(n + 2)
+    body, crc = head + bytes([n]) + rest[:n], rest[n:]
+    if struct.unpack("<H", crc)[0] != crc16(body):
+        raise DockError("CRC mismatch on response")
+    if n < 2:
+        raise DockError(f"response LEN {n} leaves no component and property")
+    return Reply(code, rest[0], rest[1], bytes(rest[2:n]))
+
+
+class DockSerial:
+    """The unit's dock protocol on its USB-C COM port: one frame out, one back."""
+
+    def __init__(self, port: str, timeout_s: float = 2.0):
+        import serial
+        self.ser = serial.Serial(port, 115200, timeout=timeout_s)
+        self.ser.reset_input_buffer()
+
+    def close(self):
+        self.ser.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def request(self, cmd: int, comp: int, prop: int, data: bytes = b"") -> Reply:
+        self.ser.reset_input_buffer()
+        # One write per frame: the firmware's parser resets after a 100 ms gap.
+        self.ser.write(frame(cmd, comp, prop, data))
+        r = parse_reply(self.ser.read)
+        if r is None:
+            raise DockError(f"no reply to comp {comp:#x} prop {prop:#x}")
+        return r
+
+
+def port_present(port: str) -> bool:
+    """Whether this COM port is listed now. Windows keeps a unit's COM number
+    across a reset, so the port name is enough to find it again."""
+    from serial.tools import list_ports
+    return any(p.device.upper() == port.upper() for p in list_ports.comports())
+
+
+def wait_port(port: str, present: bool, timeout_s: float) -> bool:
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        if port_present(port) == present:
+            return True
+        time.sleep(0.5)
+    return False
+
+
 # --- the commands --------------------------------------------------------------
 
 class FwuLink:
-    """The update commands over an open rig.dock.DockLink."""
+    """The update commands over a DockSerial, or anything with its request()."""
 
     def __init__(self, docklink):
         self.d = docklink
 
     def _get(self, prop: int) -> bytes | None:
-        from .dock import CMD_GET, CMD_RSP, BAD_CMD
         r = self.d.request(CMD_GET, COMP_FW_UPDATE, prop)
         if r.code == BAD_CMD:
             return None
@@ -206,7 +325,6 @@ class FwuLink:
         return r.data
 
     def _set(self, prop: int, data: bytes = b"") -> Status:
-        from .dock import CMD_SET, CMD_RSP
         r = self.d.request(CMD_SET, COMP_FW_UPDATE, prop, data)
         if r.code != CMD_RSP or (r.comp, r.prop) != (COMP_FW_UPDATE, prop):
             raise FwuError(f"SET {prop:#x}: unexpected reply {r.name} {r.comp:#x}/{r.prop:#x} {r.data.hex()}")
@@ -566,37 +684,31 @@ class Outcome:
         return self.status.running == RUNNING_CONFIRMED and self.status.session == SESSION_IDLE
 
 
-def wait_outcome(usb_serial: str, open_dock, end_time: float, want_version: tuple[int, int, int] | None = None,
-                 timeout_s: float = 300.0, gone_timeout_s: float = 20.0) -> Outcome:
+def wait_outcome(port: str, end_time: float, want_version: tuple[int, int, int] | None = None,
+                 timeout_s: float = 300.0, gone_timeout_s: float = 20.0, open_dock=DockSerial) -> Outcome:
     """Wait through the reset after End until the unit settles: a confirmed
     firmware that is either the new one (want_version) or not.
 
-    `open_dock(port)` is rig.dock.open_when_ready. The unit's CDC port drops
-    about 2 s after End; the boot stage installs or switches; the new firmware
-    comes up on trial and confirms after 10 s of its main loop. A rollback
-    takes a watchdog period per failed start (65 s with the boot stage's first
-    timeout) before the old firmware comes back."""
-    from . import s3r_usb, dock as dockmod
-    try:
-        s3r_usb.wait_cdc_gone(usb_serial, gone_timeout_s)
-    except TimeoutError:
-        pass                    # a reset quick enough to miss: polling below still tells
+    The unit's COM port drops about 2 s after End; the boot stage installs or
+    switches; the new firmware comes up on trial and confirms after 10 s of its
+    main loop. A rollback takes a watchdog period per failed start (65 s with
+    the boot stage's first timeout) before the old firmware comes back. Close
+    the port before calling: this opens it afresh at each poll."""
+    wait_port(port, False, gone_timeout_s)  # a reset quick enough to miss: the polling below still tells
     states, last = [], None
     back = None
     while True:
         left = end_time + timeout_s - time.monotonic()
         if left <= 0:
             raise FwuError(f"no settled answer {timeout_s:.0f} s after End; last: {last}")
-        try:
-            port = s3r_usb.wait_cdc(usb_serial, min(left, 30.0))
-        except TimeoutError:
+        if not wait_port(port, True, min(left, 30.0)):
             continue
         if back is None:
             back = time.monotonic() - end_time
         try:
             with open_dock(port) as d:
                 st = FwuLink(d).status()
-        except (dockmod.DockError, OSError):
+        except (DockError, OSError):
             time.sleep(1.0)
             continue
         if st.text() != last:
@@ -610,6 +722,18 @@ def wait_outcome(usb_serial: str, open_dock, end_time: float, want_version: tupl
 
 # --- SWD helpers: reading flash and erasing the update state ----------------------
 
+def run_cli(cli: Path, args: list[str], timeout_s: float = 60) -> str:
+    """Run STM32_Programmer_CLI and return its output. Its exit status is not
+    reliable across versions, so its own error text decides."""
+    r = subprocess.run([str(cli), *args], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=timeout_s)
+    out = r.stdout + r.stderr
+    if r.returncode != 0 or "Error" in out:
+        tail = "\n".join(out.strip().splitlines()[-15:])
+        raise FwuError(f"STM32_Programmer_CLI {' '.join(args)} failed:\n{tail}")
+    return out
+
+
 def swd_conn(stlink_serial: str | None) -> list[str]:
     conn = ["-c", "port=SWD", "mode=HOTPLUG"]
     if stlink_serial:
@@ -619,8 +743,7 @@ def swd_conn(stlink_serial: str | None) -> list[str]:
 
 def swd_read(cli: Path, addr: int, length: int, stlink_serial: str | None = None) -> bytes:
     """Read flash through the ST-Link without stopping or resetting the unit."""
-    from .flash import _run
-    out = _run(cli, [*swd_conn(stlink_serial), "-r32", f"{addr:#010x}", str(length)], timeout_s=60)
+    out = run_cli(cli, [*swd_conn(stlink_serial), "-r32", f"{addr:#010x}", str(length)])
     words = []
     for line in out.splitlines():
         m = re.match(r"\s*0x([0-9A-Fa-f]{8})\s*:\s*((?:[0-9A-Fa-f]{8}\s*)+)$", line)
@@ -652,9 +775,8 @@ def page_number(addr: int) -> int:
 def erase_update_state(cli: Path, stlink_serial: str | None = None) -> None:
     """Erase both status pages, leaving every image and infomem alone, then read
     them back: a unit with an image and no records - as from the factory."""
-    from .flash import _run
     pages = [str(page_number(a)) for a in STATUS_PAGES]
-    _run(cli, [*swd_conn(stlink_serial), "-e", *pages], timeout_s=60)
+    run_cli(cli, [*swd_conn(stlink_serial), "-e", *pages])
     for addr in STATUS_PAGES:
         head = swd_read(cli, addr, 64, stlink_serial)
         if head != b"\xff" * 64:

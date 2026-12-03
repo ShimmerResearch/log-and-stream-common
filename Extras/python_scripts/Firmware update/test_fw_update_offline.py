@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Unit tests for rig.fwu, the firmware update client and test-image factory
-(DEV-699, docs/SHIMMER3R_FIRMWARE_UPDATE.md). Run: python Test/hil/test_hil_fwu.py
-(no hardware).
+"""Unit tests for Shimmer_common/shimmer_fw_update.py, the firmware update
+client and test-image factory (DEV-699, docs/SHIMMER3R_FIRMWARE_UPDATE.md).
+Run: python "Extras/python_scripts/Firmware update/test_fw_update_offline.py"
+(no hardware). make -C Test/host test runs it too.
 
 What is checked here, without a unit:
   - the image header and CRC rule (section 3), on a synthetic image built here;
@@ -11,10 +12,11 @@ What is checked here, without a unit:
     in every other, and the two code stubs are what an assembler produces;
   - the capability and status replies, and the command payloads;
   - sending an image against a simulated unit: Start while BUSY, resuming from
-    the unit's offset, stopping part-way, and every refusal raising.
+    the unit's offset, stopping part-way, and every refusal raising;
+  - the dock protocol frames: building one, and reading replies back, good and bad.
 
-No pyserial needed: rig.fwu reaches rig.dock only inside its command methods,
-and where pyserial is not installed (CI) a stand-in is put in its place first.
+No pyserial needed: the module imports it only when a port is opened, and
+where it is not installed (CI) a stand-in is put in its place first.
 """
 
 import struct
@@ -26,7 +28,8 @@ import zlib
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Extras/python_scripts, so that "from Shimmer_common import ..." resolves
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 try:
     import serial  # noqa: F401
@@ -42,7 +45,7 @@ except ImportError:
     _serial.SerialException = type("SerialException", (OSError,), {})
     sys.modules.update({"serial": _serial, "serial.tools": _tools, "serial.tools.list_ports": _lp})
 
-from rig import dock, flash, fwu  # noqa: E402,F401  (flash: swd_read's _run is patched there)
+from Shimmer_common import shimmer_fw_update as fwu  # noqa: E402
 
 LINK = fwu.APP_ADDR
 SP = 0x20010000
@@ -255,7 +258,7 @@ def status_reply(prop, **kw):
              running=fwu.RUNNING_CONFIRMED, v=(1, 1, 30))
     f.update(kw)
     data = struct.pack("<BBIBBHBB", f["session"], f["result"], f["next_offset"], f["last"], f["running"], *f["v"])
-    return dock.Reply(dock.CMD_RSP, fwu.COMP_FW_UPDATE, prop, data)
+    return fwu.Reply(fwu.CMD_RSP, fwu.COMP_FW_UPDATE, prop, data)
 
 
 class Commands(unittest.TestCase):
@@ -264,7 +267,7 @@ class Commands(unittest.TestCase):
         d = FakeDock([status_reply(fwu.PROP_START, session=fwu.SESSION_RECEIVING)])
         fwu.FwuLink(d).start(img, allow_older=True)
         cmd, comp, prop, data = d.sent[0]
-        self.assertEqual((cmd, comp, prop), (dock.CMD_SET, fwu.COMP_FW_UPDATE, fwu.PROP_START))
+        self.assertEqual((cmd, comp, prop), (fwu.CMD_SET, fwu.COMP_FW_UPDATE, fwu.PROP_START))
         self.assertEqual(len(data), 13)
         self.assertEqual(struct.unpack("<IHBBIB", data), (img.length, 1, 2, 3, img.crc, fwu.FLAG_ALLOW_OLDER))
 
@@ -274,11 +277,11 @@ class Commands(unittest.TestCase):
         self.assertEqual(d.sent[0][3], struct.pack("<I", 0x70) + b"\x11" * 16)
 
     def test_capability_bad_cmd_means_no_boot_stage(self):
-        self.assertIsNone(fwu.FwuLink(FakeDock([dock.Reply(dock.BAD_CMD)])).capability())
+        self.assertIsNone(fwu.FwuLink(FakeDock([fwu.Reply(fwu.BAD_CMD)])).capability())
 
     def test_status_bad_cmd_raises(self):
         with self.assertRaises(fwu.FwuError):
-            fwu.FwuLink(FakeDock([dock.Reply(dock.BAD_CMD)])).status()
+            fwu.FwuLink(FakeDock([fwu.Reply(fwu.BAD_CMD)])).status()
 
     def test_reply_for_another_property_raises(self):
         with self.assertRaises(fwu.FwuError):
@@ -377,19 +380,67 @@ class SwdRead(unittest.TestCase):
         listing = ("      -------------------------------------------------------------------\n"
                    "0x083F4000 : 46523353 00010001 FFFFFFFF 12345678\n"
                    "0x083F4010 : AABBCCDD\n")
-        with mock.patch("rig.flash._run", return_value=listing):
+        with mock.patch.object(fwu, "run_cli", return_value=listing):
             data = fwu.swd_read(Path("cli"), 0x083F4000, 20)
         self.assertEqual(data[:4], struct.pack("<I", 0x46523353))
         self.assertEqual(data[16:20], struct.pack("<I", 0xAABBCCDD))
 
     def test_short_read_raises(self):
-        with mock.patch("rig.flash._run", return_value="0x083F4000 : 00000000\n"):
+        with mock.patch.object(fwu, "run_cli", return_value="0x083F4000 : 00000000\n"):
             with self.assertRaises(fwu.FwuError):
                 fwu.swd_read(Path("cli"), 0x083F4000, 16)
 
     def test_page_numbers(self):
         self.assertEqual(fwu.page_number(0x08000000), 0)
         self.assertEqual(fwu.page_number(fwu.STATUS_PAGES[0]), 506)
+
+
+class Frames(unittest.TestCase):
+    """The dock protocol frames DockSerial sends and reads."""
+
+    @staticmethod
+    def reader(raw):
+        buf = bytearray(raw)
+
+        def read(n):
+            out = bytes(buf[:n])
+            del buf[:n]
+            return out
+        return read
+
+    def test_frame_layout_and_crc(self):
+        f = fwu.frame(fwu.CMD_SET, fwu.COMP_FW_UPDATE, fwu.PROP_DATA, b"\x01\x02")
+        self.assertEqual(f[:5], bytes([0x24, fwu.CMD_SET, 4, fwu.COMP_FW_UPDATE, fwu.PROP_DATA]))
+        self.assertEqual(struct.unpack("<H", f[-2:])[0], fwu.crc16(f[:-2]))
+
+    def test_response_round_trip(self):
+        body = bytes([0x24, fwu.CMD_RSP, 2 + 12, fwu.COMP_FW_UPDATE, fwu.PROP_STATUS]) + bytes(range(12))
+        r = fwu.parse_reply(self.reader(body + struct.pack("<H", fwu.crc16(body))))
+        self.assertEqual((r.code, r.comp, r.prop, r.data), (fwu.CMD_RSP, fwu.COMP_FW_UPDATE, fwu.PROP_STATUS,
+                                                             bytes(range(12))))
+
+    def test_bare_codes(self):
+        for code in (fwu.ACK, fwu.BAD_CMD, fwu.BAD_ARG, fwu.BAD_CRC):
+            head = bytes([0x24, code])
+            r = fwu.parse_reply(self.reader(head + struct.pack("<H", fwu.crc16(head))))
+            self.assertEqual(r.code, code)
+
+    def test_nothing_is_none(self):
+        self.assertIsNone(fwu.parse_reply(self.reader(b"")))
+
+    def test_bad_frames_raise(self):
+        head = bytes([0x24, fwu.ACK])
+        for raw in (head + b"\x00\x00",                       # wrong CRC
+                    bytes([0x23, fwu.ACK, 0, 0]),               # not '$'
+                    bytes([0x24, fwu.CMD_RSP, 5, 1])):           # cut short
+            with self.assertRaises(fwu.DockError):
+                fwu.parse_reply(self.reader(raw))
+
+    def test_crc_matches_the_host_reference(self):
+        # shimmer_crc is what crosscheck_swcrc.py holds to the firmware's CRC
+        from Shimmer_common import shimmer_crc
+        msg = [0x24, 0x03, 0x02, 0x0C, 0x06]
+        self.assertEqual(fwu.crc16(bytes(msg)), shimmer_crc.calc_crc(len(msg), msg))
 
 
 if __name__ == "__main__":
