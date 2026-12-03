@@ -432,12 +432,12 @@ void ShimSens_stopSensing(uint8_t enableDockUartIfDocked)
     /* Mirror of the MX_USBX_Device_DeInit() call in ShimSens_startSensing():
      * if USB-C is still plugged in when sensing stops, bring the USB device
      * stack (MSC + CDC) back up so the host can see the SD card again.
-     * Guarded with USBX_IsInitialised() to avoid a double-init, and only
-     * attempted when the SD peripheral initialised successfully (MSC needs
-     * a working SD backend — matches the check in LogAndStream_assignSdToUsb).
+     * Guarded with USBX_IsInitialised() to avoid a double-init. Started with
+     * or without an SD card, as in LogAndStream_assignSdToUsb: with no card
+     * the drive reports no medium and the CDC port still works (DEV-699).
      * Reuses the enableDockUartIfDocked flag as a single "restore external
      * interfaces" request from the caller. */
-    if (enableDockUartIfDocked && shimmerStatus.usbPluggedIn && shimmerStatus.sdPeripheralInit)
+    if (enableDockUartIfDocked && shimmerStatus.usbPluggedIn)
     {
       USB_init();
 #if TEST_LOG_WITH_USB
