@@ -31,6 +31,9 @@ typedef struct
   uint32_t appCrc; /* when appValid */
   uint32_t appLength;
   uint32_t failedStarts; /* starts in a row that did not reach the healthy point */
+  /* the ATTEMPT record for a trial start could not be written: the trial is not
+   * started, because a start the records do not count could repeat for ever */
+  bool trialBlocked;
 } fwu_boot_inputs_t;
 
 typedef enum

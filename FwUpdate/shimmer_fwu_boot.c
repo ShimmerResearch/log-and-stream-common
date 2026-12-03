@@ -80,8 +80,9 @@ fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inpu
     return make(FWU_BOOT_REFUSE_INSTALL, install, 0U);
   }
 
-  /* 3 */
-  if (state->trialActive)
+  /* 3. A trial whose start cannot be recorded is left alone: the steps below
+   * see its image as named by the records and restore the previous firmware. */
+  if (state->trialActive && !in->trialBlocked)
   {
     if (in->appValid && in->appCrc == state->trialCrc && state->attempts < FWU_TRIAL_MAX_STARTS)
     {

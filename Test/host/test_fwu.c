@@ -741,6 +741,11 @@ static void test_decide(void)
   in.stBootloaderRequested = true;
   expectDecision("0x09 during a trial, with power: ST bootloader",
       ShimFwu_decide(&s, &in), FWU_BOOT_ENTER_ST_BOOTLOADER, FWU_LOC_NONE);
+  in = inputs(true, CRC_NEW, false);
+  in.trialBlocked = true;
+  expectDecision(
+      "trial start cannot be recorded: restore, never an uncounted start",
+      ShimFwu_decide(&s, &in), FWU_BOOT_RESTORE, FWU_LOC_AREA1);
 
   /* after a failed trial */
   s = stateAfter(7U);

@@ -318,6 +318,12 @@ static void test_good_update(void)
   expectU("backup started in area 1", rec.area[0].status, FWU_AREA_BACKUP_PARTIAL);
 
   expectU("whole update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  sensing = true;
+  ShimFwu_sessionTick1s();
+  ShimFwu_sessionTick1s();
+  ShimFwu_sessionTick1s();
+  expectU("no reset while logging", resets, 0);
+  sensing = false;
   readState(&rec);
   expectU("backup done", rec.area[0].status, FWU_AREA_COPY);
   expectTrue("install pending in area 2", rec.installPending && rec.installArea == FWU_LOC_AREA2);
@@ -470,6 +476,27 @@ static void test_refusals(void)
   expectU("length not a multiple of 16", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_BAD_LENGTH);
   expectU("Data with no session", sendBlock(FWU_LINK_USB, imgNew, 0U, 112U), FWU_NO_SESSION);
   expectU("End with no session", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_NO_SESSION);
+
+  /* logging started after Start */
+  while (startNew(FWU_LINK_USB) == FWU_BUSY)
+  {
+    ShimFwu_sessionRun();
+  }
+  sensing = true;
+  expectU("Data while logging", sendBlock(FWU_LINK_USB, imgNew, 0U, 112U), FWU_REFUSED_SENSING);
+  sensing = false;
+  expectU("Data once logging stops", sendBlock(FWU_LINK_USB, imgNew, 0U, 112U), FWU_OK);
+  for (uint32_t off = 112U; off < IMG_LEN; off += 112U)
+  {
+    uint32_t n = (IMG_LEN - off < 112U) ? IMG_LEN - off : 112U;
+    sendBlock(FWU_LINK_USB, imgNew, off, n);
+  }
+  sensing = true;
+  expectU("End while logging", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_REFUSED_SENSING);
+  sensing = false;
+  expectU("End once logging stops", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_OK);
+  ShimFwu_sessionAbort(FWU_LINK_USB);
+  freshUnit();
 
   /* while the running firmware is itself on trial */
   expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);

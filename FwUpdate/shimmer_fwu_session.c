@@ -264,6 +264,10 @@ fwu_result_code_t ShimFwu_sessionData(fwu_link_t link, const uint8_t *args, uint
     return done(FWU_NO_SESSION);
   }
   s.quietS = 0U;
+  if (plat->isSensing())
+  {
+    return done(FWU_REFUSED_SENSING); /* logging started after Start */
+  }
   if (argsLen <= FWU_DATA_HEADER_LEN)
   {
     return done(FWU_BAD_LENGTH);
@@ -336,6 +340,10 @@ fwu_result_code_t ShimFwu_sessionEnd(fwu_link_t link)
   if (s.state != FWU_SESSION_RECEIVING || s.owner != link)
   {
     return done(FWU_NO_SESSION);
+  }
+  if (plat->isSensing())
+  {
+    return done(FWU_REFUSED_SENSING); /* the session stays: End again later */
   }
   if (s.nextOffset != s.length)
   {
@@ -504,6 +512,10 @@ void ShimFwu_sessionTick1s(void)
 {
   if (s.state == FWU_SESSION_VERIFIED)
   {
+    if (plat->isSensing())
+    {
+      return; /* the reset waits until logging or streaming stops */
+    }
     if (s.resetInS == 0U || --s.resetInS == 0U)
     {
       plat->reset();

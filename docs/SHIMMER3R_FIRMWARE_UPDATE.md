@@ -154,9 +154,17 @@ firmware has started without reaching the healthy point. In order:
 3. **A trial on:** start the trial image again, up to **2 starts**. Every start
    counts, whatever reset the chip: the watchdog, the firmware's own reset, a
    fault, a power cut. After 2 starts without a `CONFIRM`, fail the trial.
+   Each start is recorded (`ATTEMPT`) before the jump. If that record cannot be
+   written, the trial image is not started: a start the records do not count
+   could repeat for ever. The steps below then restore the previous firmware.
 4. **A valid image in the app slot:** start it if it is the confirmed firmware.
    Adopt it if no record names it. An image the records do name (a failed
-   trial) is not started.
+   trial) is not started, even when it is flashed again from outside: the
+   records still name its CRC, and step 5 restores the previous firmware over
+   it. That keeps a failed image from coming back by any route. A developer who
+   wants to run that same build again changes it (any change alters the CRC) or
+   erases the two status pages (`0x083F4000`-`0x083F7FFF`), after which the
+   boot stage adopts whatever is in the app slot.
 5. **Restore** the confirmed firmware from its copy in a holding area.
 6. **Nothing valid:** ST's bootloader with external power; otherwise Stop mode
    until USB power, the dock or the button wakes the chip.
@@ -181,7 +189,10 @@ checks the app slot's header, stack pointer, reset vector and CRC (with the CRC
 peripheral, after checking it against the software CRC), and acts on
 `ShimFwu_decide()` (section 5). Before it starts the firmware it starts the
 watchdog with a long first timeout, about 65 s, which covers the firmware's
-start-up; the firmware sets its own 10 s timeout once it is up.
+start-up; the firmware sets its own 10 s timeout once it is up. Until then
+`petWatchdog()` writes the reload key straight to the watchdog, so the long
+steps of start-up that feed it (the SD card waits, and the Bluetooth retries
+through the LED timer) feed the boot stage's one too.
 
 It passes three words to the firmware in the RTC backup registers 24-31
 (`FwUpdate/shimmer_fwu_handoff.h`), which keep their contents across every
@@ -277,6 +288,9 @@ older than the floor (section 7.3).
   own header, and both answer 15. The floor is `v1.01.028` for now, and is set
   to the first boot-stage release's version when that release is cut. It is
   raised if a later boot stage needs something older firmware lacks.
+- **Not while logging or streaming:** start, data and end answer 2 and the
+  session stays, so the host carries on once sensing stops. After a successful
+  end, the reset waits until sensing stops.
 - **No update while the running firmware is itself on trial.**
 - A unit that resets during a download starts again from offset 0.
 
@@ -347,6 +361,20 @@ rolled back, an abandoned download, a flash from outside, and 120 updates in a
 row through several compactions.
 
 ## 9. Decisions and pending items
+
+Decided 3 December 2026, from the review of this implementation:
+
+- **A firmware start is never left uncounted** (section 5, step 3), and the
+  boot stage's watchdog is fed from the start of the firmware's start-up
+  (section 6).
+- **Sensing is checked at every update command**, and the reset after end
+  waits for it (section 7.3).
+- **A failed image stays failed** when flashed again from outside (section 5,
+  step 4): kept as it is, and documented.
+- **Dock UART and USB both up:** the "USB only" check on `0x0C` relies on one of
+  the two links being up at a time. The one way both came up (a Bluetooth
+  stream stopping while docked with USB plugged in) is fixed outside this work
+  by DEV-1650, which this branch takes when it next merges `main`.
 
 Decided 30 November 2026:
 
