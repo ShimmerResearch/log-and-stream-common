@@ -321,6 +321,8 @@ test: build
 	  failed="$$failed test_rig_offline.py"; fi; \
 	if ! $(PYTHON) $(REPO)/Test/hil/test_hil_bench_lock.py; then \
 	  failed="$$failed test_hil_bench_lock.py"; fi; \
+	if ! $(PYTHON) $(REPO)/Test/hil/test_hil_fwu.py; then \
+	  failed="$$failed test_hil_fwu.py"; fi; \
 	if ! $(PYTHON) check_weak_decls.py; then \
 	  failed="$$failed check_weak_decls.py"; fi; \
 	echo ""; \
@@ -453,6 +455,7 @@ hil-gate:
 	@$(PYTHON) $(REPO)/Test/hil/test_hil_dock.py
 	@$(PYTHON) $(REPO)/Test/hil/test_hil_events.py
 	@$(PYTHON) $(REPO)/Test/hil/test_rig_offline.py
+	@$(PYTHON) $(REPO)/Test/hil/test_hil_fwu.py
 
 # No compiler, no binary: every header in the repository, read as text. The
 # link-time half of the same rule is test_platform_seam.
