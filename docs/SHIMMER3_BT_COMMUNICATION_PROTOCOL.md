@@ -1622,9 +1622,9 @@ because they carry the time at which they were stamped and must not go out late
 
 **On some Shimmer3 radios a reply could cost one data packet.** With an
 RN4678, the firmware holds data packets back and hands them to the module in
-groups. Over classic a group covers at least 20 ms of sampling (see
-[How large a classic group is](#how-large-a-classic-group-is) below); over BLE
-it is up to `BLE_MTU_SIZE` (157) bytes. A command reply is
+groups. Over classic, at 512 Hz and below, a group covers at least 20 ms of
+sampling (see [How large a classic group is](#how-large-a-classic-group-is)
+below); over BLE it is up to `BLE_MTU_SIZE` (157) bytes. A command reply is
 handed over at once. This path serves every RN4678 on BLE, and on classic the
 module firmware without 1 Mbps support (v1.00.5, v1.11.0 and v1.13.5). The
 RN42, the RN4678 from v1.22.0 on classic and the Shimmer3R hand each packet
@@ -1656,18 +1656,22 @@ calibration dump for example, can still cost one.
 
 #### How large a classic group is
 
-A classic group holds enough packets to cover at least 20 ms of sampling: 655
-ticks of the 32768 Hz clock, `RN4678_CLASSIC_GROUP_MIN_TICKS`. At 256 Hz and
-below it holds at least two. The group stops growing when it, one more packet
-and a short reply (`BT_TX_REPLY_RESERVE`) would no longer fit in the 256-byte
-transmit ring. A packet's length includes its CRC bytes.
+At 512 Hz and below (a divider of 64 ticks or more,
+`RN4678_CLASSIC_GROUP_MAX_RATE_TICKS`), a classic group holds enough packets to
+cover at least 20 ms of sampling: 655 ticks of the 32768 Hz clock,
+`RN4678_CLASSIC_GROUP_MIN_TICKS`. At 256 Hz and below it holds at least two.
+The group stops growing when it, one more packet and a short reply
+(`BT_TX_REPLY_RESERVE`) would no longer fit in the 256-byte transmit ring. A
+packet's length includes its CRC bytes. Faster than 512 Hz, each packet goes
+out on its own.
 
 | Packets of 12 bytes (LN accel, 2-byte CRC) | 256 Hz | 512 Hz | 1024 Hz |
 |---|---|---|---|
-| Packets per group | 6 | 11 | 18 |
-| Hand-overs per second | 43 | 47 | 57 |
+| Packets per group | 6 | 11 | 1 |
+| Hand-overs per second | 43 | 47 | 1024 |
 
-At about 100 Hz and below a group is two packets, as it was before.
+At about 100 Hz and below a group is two packets, and faster than 512 Hz one,
+as before.
 
 **Why the groups are this large.** RN4678 v1.00.5 sends each hand-over as its
 own RFCOMM frame. A PC carries one frame per packet without trouble. An Android
@@ -1682,20 +1686,29 @@ and below and one above. With those groups, that phone lost:
 - 0.6 % at 1024 Hz. The module apparently frames packets that reach it about
   a millisecond apart together.
 
-With the groups above it lost nothing at 256 or 512 Hz and 0.1 to 0.3 % at
-1024 Hz.
-From a PC, one-minute streams with these groups lost nothing at 256 or 512 Hz.
-The module's long RTS holds ([§7.12](#712-control-and-test)) still happen, and
-they cost a few hundred samples when they do. RN4678 v1.23 packs hundreds of
-bytes into each frame by itself; the RN4678 from v1.22.0 keeps the
-packet-at-a-time path described above.
+With the groups above it lost nothing at 256 or 512 Hz, and 0.3 to 0.4 % at
+1024 Hz (0.4 to 0.7 % on v1.01.014 in the same session).
+
+**Why not above 512 Hz.** Grouping at 1024 Hz too (18 packets, 216 bytes) took
+that phone's loss there to 0.1 to 0.3 %, but cost more on a PC. In interleaved
+one-minute PC streams at 1024 Hz on an otherwise quiet link, the module held
+RTS in 8 of 24 streams with 18-packet groups, against 4 of 24 with single
+packets from this firmware and 0 of 24 on v1.01.014. During one of the module's
+stall episodes, when it holds RTS for 0.1 to 1 s several times a minute
+([§7.12](#712-control-and-test)), all three lost about the same (0.6 %).
+
+From a PC at 256 and 512 Hz the groups made no clear difference: those stall
+episodes cost up to about a thousand samples a minute with or without them.
+RN4678 v1.23 packs hundreds of bytes into each frame by itself; the RN4678 from
+v1.22.0 keeps the packet-at-a-time path described above.
 
 These figures were measured with the host keeping the link out of sniff mode
 (see `DUMMY_COMMAND` in [§7.12](#712-control-and-test)).
 
 > `shimmer3-firmware` `Shimmer_Driver/RN4X/RN4X.c`
 > (`calculateClassicBtTxSampleSetBufferSize()`) and `Shimmer_Driver/RN4X/RN4X.h`
-> (`RN4678_CLASSIC_GROUP_MIN_TICKS`). **Not in the pinned `shimmer3-firmware`
+> (`RN4678_CLASSIC_GROUP_MIN_TICKS`, `RN4678_CLASSIC_GROUP_MAX_RATE_TICKS`).
+> **Not in the pinned `shimmer3-firmware`
 > revision**: see [Still unverified](#still-unverified--not-found-in-code).
 
 A disconnect stops streaming unconditionally, whether or not the host asked
@@ -4308,8 +4321,8 @@ them.
   pinned revision, and its figures and the Android sniff behaviour
   (`DUMMY_COMMAND`, [§7.12](#712-control-and-test)) are bench measurements.**
   The group rule (`calculateClassicBtTxSampleSetBufferSize()`,
-  `RN4678_CLASSIC_GROUP_MIN_TICKS`) is a `shimmer3-firmware` change that was in
-  review when written. The frame rates, losses and sniff intervals come from one
+  `RN4678_CLASSIC_GROUP_MIN_TICKS`, `RN4678_CLASSIC_GROUP_MAX_RATE_TICKS`) is a
+  `shimmer3-firmware` change that was in review when written. The frame rates, losses and sniff intervals come from one
   phone (Android 10, MediaTek radio) and one Windows 11 PC (Intel AX201), with
   RN4678 v1.00.5 and v1.23 units. Other phones may carry more or fewer frames a
   second. **To do:** once the change is on `shimmer3-firmware`'s main branch,
