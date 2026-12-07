@@ -1,0 +1,1190 @@
+#!/usr/bin/env python3
+"""Bench support for the Shimmer3R firmware update suite (DEV-1667).
+
+test_fw_update.py runs the cases; this module is what they stand on. One
+Shimmer3R, an ST-Link on its SWD pins, a USB-C cable and, for the Bluetooth
+cases, the PC's Bluetooth. An operator plugs and unplugs when prompted.
+
+The parts, each usable on its own:
+
+  - Records: the status pages decoded (SHIMMER3R_FIRMWARE_UPDATE.md section 4,
+    each layout's own copy). Written from the document, not from the C code,
+    so it is an independent reading of what the unit wrote.
+  - Replay and predict(): what the records say each slot or area holds, and
+    what the boot stage must do at the next reset (section 5). A case reads
+    the flash, asks the model, resets, and checks the unit did it.
+  - Hand-off registers: TAMP backup registers 24-31, the reset cause, a request
+    for ST's bootloader and the count of starts that never got healthy.
+  - Snapshot and check_invariants(): the flash read through the ST-Link before
+    and after each step, and the invariants I1-I12 checked on the pair.
+  - Bench: the configuration, the ST-Link and ST's DFU (STM32_Programmer_CLI),
+    the USB and Bluetooth links, operator prompts, evidence, and recovery.
+
+Run on its own, it is the bench's small command line:
+
+  python fwu_bench.py state   [--bench FILE]   print what the unit runs and holds
+  python fwu_bench.py records [--bench FILE]   decode the status pages
+  python fwu_bench.py switch HEX [--bench FILE] the option switch (test architecture 2.2)
+  python fwu_bench.py recover [--bench FILE]   put the build under test back
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import hashlib
+import json
+import os
+import struct
+import sys
+import tempfile
+import time
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# Extras/python_scripts, so that "from Shimmer_common import ..." resolves
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from Shimmer_common import shimmer_fw_update as fwu  # noqa: E402
+
+# --- the flash, per layout ------------------------------------------------------
+
+HOLDING_1 = 0x08200000
+HOLDING_2 = 0x082FA000
+INFOMEM_SIZE = 0x8000
+BOOT_SIZE = 0x8000
+STATUS_SIZE = 2 * fwu.PAGE_SIZE
+
+# Locations as the records number them, and where each is in flash
+LOCATIONS = {
+    fwu.LAYOUT_AB: {1: fwu.SLOT_A_ADDR, 2: fwu.SLOT_B_ADDR},
+    fwu.LAYOUT_COPY_INSTALL: {1: fwu.APP_ADDR, 2: HOLDING_1, 3: HOLDING_2},
+}
+LOCATION_NAMES = {
+    fwu.LAYOUT_AB: {0: "none", 1: "slot A", 2: "slot B"},
+    fwu.LAYOUT_COPY_INSTALL: {0: "none", 1: "app slot", 2: "holding area 1", 3: "holding area 2"},
+}
+AREA_SIZE = {
+    fwu.LAYOUT_AB: {1: 2016 * 1024, 2: 2000 * 1024},
+    fwu.LAYOUT_COPY_INSTALL: {1: 2016 * 1024, 2: 1000 * 1024, 3: 1000 * 1024},
+}
+MAX_IMAGE = {fwu.LAYOUT_AB: 2000 * 1024, fwu.LAYOUT_COPY_INSTALL: 1000 * 1024}
+BLOCK_USB, BLOCK_BT = 112, fwu.BT_BLOCK
+TRIAL_STARTS = 2            # a trial image gets 2 starts (section 5, step 3)
+BOOT_LOOP_LIMIT = 10        # starts in a row without getting healthy, then ST's bootloader
+
+# --- records (section 4) --------------------------------------------------------
+
+PAGE_MAGIC = 0x31555746     # "FWU1"
+RECORD_FORMAT = 1
+ENTRY = 16
+ENTRIES = fwu.PAGE_SIZE // ENTRY
+COMPACT_BELOW = 32          # the boot stage compacts when fewer entries are left
+
+DL_START, INSTALL, TRIAL, ATTEMPT, CONFIRM, TRIAL_FAILED, ADOPT = 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07
+REJECT = INVALIDATE = 0x08  # layout 1 calls it REJECT, layout 2 INVALIDATE
+BACKUP_START, BACKUP_DONE = 0x09, 0x0A   # layout 2 only
+RESULT = 0x0B
+KNOWN = 0x0C                # layout 1 only
+
+TYPE_NAMES = {
+    fwu.LAYOUT_AB: {DL_START: "DL_START", INSTALL: "INSTALL", TRIAL: "TRIAL", ATTEMPT: "ATTEMPT",
+                    CONFIRM: "CONFIRM", TRIAL_FAILED: "TRIAL_FAILED", ADOPT: "ADOPT", REJECT: "REJECT",
+                    RESULT: "RESULT", KNOWN: "KNOWN"},
+    fwu.LAYOUT_COPY_INSTALL: {DL_START: "DL_START", INSTALL: "INSTALL", TRIAL: "TRIAL", ATTEMPT: "ATTEMPT",
+                              CONFIRM: "CONFIRM", TRIAL_FAILED: "TRIAL_FAILED", ADOPT: "ADOPT",
+                              INVALIDATE: "INVALIDATE", BACKUP_START: "BACKUP_START",
+                              BACKUP_DONE: "BACKUP_DONE", RESULT: "RESULT"},
+}
+# Records that name an image the boot stage must never adopt (I4)
+NAMING = {DL_START, INSTALL, TRIAL, TRIAL_FAILED, REJECT}
+
+
+def record_crc(entry: bytes) -> int:
+    """CRC-32 of bytes 0 to 11 (ShimFwu_crc32 with seed 0: the zlib CRC)."""
+    return zlib.crc32(entry[:12]) & 0xFFFFFFFF
+
+
+@dataclass(frozen=True)
+class Record:
+    index: int              # entry number in its page, 1-511
+    type: int
+    fmt: int
+    loc: int
+    count: int
+    crc: int
+    length: int
+
+    def text(self, layout: int) -> str:
+        name = TYPE_NAMES.get(layout, {}).get(self.type, f"type {self.type:#04x}")
+        loc = LOCATION_NAMES.get(layout, {}).get(self.loc, f"loc {self.loc}")
+        return f"#{self.index:3d} {name:<12} {loc:<14} count {self.count} CRC {self.crc:#010x} len {self.length}"
+
+
+@dataclass
+class Page:
+    addr: int
+    seq: int | None                  # None: no valid header (erased, torn or foreign)
+    records: list[Record] = field(default_factory=list)
+    torn: list[int] = field(default_factory=list)        # entries written but failing their CRC
+    first_free: int = ENTRIES        # the first erased entry; ENTRIES when full
+    blank: bool = False
+
+    @property
+    def free(self) -> int:
+        return ENTRIES - self.first_free
+
+
+def make_entry(type_: int, loc: int = 0, count: int = 0, crc: int = 0, length: int = 0) -> bytes:
+    """One record as the firmware writes it. Used by the offline tests."""
+    body = struct.pack("<BBBBII", type_, RECORD_FORMAT, loc, count, crc, length)
+    return body + struct.pack("<I", record_crc(body))
+
+
+def make_page(seq: int | None, entries: list[bytes] = ()) -> bytes:
+    """A whole 8 KB page: header (or erased), then the entries, then erased."""
+    if seq is None:
+        head = b"\xff" * ENTRY
+    else:
+        body = struct.pack("<IHHI", PAGE_MAGIC, RECORD_FORMAT, 0xFFFF, seq)
+        head = body + struct.pack("<I", record_crc(body))
+    raw = head + b"".join(entries)
+    return raw + b"\xff" * (fwu.PAGE_SIZE - len(raw))
+
+
+def decode_page(addr: int, raw: bytes) -> Page:
+    if len(raw) != fwu.PAGE_SIZE:
+        raise ValueError(f"page at {addr:#010x}: {len(raw)} bytes, not {fwu.PAGE_SIZE}")
+    head = raw[:ENTRY]
+    page = Page(addr, None, blank=raw == b"\xff" * fwu.PAGE_SIZE)
+    magic, fmt, _res, seq, crc = struct.unpack("<IHHII", head)
+    if magic != PAGE_MAGIC or fmt != RECORD_FORMAT or crc != record_crc(head):
+        page.first_free = 1 if head == b"\xff" * ENTRY else ENTRIES
+        return page
+    page.seq = seq
+    page.first_free = ENTRIES
+    for i in range(1, ENTRIES):
+        e = raw[i * ENTRY:(i + 1) * ENTRY]
+        if e == b"\xff" * ENTRY:
+            page.first_free = i
+            break
+        t, f, loc, count, icrc, length, rcrc = struct.unpack("<BBBBIII", e)
+        if rcrc != record_crc(e) or f != RECORD_FORMAT:
+            page.torn.append(i)
+            continue
+        page.records.append(Record(i, t, f, loc, count, icrc, length))
+    return page
+
+
+@dataclass
+class Records:
+    pages: tuple[Page, Page]
+    current: Page | None
+
+    @property
+    def records(self) -> list[Record]:
+        return self.current.records if self.current else []
+
+    def text(self, layout: int) -> str:
+        out = []
+        for p in self.pages:
+            mark = " (current)" if p is self.current else ""
+            if p.seq is None:
+                out.append(f"page {p.addr:#010x}: {'erased' if p.blank else 'no valid header'}{mark}")
+                continue
+            out.append(f"page {p.addr:#010x}: sequence {p.seq}, {len(p.records)} records, "
+                       f"{len(p.torn)} torn, {p.free} free{mark}")
+            if p is self.current:
+                out += ["  " + r.text(layout) for r in p.records]
+                out += [f"  #{i:3d} torn" for i in p.torn]
+        return "\n".join(out)
+
+
+def decode_records(raw1: bytes, raw2: bytes) -> Records:
+    """Of two pages with a valid header, the higher sequence number is current."""
+    p1 = decode_page(fwu.STATUS_PAGES[0], raw1)
+    p2 = decode_page(fwu.STATUS_PAGES[1], raw2)
+    valid = [p for p in (p1, p2) if p.seq is not None]
+    current = max(valid, key=lambda p: p.seq) if valid else None
+    return Records((p1, p2), current)
+
+
+# --- what the records say (section 4.3), and the boot decision (section 5) --------
+
+@dataclass
+class Loc:
+    state: str = "empty"     # empty, downloading, ready, trial, confirmed, fallback, rejected, backup, copy, invalid
+    crc: int | None = None
+    length: int = 0
+
+
+@dataclass
+class Replay:
+    layout: int
+    locs: dict[int, Loc]
+    confirmed_crc: int | None = None
+    confirmed_loc: int | None = None
+    trial_loc: int | None = None
+    trial_crc: int | None = None
+    attempts: int = 0
+    install_loc: int | None = None
+    install_crc: int | None = None
+    last_result: int = fwu.LAST_NONE
+    named_crcs: set = field(default_factory=set)      # layout 2: every CRC a record names and no confirm took
+
+    def named(self, loc: int, crc: int) -> bool:
+        if self.layout == fwu.LAYOUT_COPY_INSTALL:
+            return crc in self.named_crcs
+        lo = self.locs.get(loc)
+        return lo is not None and lo.state != "empty" and lo.crc == crc
+
+    def copy_of_confirmed(self) -> int | None:
+        """Layout 2: the holding area with a checked copy of the confirmed firmware."""
+        for n in (2, 3):
+            lo = self.locs.get(n)
+            if lo and lo.state == "copy" and lo.crc == self.confirmed_crc:
+                return n
+        return None
+
+    def fallback(self) -> int | None:
+        """Layout 1: the slot keeping the previous firmware."""
+        for n in (1, 2):
+            if self.locs[n].state == "fallback":
+                return n
+        return None
+
+    def text(self) -> str:
+        names = LOCATION_NAMES[self.layout]
+        parts = [f"{names[n]}: {lo.state}" + (f" {lo.crc:#010x}" if lo.crc is not None else "")
+                 for n, lo in self.locs.items()]
+        conf = f"{self.confirmed_crc:#010x}" if self.confirmed_crc is not None else "none"
+        return "; ".join(parts) + f"; confirmed {conf}; last result {fwu.LAST_NAMES.get(self.last_result)}"
+
+
+def replay(layout: int, records: list[Record]) -> Replay:
+    """Replay the records in order into what each slot or area holds."""
+    rp = Replay(layout, {n: Loc() for n in LOCATIONS[layout]})
+    for r in records:
+        lo = rp.locs.get(r.loc)
+        if r.type == RESULT:
+            rp.last_result = r.count
+            continue
+        if layout == fwu.LAYOUT_AB:
+            if lo is None:
+                continue
+            if r.type == DL_START:
+                lo.state, lo.crc, lo.length = "downloading", r.crc, r.length
+            elif r.type == INSTALL:
+                lo.state, lo.crc, lo.length = "ready", r.crc, r.length
+                rp.install_loc, rp.install_crc = r.loc, r.crc
+            elif r.type == TRIAL:
+                lo.state, lo.crc = "trial", r.crc
+                rp.trial_loc, rp.trial_crc, rp.attempts = r.loc, r.crc, 0
+                rp.install_loc = rp.install_crc = None
+            elif r.type == ATTEMPT:
+                rp.attempts = r.count
+            elif r.type in (CONFIRM, ADOPT):
+                for n, other in rp.locs.items():
+                    if n != r.loc and other.state == "confirmed":
+                        other.state = "fallback"
+                lo.state, lo.crc = "confirmed", r.crc
+                rp.confirmed_crc, rp.confirmed_loc = r.crc, r.loc
+                if rp.trial_loc == r.loc:
+                    rp.trial_loc = rp.trial_crc = None
+                    rp.attempts = 0
+            elif r.type in (TRIAL_FAILED, REJECT):
+                lo.state, lo.crc = "rejected", r.crc
+                if rp.trial_loc == r.loc:
+                    rp.trial_loc = rp.trial_crc = None
+                    rp.attempts = 0
+                if rp.install_loc == r.loc:
+                    rp.install_loc = rp.install_crc = None
+            elif r.type == KNOWN:
+                lo.state, lo.crc = "fallback", r.crc
+        else:
+            if r.type == ADOPT:                 # supersedes every older record
+                rp = Replay(layout, {n: Loc() for n in LOCATIONS[layout]}, last_result=rp.last_result)
+                rp.locs[1] = Loc("confirmed", r.crc, r.length)
+                rp.confirmed_crc, rp.confirmed_loc = r.crc, 1
+                continue
+            if r.type == DL_START and lo is not None:
+                lo.state, lo.crc, lo.length = "downloading", r.crc, r.length
+                rp.named_crcs.add(r.crc)
+            elif r.type == INSTALL and lo is not None:
+                lo.state, lo.crc, lo.length = "ready", r.crc, r.length
+                rp.install_loc, rp.install_crc = r.loc, r.crc
+                rp.named_crcs.add(r.crc)
+            elif r.type == TRIAL:
+                rp.locs[1] = Loc("trial", r.crc, r.length)
+                rp.trial_loc, rp.trial_crc, rp.attempts = r.loc, r.crc, 0
+                rp.install_loc = rp.install_crc = None
+                rp.named_crcs.add(r.crc)
+            elif r.type == ATTEMPT:
+                rp.attempts = r.count
+            elif r.type == CONFIRM:
+                rp.locs[1] = Loc("confirmed", r.crc, r.length)
+                if rp.trial_loc in rp.locs and rp.trial_loc != 1:
+                    rp.locs[rp.trial_loc].state = "copy"
+                    rp.locs[rp.trial_loc].crc = r.crc
+                rp.confirmed_crc, rp.confirmed_loc = r.crc, 1
+                rp.named_crcs.discard(r.crc)
+                rp.trial_loc = rp.trial_crc = None
+                rp.attempts = 0
+            elif r.type == TRIAL_FAILED:
+                rp.locs[1] = Loc("rejected", r.crc, r.length)
+                rp.named_crcs.add(r.crc)
+                rp.trial_loc = rp.trial_crc = None
+                rp.attempts = 0
+            elif r.type == INVALIDATE and lo is not None:
+                lo.state = "invalid"
+                if rp.install_loc == r.loc:
+                    rp.install_loc = rp.install_crc = None
+            elif r.type == BACKUP_START and lo is not None:
+                lo.state, lo.crc, lo.length = "backup", r.crc, r.length
+            elif r.type == BACKUP_DONE and lo is not None:
+                lo.state, lo.crc, lo.length = "copy", r.crc, r.length
+    return rp
+
+
+@dataclass(frozen=True)
+class FlashImage:
+    """An image as read from flash: its header, and whether its CRC holds."""
+    addr: int
+    valid: bool
+    version: tuple[int, int, int] | None = None
+    length: int = 0
+    crc: int | None = None
+    sha256: str = ""
+    why: str = ""
+
+    def text(self) -> str:
+        if not self.valid:
+            return f"{self.addr:#010x}: no valid image ({self.why})"
+        return f"{self.addr:#010x}: v{fwu.version_text(self.version)}, {self.length} B, CRC {self.crc:#010x}"
+
+
+@dataclass(frozen=True)
+class Decision:
+    action: str             # st_bootloader, trial, start, adopt, restore, stop
+    loc: int | None = None
+    crc: int | None = None  # the image that must run after the reset (None: nothing runs)
+    why: str = ""
+
+    def text(self) -> str:
+        crc = f" {self.crc:#010x}" if self.crc is not None else ""
+        return f"{self.action}{'' if self.loc is None else f' loc {self.loc}'}{crc}: {self.why}"
+
+
+def predict(rp: Replay, images: dict[int, FlashImage], request_st: bool, external_power: bool,
+            failed_starts: int = 0) -> Decision:
+    """What the boot stage must do at the next reset (section 5 of the layout's doc).
+
+    `images` maps each record location to what is in flash there."""
+    def ok(loc, crc=None):
+        im = images.get(loc)
+        return im is not None and im.valid and (crc is None or im.crc == crc)
+
+    def nothing():
+        return Decision("st_bootloader" if external_power else "stop", why="nothing valid to start")
+
+    if request_st and external_power:
+        return Decision("st_bootloader", why="ST's bootloader asked for, with external power")
+
+    if rp.layout == fwu.LAYOUT_AB:
+        if rp.install_loc is not None and ok(rp.install_loc, rp.install_crc) and rp.install_crc != rp.confirmed_crc:
+            return Decision("trial", rp.install_loc, rp.install_crc, "install pending: first start on trial")
+        if rp.trial_loc is not None and rp.attempts < TRIAL_STARTS and ok(rp.trial_loc, rp.trial_crc):
+            return Decision("trial", rp.trial_loc, rp.trial_crc, f"trial on, {rp.attempts} start(s) so far")
+        for loc in (1, 2):
+            im = images.get(loc)
+            if im is not None and im.valid and not rp.named(loc, im.crc):
+                return Decision("adopt", loc, im.crc, "a valid image no record names")
+        if rp.confirmed_loc is not None and ok(rp.confirmed_loc, rp.confirmed_crc):
+            if failed_starts >= BOOT_LOOP_LIMIT and external_power:
+                return Decision("st_bootloader", why=f"{failed_starts} starts in a row never got healthy")
+            return Decision("start", rp.confirmed_loc, rp.confirmed_crc, "the confirmed firmware")
+        fb = rp.fallback()
+        if fb is not None and ok(fb, rp.locs[fb].crc):
+            return Decision("adopt", fb, rp.locs[fb].crc, "the confirmed firmware is damaged: the fallback")
+        return nothing()
+
+    # layout 2, copy-install
+    copy = rp.copy_of_confirmed()
+    if rp.install_loc is not None and ok(rp.install_loc, rp.install_crc) and copy is not None \
+            and copy != rp.install_loc:
+        return Decision("trial", 1, rp.install_crc, "install pending: copied in, first start on trial")
+    if rp.trial_crc is not None:
+        if rp.attempts < TRIAL_STARTS and ok(1, rp.trial_crc):
+            return Decision("trial", 1, rp.trial_crc, f"trial on, {rp.attempts} start(s) so far")
+        if copy is not None and ok(copy, rp.confirmed_crc):
+            return Decision("restore", copy, rp.confirmed_crc, "the trial failed: restore the previous firmware")
+    app = images.get(1)
+    if app is not None and app.valid:
+        if app.crc == rp.confirmed_crc:
+            if failed_starts >= BOOT_LOOP_LIMIT and external_power:
+                return Decision("st_bootloader", why=f"{failed_starts} starts in a row never got healthy")
+            return Decision("start", 1, app.crc, "the confirmed firmware")
+        if not rp.named(1, app.crc):
+            return Decision("adopt", 1, app.crc, "a valid image no record names")
+    if copy is not None and ok(copy, rp.confirmed_crc):
+        return Decision("restore", copy, rp.confirmed_crc, "restore the confirmed firmware from its copy")
+    return nothing()
+
+
+# --- hand-off registers (section 6) ----------------------------------------------
+
+HANDOFF_ADDR = 0x46007D60       # TAMP_BKP24R
+HANDOFF_SIZE = 32
+HANDOFF_MAGIC = 0x46484453      # "SDHF"
+REQUEST_ST_BOOTLOADER = 0xB0071D0F
+VTOR_ADDR = 0xE000ED08
+ST_ROM = (0x0BF90000, 0x0BFA0000)   # STM32U5 system memory: ST's bootloader
+
+# RCC_CSR reset flags the boot stage copies (RM0456, RCC_CSR bits 25-31)
+RESET_FLAGS = {25: "option bytes", 26: "pin", 27: "brown-out", 28: "software",
+               29: "independent watchdog", 30: "window watchdog", 31: "low power"}
+IWDG_FLAG, SOFTWARE_FLAG, PIN_FLAG, BOR_FLAG = 1 << 29, 1 << 28, 1 << 26, 1 << 27
+
+
+@dataclass(frozen=True)
+class Handoff:
+    valid: bool
+    reset_cause: int = 0
+    request: int = 0
+    failed_starts: int = 0
+
+    @property
+    def causes(self) -> list[str]:
+        return [name for bit, name in RESET_FLAGS.items() if self.reset_cause & (1 << bit)]
+
+    @property
+    def st_requested(self) -> bool:
+        return self.valid and self.request == REQUEST_ST_BOOTLOADER
+
+    def text(self) -> str:
+        if not self.valid:
+            return "hand-off block not valid (defaults: no request, count 0)"
+        return (f"reset cause {', '.join(self.causes) or 'none'} ({self.reset_cause:#010x}); "
+                f"ST's bootloader {'requested' if self.st_requested else 'not requested'}; "
+                f"{self.failed_starts} start(s) not yet healthy")
+
+
+def decode_handoff(raw: bytes) -> Handoff:
+    magic, cause, req, failed, check = struct.unpack_from("<5I", raw)
+    if magic != HANDOFF_MAGIC or check != (~(magic ^ cause ^ req ^ failed)) & 0xFFFFFFFF:
+        return Handoff(False)
+    return Handoff(True, cause, req, failed)
+
+
+# --- snapshots and invariants (test architecture section 5) -----------------------
+
+@dataclass
+class Snapshot:
+    tag: str
+    layout: int
+    pages: tuple[bytes, bytes]
+    images: dict[int, FlashImage]          # by record location
+    boot_sha: str = ""
+    infomem: bytes = b""
+    handoff: Handoff = Handoff(False)
+    taken: float = 0.0
+
+    @property
+    def records(self) -> Records:
+        return decode_records(*self.pages)
+
+    @property
+    def replay(self) -> Replay:
+        return replay(self.layout, self.records.records)
+
+    def text(self) -> str:
+        lines = [f"snapshot {self.tag}:"]
+        lines += ["  " + LOCATION_NAMES[self.layout][n] + ": " + im.text() for n, im in self.images.items()]
+        lines.append("  hand-off: " + self.handoff.text())
+        lines.append("  " + self.replay.text())
+        return "\n".join(lines)
+
+
+def image_from_bytes(addr: int, head: bytes, read_rest) -> FlashImage:
+    """`head` is the first 0x420 bytes at addr; read_rest(length) returns the whole image."""
+    magic, _hv, _prod, ma, mi, pa, length, crc, link, _r = struct.unpack_from(fwu.HEADER_FMT, head, fwu.HEADER_OFFSET)
+    if magic != fwu.HEADER_MAGIC:
+        return FlashImage(addr, False, why="no header" if head[:8] == b"\xff" * 8 else f"magic {magic:#010x}")
+    if link != addr or length % fwu.WRITE_UNIT or length < fwu.HEADER_OFFSET + fwu.HEADER_SIZE or length > 2016 * 1024:
+        return FlashImage(addr, False, (ma, mi, pa), length, crc, why=f"header: link {link:#010x}, length {length}")
+    data = read_rest(length)
+    ok = fwu.image_crc(data) == crc
+    return FlashImage(addr, ok, (ma, mi, pa), length, crc, hashlib.sha256(data).hexdigest(),
+                      "" if ok else "CRC fails")
+
+
+def check_invariants(before: Snapshot, after: Snapshot, status: fwu.Status | None = None,
+                     changed: set = frozenset(), unit_state: str = "running") -> list[str]:
+    """The invariants the flash and the status reply can show. Returns what failed.
+
+    `changed` names what this step may change: "infomem", "boot", or record
+    locations (1, 2, 3) whose image may be rewritten."""
+    bad = []
+    lay = after.layout
+    rec = after.records
+    rp = after.replay
+
+    # I1 the unit ends running a confirmed image, in ST's bootloader, or waiting on battery
+    if unit_state == "running":
+        if status is None:
+            bad.append("I1: the unit runs but gave no status")
+        elif status.running != fwu.RUNNING_CONFIRMED or status.session != fwu.SESSION_IDLE:
+            bad.append(f"I1: unit not settled on a confirmed image: {status.text()}")
+    elif unit_state not in ("st_bootloader", "stop"):
+        bad.append(f"I1: unit in no allowed state ({unit_state})")
+
+    # I2 infomem, I3 the boot stage
+    if "infomem" not in changed and before.infomem and after.infomem and before.infomem != after.infomem:
+        diff = [i for i, (a, b) in enumerate(zip(before.infomem, after.infomem)) if a != b]
+        bad.append(f"I2: infomem changed at {len(diff)} byte(s), first at offset {diff[0]:#x}")
+    if "boot" not in changed and before.boot_sha and after.boot_sha and before.boot_sha != after.boot_sha:
+        bad.append("I3: the boot stage changed")
+
+    # I4 nothing a record names is adopted; I5 no trial image starts more than twice
+    named: dict[int, int] = {}
+    starts = 0
+    for r in rec.records:
+        if r.type in NAMING:
+            named[r.crc] = r.index
+        elif r.type == CONFIRM:
+            named.pop(r.crc, None)
+        elif r.type == ADOPT and r.crc in named:
+            bad.append(f"I4: record #{r.index} adopts CRC {r.crc:#010x}, named by record #{named[r.crc]}")
+        if r.type == TRIAL:
+            starts = 0
+        elif r.type == ATTEMPT:
+            starts += 1
+            if r.count > TRIAL_STARTS or starts > TRIAL_STARTS:
+                bad.append(f"I5: record #{r.index}: trial start {max(r.count, starts)} (at most {TRIAL_STARTS})")
+        elif r.type in (CONFIRM, TRIAL_FAILED):
+            starts = 0
+
+    # I6 the previous confirmed image stays intact until a new one is confirmed
+    brp = before.replay
+    if brp.confirmed_crc is not None and rp.confirmed_crc == brp.confirmed_crc:
+        loc = brp.confirmed_loc if lay == fwu.LAYOUT_AB else 1
+        b, a = before.images.get(loc), after.images.get(loc)
+        if b and b.valid and (a is None or a.sha256 != b.sha256) and loc not in changed:
+            bad.append(f"I6: the confirmed image at {LOCATION_NAMES[lay][loc]} changed before a new one was confirmed")
+
+    # I7 the pages decode, at most one torn entry, at the end of the current page
+    if rec.current is None and any(not p.blank for p in rec.pages):
+        bad.append("I7: neither status page has a valid header, and they are not both erased")
+    if rec.current is not None:
+        torn = rec.current.torn
+        last_written = rec.current.first_free - 1
+        if len(torn) > 1:
+            bad.append(f"I7: {len(torn)} torn entries in the current page: {torn}")
+        elif torn and torn[0] != last_written:
+            bad.append(f"I7: torn entry #{torn[0]} is not the last written (#{last_written})")
+
+    # I8 the status reply agrees with the flash
+    if status is not None and rec.current is not None:
+        if status.last_update != rp.last_result:
+            bad.append(f"I8: status says last update {fwu.LAST_NAMES.get(status.last_update)}, "
+                       f"records say {fwu.LAST_NAMES.get(rp.last_result)}")
+        if status.running == fwu.RUNNING_CONFIRMED and rp.confirmed_crc is not None:
+            running = [im for im in after.images.values() if im.valid and im.crc == rp.confirmed_crc]
+            if not running:
+                bad.append(f"I8: status says confirmed, but no valid image has the confirmed CRC {rp.confirmed_crc:#010x}")
+            elif status.version != running[0].version:
+                bad.append(f"I8: status says v{fwu.version_text(status.version)}, "
+                           f"the confirmed image is v{fwu.version_text(running[0].version)}")
+
+    # I12 the update writes only its target
+    for loc, b in before.images.items():
+        a = after.images.get(loc)
+        if loc in changed or a is None:
+            continue
+        if (b.valid, b.sha256) != (a.valid, a.sha256):
+            bad.append(f"I12: {LOCATION_NAMES[lay][loc]} changed: {b.text()} -> {a.text()}")
+    return bad
+
+
+# --- the bench --------------------------------------------------------------------
+
+DEFAULT_BENCH_FILE = Path(r"C:\hil\fwu-bench.json")
+CLI_DEFAULT = Path(r"C:\Program Files\STMicroelectronics\STM32Cube\STM32CubeProgrammer\bin\STM32_Programmer_CLI.exe")
+
+
+@dataclass
+class BenchConfig:
+    """The bench file: JSON, kept out of the repository (fwu_bench.example.json shows one)."""
+    usb_port: str = ""
+    release_hex: str = ""                 # the combined hex of the build under test
+    layout: int = 0                       # the layout that build has: 1 A/B, 2 copy-install
+    stlink_cli: str = str(CLI_DEFAULT)
+    stlink_serial: str | None = None
+    dfu_port: str = "USB1"
+    evidence_root: str = r"C:\hil\fwu-runs"
+    infomem_master: str | None = None     # C:\hil\fwu-images\unit\<unit>_infomem.bin
+    baseline_hex: str | None = None       # a release from before the boot stage (migration)
+    debug_hex: str | None = None          # a Debug combined hex of the same build (wdg_debug)
+    bt_classic_port: str | None = None    # the paired Classic SPP COM port
+    ble_mac: str | None = None            # the unit's MAC, for BLE through bleak
+    dock_port: str | None = None          # the dock's COM port (dock cases)
+    attended: bool = False                # an operator is present: run the P cases
+    test_builds: dict = field(default_factory=dict)   # hang_after_start, never_confirms, crash_loop -> hex
+    timeouts: dict = field(default_factory=dict)      # overrides of Bench.TIMEOUTS
+
+    @classmethod
+    def load(cls, path: Path) -> "BenchConfig":
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        known = {f for f in cls.__dataclass_fields__}
+        unknown = set(raw) - known - {"comment", "_comment"}
+        if unknown:
+            raise ValueError(f"{path}: unknown keys {sorted(unknown)}")
+        return cls(**{k: v for k, v in raw.items() if k in known})
+
+
+def bench_argv(argv: list[str]) -> tuple[Path, list[str]]:
+    """Take --bench FILE out of argv; else FWU_BENCH, else C:\\hil\\fwu-bench.json."""
+    out, path, i = [], None, 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--bench" and i + 1 < len(argv):
+            path = argv[i + 1]
+            i += 2
+            continue
+        if a.startswith("--bench="):
+            path = a.split("=", 1)[1]
+        else:
+            out.append(a)
+        i += 1
+    return Path(path or os.environ.get("FWU_BENCH") or DEFAULT_BENCH_FILE), out
+
+
+class UnitOutOfService(Exception):
+    """Recovery failed: the run stops rather than mark later cases failed (section 10)."""
+
+
+class Evidence:
+    """One folder per run, one per case: every command and reply, every prompt,
+    the flash before and after, all with times (test architecture section 8)."""
+
+    def __init__(self, root: Path, run_name: str):
+        stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.run_dir = Path(root) / f"{run_name}_{stamp}"
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.case_dir = self.run_dir
+        self._log = None
+        self.open_case("_run")
+
+    def open_case(self, name: str) -> Path:
+        if self._log:
+            self._log.close()
+        self.case_dir = self.run_dir / name
+        self.case_dir.mkdir(parents=True, exist_ok=True)
+        self._log = open(self.case_dir / "events.jsonl", "a", encoding="utf-8")
+        return self.case_dir
+
+    def log(self, event: str, **data) -> None:
+        rec = {"t": round(time.time(), 3), "event": event, **data}
+        self._log.write(json.dumps(rec, default=str) + "\n")
+        self._log.flush()
+
+    def save(self, name: str, data: bytes | str) -> Path:
+        p = self.case_dir / name
+        if isinstance(data, str):
+            p.write_text(data, encoding="utf-8")
+        else:
+            p.write_bytes(data)
+        return p
+
+    def close(self) -> None:
+        if self._log:
+            self._log.close()
+            self._log = None
+
+
+class LoggedDock:
+    """A DockSerial whose every frame goes into the evidence."""
+
+    def __init__(self, dock, ev: Evidence, link: str = "usb"):
+        self.d, self.ev, self.link = dock, ev, link
+
+    def request(self, cmd, comp, prop, data=b""):
+        self.ev.log("tx", link=self.link, frame=fwu.frame(cmd, comp, prop, data).hex())
+        r = self.d.request(cmd, comp, prop, data)
+        self.ev.log("rx", link=self.link, code=r.name, comp=r.comp, prop=r.prop, data=r.data.hex())
+        return r
+
+    def close(self):
+        self.d.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class LoggedPort:
+    """A serial-like Bluetooth port whose writes, and the bytes read after each,
+    go into the evidence."""
+
+    def __init__(self, port, ev: Evidence, link: str):
+        self.p, self.ev, self.link = port, ev, link
+        self._rx = bytearray()
+
+    def _flush_rx(self):
+        if self._rx:
+            self.ev.log("rx", link=self.link, bytes=bytes(self._rx).hex())
+            self._rx.clear()
+
+    def write(self, b):
+        self._flush_rx()
+        self.ev.log("tx", link=self.link, bytes=bytes(b).hex())
+        return self.p.write(b)
+
+    def read(self, n=1):
+        b = self.p.read(n)
+        self._rx += b
+        return b
+
+    def reset_input_buffer(self):
+        self.p.reset_input_buffer()
+
+    def close(self):
+        self._flush_rx()
+        self.p.close()
+
+
+class Bench:
+    """The unit and everything wired to it."""
+
+    TIMEOUTS = {
+        "port_gone": 20.0,          # after End, the CDC port goes within about 2 s
+        "settle": 300.0,            # End to a settled confirmed image (two 65 s starts in a rollback)
+        "back": 90.0,               # a reset to the CDC port back
+        "dfu": 30.0,                # ST's DFU to appear
+        "session_idle": 60.0,       # a session with no command ends
+        "bt_reply": 3.0,            # Bluetooth: no reply in this long counts as none
+        "boot_loop": 900.0,         # 10 crash-looping starts to ST's bootloader
+    }
+
+    def __init__(self, cfg: BenchConfig, ev: Evidence | None = None, quiet: bool = False):
+        self.cfg = cfg
+        self.cli = Path(cfg.stlink_cli)
+        self.timeouts = {**self.TIMEOUTS, **cfg.timeouts}
+        self.ev = ev
+        self.quiet = quiet
+        self.timings: list[dict] = []          # every whole update, for the timing cases
+        self.bt_no_reply: dict[str, int] = {}  # Bluetooth commands that got no reply, per link
+        self.dev1316: list[dict] = []          # ST's bootloader missed the jump after DFU
+        self.erases: dict[str, int] = {}       # pages erased, per region (flash wear, section 10)
+        self.out_of_service = ""
+        self._release_mem = None
+
+    # --- what the bench has -----------------------------------------------------
+    def has(self, need: str) -> bool:
+        c = self.cfg
+        return {
+            "baseline": bool(c.baseline_hex), "debug_build": bool(c.debug_hex),
+            "classic": bool(c.bt_classic_port), "ble": bool(c.ble_mac), "dock": bool(c.dock_port),
+            "infomem_master": bool(c.infomem_master), "attended": c.attended,
+        }.get(need, need.startswith("test_build:") and bool(c.test_builds.get(need.split(":", 1)[1])))
+
+    def say(self, text: str) -> None:
+        if not self.quiet:
+            print(f"[{_dt.datetime.now():%H:%M:%S}] {text}", flush=True)
+        if self.ev:
+            self.ev.log("note", text=text)
+
+    def prompt(self, text: str, ask: str = "press Enter when done") -> str:
+        """An operator step: timestamped in the evidence, before and after."""
+        if not self.cfg.attended:
+            raise RuntimeError("an operator step on an unattended run")
+        if self.ev:
+            self.ev.log("prompt", text=text)
+        print("\n" + "=" * 72 + f"\nOPERATOR [{_dt.datetime.now():%H:%M:%S}]: {text}\n" + "=" * 72, flush=True)
+        answer = input(f"  ({ask}) > ").strip()
+        if self.ev:
+            self.ev.log("prompt_done", text=text, answer=answer)
+        return answer
+
+    def ask_yes(self, question: str) -> bool:
+        return self.prompt(question, "y/n").lower().startswith("y")
+
+    # --- release file -------------------------------------------------------------
+    @property
+    def release_mem(self) -> dict[int, int]:
+        if self._release_mem is None:
+            self._release_mem = fwu.read_hex(self.cfg.release_hex)
+        return self._release_mem
+
+    def release_for(self, cap: fwu.Capability) -> fwu.Image:
+        return fwu.release_image(self.cfg.release_hex, cap)
+
+    def running_build(self, cap: fwu.Capability) -> fwu.Image:
+        """The release's build for the slot the unit runs from (A/B), or the app (copy-install)."""
+        addr = fwu.APP_ADDR if cap.layout == fwu.LAYOUT_COPY_INSTALL else \
+            (fwu.SLOT_A_ADDR if cap.running_slot == 1 else fwu.SLOT_B_ADDR)
+        return fwu.image_at(self.release_mem, addr)
+
+    @property
+    def release_version(self) -> tuple[int, int, int]:
+        return fwu.image_at(self.release_mem, fwu.APP_ADDR).version
+
+    @property
+    def boot_version(self) -> int:
+        return struct.unpack_from("<I", bytes(self.release_mem.get(fwu.BOOT_MARKER_ADDR + 4 + i, 0xFF)
+                                             for i in range(4)))[0]
+
+    # --- the USB link -------------------------------------------------------------
+    def usb(self, port: str | None = None, timeout_s: float = 2.0):
+        d = fwu.DockSerial(port or self.cfg.usb_port, timeout_s)
+        return LoggedDock(d, self.ev, "usb" if port is None else port) if self.ev else d
+
+    def usb_present(self) -> bool:
+        return fwu.port_present(self.cfg.usb_port)
+
+    def wait_usb(self, present: bool = True, timeout_s: float | None = None) -> bool:
+        return fwu.wait_port(self.cfg.usb_port, present, timeout_s or self.timeouts["back"])
+
+    def capability(self) -> fwu.Capability | None:
+        with self.usb() as d:
+            return fwu.FwuLink(d).capability()
+
+    def status(self) -> fwu.Status:
+        with self.usb() as d:
+            return fwu.FwuLink(d).status()
+
+    def try_status(self) -> fwu.Status | None:
+        try:
+            return self.status() if self.usb_present() else None
+        except (fwu.FwuError, fwu.DockError, OSError):
+            return None
+
+    def enter_st_bootloader(self, seconds: int = 1, port: str | None = None) -> fwu.Reply:
+        """Dock command 0x09 (UART_PROP_ENTER_BOOTLOADER) over USB."""
+        with self.usb(port) as d:
+            return d.request(fwu.CMD_SET, 0x01, 0x09, bytes([seconds]))
+
+    def wait_settled(self, want_version=None, end_time: float | None = None) -> fwu.Outcome:
+        out = fwu.wait_outcome(self.cfg.usb_port, end_time or time.monotonic(), want_version,
+                               timeout_s=self.timeouts["settle"], gone_timeout_s=0.1)
+        if self.ev:
+            self.ev.log("settled", status=out.status.text(), states=out.states)
+        return out
+
+    # --- the Bluetooth link ---------------------------------------------------------
+    def _open_bt_port(self, link: str):
+        if link == "classic":
+            import serial
+            return serial.Serial(self.cfg.bt_classic_port, 1000000, timeout=self.timeouts["bt_reply"])
+        if link == "ble":
+            rig = Path(__file__).resolve().parents[3] / "Test" / "hil"
+            if str(rig) not in sys.path:
+                sys.path.insert(0, str(rig))
+            from rig import ble
+            return ble.BleSerial(self.cfg.ble_mac, timeout=self.timeouts["bt_reply"])
+        raise ValueError(link)
+
+    def bt(self, link: str, **kw) -> fwu.FwuBtLink:
+        """A connected FwuBtLink that reconnects by closing and reopening the link."""
+        holder = {}
+
+        def open_port():
+            if holder.get("port") is not None:
+                try:
+                    holder["port"].close()
+                except Exception:   # noqa: BLE001 - the link may be gone already
+                    pass
+                time.sleep(1.0)
+            p = self._open_bt_port(link)
+            if self.ev:
+                p = LoggedPort(p, self.ev, link)
+                self.ev.log("bt_connect", link=link)
+            holder["port"] = p
+            return p
+
+        fl = fwu.FwuBtLink(open_port(), reconnect=open_port, **kw)
+        fl.link_name = link
+        return fl
+
+    def bt_close(self, fl: fwu.FwuBtLink) -> None:
+        try:
+            fl.port.close()
+        except Exception:   # noqa: BLE001
+            pass
+
+    def bt_open_until_up(self, link: str, deadline_s: float = 120.0) -> fwu.FwuBtLink:
+        end = time.monotonic() + deadline_s
+        while True:
+            fl = None
+            try:
+                fl = self.bt(link)
+                fl.status()
+                return fl
+            except Exception as e:   # noqa: BLE001 - pyserial, bleak and the client raise their own
+                if fl is not None:
+                    self.bt_close(fl)
+                if time.monotonic() > end:
+                    raise fwu.FwuError(f"{link}: unit not back in {deadline_s:.0f} s ({e})")
+                time.sleep(3.0)
+
+    def bt_simple(self, fl: fwu.FwuBtLink, opcode: int, arg: bytes = b"", answer_len: int = 0) -> bytes:
+        """A one-byte Bluetooth command (start/stop logging, firmware version):
+        the ACK, then `answer_len` bytes of response."""
+        fl.port.reset_input_buffer()
+        fl.port.write(bytes([opcode]) + arg)
+        ack = fl.port.read(1)
+        if ack != bytes([fwu.BT_ACK]):
+            raise fwu.FwuError(f"command {opcode:#04x} answered {ack.hex() or 'nothing'}")
+        rest = fl.port.read(answer_len + fl.crc_mode) if answer_len or fl.crc_mode else b""
+        return rest
+
+    # --- the ST-Link ----------------------------------------------------------------
+    def _cli(self, args: list[str], timeout_s: float = 120) -> str:
+        if self.ev:
+            self.ev.log("stlink", args=" ".join(args))
+        return fwu.run_cli(self.cli, args, timeout_s)
+
+    def _swd(self) -> list[str]:
+        return fwu.swd_conn(self.cfg.stlink_serial)
+
+    def read(self, addr: int, length: int) -> bytes:
+        """Flash or registers through the ST-Link, without stopping the unit."""
+        if length <= 256:
+            return fwu.swd_read(self.cli, addr, length, self.cfg.stlink_serial)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "read.bin"
+            self._cli([*self._swd(), "-u", f"{addr:#010x}", str(length), str(out)], timeout_s=300)
+            data = out.read_bytes()
+        if len(data) != length:
+            raise fwu.FwuError(f"read {len(data)} of {length} bytes at {addr:#010x}")
+        return data
+
+    def hard_reset(self) -> None:
+        self._cli([*self._swd(), "-hardRst"])
+        if self.ev:
+            self.ev.log("reset", how="ST-Link hardware reset")
+
+    def halt(self) -> None:
+        self._cli([*self._swd(), "-halt"])
+
+    def run(self) -> None:
+        self._cli([*self._swd(), "-run"])
+
+    def flash_file(self, path: str | Path, addr: int | None = None) -> None:
+        args = [*self._swd(), "-w", str(path)] + ([f"{addr:#010x}"] if addr is not None else []) + ["-v"]
+        self._cli(args, timeout_s=600)
+
+    def erase_pages(self, addrs: list[int], region: str = "") -> None:
+        self._cli([*self._swd(), "-e", *[str(fwu.page_number(a)) for a in addrs]])
+        self.erases[region or "pages"] = self.erases.get(region or "pages", 0) + len(addrs)
+
+    def erase_image(self, addr: int) -> None:
+        """Erase the first page of an image: its vector table and header go."""
+        self.erase_pages([addr], f"image {addr:#010x}")
+        if self.read(addr + fwu.HEADER_OFFSET, 16) != b"\xff" * 16:
+            raise fwu.FwuError(f"image at {addr:#010x} still has a header after erasing its first page")
+
+    def erase_records(self) -> None:
+        fwu.erase_update_state(self.cli, self.cfg.stlink_serial)
+        self.erases["status pages"] = self.erases.get("status pages", 0) + 2
+
+    def mass_erase(self) -> None:
+        self._cli([*self._swd(), "-e", "all"], timeout_s=300)
+        self.erases["mass"] = self.erases.get("mass", 0) + 1
+
+    def vtor(self) -> int:
+        return struct.unpack("<I", self.read(VTOR_ADDR, 4))[0]
+
+    def in_st_rom(self) -> bool:
+        try:
+            v = self.vtor()
+        except fwu.FwuError:
+            return False
+        return ST_ROM[0] <= v < ST_ROM[1]
+
+    def handoff(self) -> Handoff:
+        return decode_handoff(self.read(HANDOFF_ADDR, HANDOFF_SIZE))
+
+    def read_records(self) -> Records:
+        return decode_records(self.read(fwu.STATUS_PAGES[0], fwu.PAGE_SIZE),
+                              self.read(fwu.STATUS_PAGES[1], fwu.PAGE_SIZE))
+
+    def read_image(self, loc: int) -> FlashImage:
+        addr = LOCATIONS[self.cfg.layout][loc]
+        head = self.read(addr, fwu.HEADER_OFFSET + fwu.HEADER_SIZE)
+        return image_from_bytes(addr, head, lambda n: self.read(addr, n))
+
+    def snapshot(self, tag: str, full: bool = True) -> Snapshot:
+        """The flash as the cases judge it. `full` adds the boot stage and infomem."""
+        lay = self.cfg.layout
+        pages = (self.read(fwu.STATUS_PAGES[0], fwu.PAGE_SIZE), self.read(fwu.STATUS_PAGES[1], fwu.PAGE_SIZE))
+        images = {loc: self.read_image(loc) for loc in LOCATIONS[lay]}
+        snap = Snapshot(tag, lay, pages, images, handoff=self.handoff(), taken=time.time())
+        if full:
+            snap.boot_sha = hashlib.sha256(self.read(fwu.BOOT_ADDR, BOOT_SIZE)).hexdigest()
+            snap.infomem = self.read(fwu.INFOMEM_ADDR, INFOMEM_SIZE)
+        if self.ev:
+            self.ev.save(f"status_pages_{tag}.bin", pages[0] + pages[1])
+            self.ev.save(f"snapshot_{tag}.txt", snap.text() + "\n\n" + snap.records.text(lay))
+        return snap
+
+    # --- ST's DFU -------------------------------------------------------------------
+    def dfu_present(self) -> bool:
+        try:
+            out = fwu.run_cli(self.cli, ["-l", "usb"], timeout_s=30)
+        except fwu.FwuError:
+            return False
+        return f"Device Index           : {self.cfg.dfu_port}" in out or self.cfg.dfu_port in out
+
+    def wait_dfu(self, present: bool = True, timeout_s: float | None = None) -> bool:
+        end = time.monotonic() + (timeout_s or self.timeouts["dfu"])
+        while time.monotonic() < end:
+            if self.dfu_present() == present:
+                return True
+            time.sleep(1.0)
+        return False
+
+    def dfu_flash(self, hex_path: str | Path) -> None:
+        """Flash a file through ST's DFU and leave it. When the bootloader misses
+        the jump (DEV-1316), record it and recover with an ST-Link reset."""
+        self._cli(["-c", f"port={self.cfg.dfu_port}", "-w", str(hex_path), "-v", "-s"], timeout_s=600)
+        if self.wait_usb(True, 20.0):
+            return
+        if self.dfu_present():
+            event = {"file": str(hex_path), "t": time.time()}
+            self.say("DEV-1316: ST's bootloader stayed after DFU; ST-Link reset")
+            self.hard_reset()
+            event["recovered"] = self.wait_usb(True)
+            self.dev1316.append(event)
+            if self.ev:
+                self.ev.log("dev1316", **event)
+
+    # --- known states, switch and recovery (test architecture 2.2 and 10) -------------
+    def flash_clean(self, hex_path: str | Path, infomem: bytes | None = None) -> None:
+        """Save infomem, mass-erase, flash the file, write infomem back, reset."""
+        saved = infomem if infomem is not None else self.read(fwu.INFOMEM_ADDR, INFOMEM_SIZE)
+        if self.cfg.infomem_master:
+            master = Path(self.cfg.infomem_master).read_bytes()
+            if saved != master and saved == b"\xff" * INFOMEM_SIZE:
+                saved = master
+        if self.ev:
+            self.ev.save("infomem_saved.bin", saved)
+        self.mass_erase()
+        self.flash_file(hex_path)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "infomem.bin"
+            p.write_bytes(saved)
+            self.flash_file(p, fwu.INFOMEM_ADDR)
+        if self.read(fwu.INFOMEM_ADDR, INFOMEM_SIZE) != saved:
+            raise fwu.FwuError("infomem did not read back as written")
+        self.hard_reset()
+
+    def switch_to(self, hex_path: str | Path, layout: int) -> list[str]:
+        """The switch procedure. Returns what its checks found wrong (empty: good)."""
+        sha = hashlib.sha256(Path(hex_path).read_bytes()).hexdigest()
+        self.say(f"switch to {hex_path} (layout {layout}, SHA-256 {sha[:16]}...)")
+        saved = self.read(fwu.INFOMEM_ADDR, INFOMEM_SIZE)
+        self.flash_clean(hex_path, saved)
+        bad = []
+        pages = (self.read(fwu.STATUS_PAGES[0], 64), self.read(fwu.STATUS_PAGES[1], 64))
+        if not self.wait_usb(True):
+            return ["the unit did not come back on USB after the switch"]
+        time.sleep(2.0)
+        out = self.wait_settled()
+        cap = self.capability()
+        if cap is None or cap.layout != layout:
+            bad.append(f"capability names layout {cap.layout if cap else 'none'}, expected {layout}")
+        if out.status.last_update != fwu.LAST_NONE:
+            bad.append(f"last update {fwu.LAST_NAMES.get(out.status.last_update)}, expected none")
+        if self.read(fwu.INFOMEM_ADDR, INFOMEM_SIZE) != saved:
+            bad.append("infomem not as saved")
+        if self.read(fwu.BOOT_MARKER_ADDR, 4) != struct.pack("<I", fwu.BOOT_MARKER):
+            bad.append("no boot stage marker")
+        if any(p != b"\xff" * 64 for p in pages):
+            bad.append("status pages not blank before the first start")
+        if self.ev:
+            self.ev.log("switch", to=str(hex_path), sha256=sha, problems=bad)
+        return bad
+
+    def restore_release(self, clear_records: bool = False) -> fwu.Outcome:
+        """Put the build under test back through the ST-Link and wait for it."""
+        self.say("restore the build under test through the ST-Link")
+        if clear_records:
+            self.erase_records()
+        self.flash_file(self.cfg.release_hex)
+        self.hard_reset()
+        if not self.wait_usb(True):
+            raise fwu.FwuError("not back on USB after flashing the release")
+        return self.wait_settled()
+
+    def unit_state(self) -> str:
+        if self.try_status() is not None:
+            return "running"
+        if self.dfu_present():
+            return "st_bootloader"
+        return "silent"
+
+    def in_known_state(self, want_version=None) -> bool:
+        st = self.try_status()
+        return (st is not None and st.running == fwu.RUNNING_CONFIRMED and st.session == fwu.SESSION_IDLE
+                and st.version == (want_version or self.release_version))
+
+    def recover(self) -> None:
+        """After a case that left the unit outside I1: the release through the
+        ST-Link; failing that, a full clean flash. Failing that, out of service."""
+        try:
+            self.restore_release()
+            if self.in_known_state():
+                return
+        except (fwu.FwuError, fwu.DockError, OSError) as e:
+            self.say(f"recovery by flashing the release failed: {e}")
+        try:
+            self.flash_clean(self.cfg.release_hex)
+            if self.wait_usb(True):
+                self.wait_settled()
+            if self.in_known_state():
+                return
+        except (fwu.FwuError, fwu.DockError, OSError) as e:
+            self.say(f"recovery by a clean flash failed: {e}")
+        self.out_of_service = "the unit did not come back after a clean flash of the release"
+        raise UnitOutOfService(self.out_of_service)
+
+
+# --- the bench command line ---------------------------------------------------------
+
+def _main(argv: list[str]) -> int:
+    path, rest = bench_argv(argv)
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("command", choices=["state", "records", "switch", "recover"])
+    ap.add_argument("hex", nargs="?")
+    ap.add_argument("--layout", type=int, help="switch: the layout the hex has")
+    a = ap.parse_args(rest)
+    cfg = BenchConfig.load(path)
+    b = Bench(cfg)
+    if a.command == "records":
+        print(b.read_records().text(cfg.layout))
+    elif a.command == "state":
+        snap = b.snapshot("now", full=False)
+        print(snap.text())
+        st = b.try_status()
+        print("status:", st.text() if st else f"none ({b.unit_state()})")
+        rp = snap.replay
+        print("next reset:", predict(rp, snap.images, snap.handoff.st_requested, b.usb_present(),
+                                     snap.handoff.failed_starts).text())
+    elif a.command == "switch":
+        if not a.hex or not a.layout:
+            ap.error("switch needs HEX and --layout")
+        bad = b.switch_to(a.hex, a.layout)
+        print("switch OK" if not bad else "switch problems:\n  " + "\n  ".join(bad))
+        return 1 if bad else 0
+    elif a.command == "recover":
+        b.recover()
+        print("unit back on", fwu.version_text(b.release_version))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main(sys.argv[1:]))

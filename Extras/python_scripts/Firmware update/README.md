@@ -10,10 +10,18 @@ All the testing for these is tracked in DEV-1667.
 | File | What |
 |---|---|
 | `../Shimmer_common/shimmer_fw_update.py` | The update client, shared by every script that needs it. See below. |
-| `test_fw_update_offline.py` | Unit tests for the image handling, the USB commands and the dock frames. They need no unit and run in `make -C Test/host test`. |
-| `test_fw_update_bt_offline.py` | Unit tests for the Bluetooth commands and the host's retry rules. They run against the document's own bytes and a simulated unit, and also run in `make -C Test/host test`. |
+| `test_fw_update.py` | **The bench suite:** one test per case of the DEV-1667 test architecture, run against a unit. See "Running the bench suite". |
+| `fwu_bench.py` | What the bench suite stands on: the status-page decoder, the boot-decision model, the invariant checks, the ST-Link and ST's DFU, operator prompts, evidence and recovery. Also a small command line (`state`, `records`, `switch`, `recover`). |
+| `fwu_bench.example.json` | An example bench file. Copy it to `C:\hil\fwu-bench.json` and fill it in. |
+| `test_fw_update_offline.py` | Unit tests for the image handling, the USB commands and the dock frames. |
+| `test_fw_update_bt_offline.py` | Unit tests for the Bluetooth commands and the host's retry rules, against the document's own bytes and a simulated unit. |
+| `test_fw_update_bench_offline.py` | Unit tests for `fwu_bench.py`, and checks on the suite's shape: one test per item, the runs, every case skipping without a bench. |
 
-**What the client does**
+The three `*_offline.py` files need no unit, and `make -C Test/host test` runs them, so CI does too.
+
+## The update client
+
+**What it does**
 
 - **USB:** the dock protocol frames on the unit's COM port, and the update commands over them.
 - **Bluetooth:** each command at its fixed length with its CRC-16, and every reply shape in every reply-CRC mode. It follows the host rules:
@@ -42,4 +50,54 @@ All the testing for these is tracked in DEV-1667.
 - an image that hangs at start-up;
 - an image that resets itself at start-up.
 
-The bench suite that runs these against a unit (DEV-1667) will sit in this folder too.
+## Running the bench suite
+
+**The bench.** One Shimmer3R with its battery, an ST-Link on its SWD pins, a USB-C cable and, for the Bluetooth cases, the PC's Bluetooth (the unit paired for Classic, and `bleak` for BLE). The unit runs one option at a time. To move it to the other option, run `fwu_bench.py switch`: it saves infomem, mass-erases the chip, flashes the other build and writes infomem back. Never just flash the other hex over it, because the two options keep different records in the same pages.
+
+**The bench file** (`C:\hil\fwu-bench.json`, or `--bench FILE`, or the `FWU_BENCH` variable) names the build under test (`release_hex` and its `layout`), the ST-Link and what else is wired. A case that needs something the file lacks skips and says what is missing:
+
+- `attended: true` when an operator is present, for the cases that ask for the USB cable, the battery, the SD card or the button;
+- `baseline_hex`, a release from before the boot stage;
+- `debug_hex`;
+- `test_builds` (`hang_after_start`, `crash_loop`);
+- `bt_classic_port`, `ble_mac` and `dock_port`.
+
+**Running it.** The unit's USB-C COM port comes first, as in the other on-device suites:
+
+```
+python test_fw_update.py COM7 --run first-pass -v
+python test_fw_update.py COM7 --run automated
+python test_fw_update.py COM7 --run attended
+python test_fw_update.py COM7 --run bluetooth
+python test_fw_update.py COM7 -k rollback
+python test_fw_update.py --list
+```
+
+| Run | What it runs |
+|---|---|
+| `first-pass` | The ten items that show an option works at all |
+| `automated` | Every G1, G3 and G5 item that needs no operator |
+| `attended` | Every G1, G3 and G5 item that prompts the operator |
+| `verdicts` | `fwu.g1.vos` and `fwu.g1.torn_record` |
+| `bluetooth` | The G4 items, over Classic and over BLE, and the G3 first-pass items again: on an option N + Bluetooth build |
+| `all` | Everything |
+
+**How a case judges the unit.** It uses what the firmware reports and what the flash holds. The flash is read through the ST-Link without stopping the unit, and decoded on the PC from the documents, not from the C code. The two must agree. After each step the suite checks the invariants, and it compares what the boot stage did with what the model says it must.
+
+**Evidence and summary.** Each run writes a folder under `evidence_root`, with one folder per case. Each case folder holds every command and reply, every operator prompt, and the status pages before and after. The run's own folder holds `summary.txt` and `summary.json` (each item's result and the Jira ticket it ticks), and the timing tables.
+
+**Recovery.** When a case leaves the unit off the build under test, the suite puts it back:
+
+1. An update back over USB.
+2. If that fails, the release through the ST-Link.
+3. If that fails, a clean flash.
+
+If none of these brings the unit back, the run stops and reports it out of service.
+
+**Not yet run on a unit.** The suite follows the documents, and assumes the firmware does what they say. To confirm at the first run:
+
+- the timings;
+- `STM32_Programmer_CLI`'s output formats (`-r32`, `-u`, `-l usb`) and its page numbering for bank 2;
+- the ST-Link options `-hardRst`, `-halt` and `-run` against a running unit.
+
+The Bluetooth cases need an option N + Bluetooth build, which doesn't exist yet.
