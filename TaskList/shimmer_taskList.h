@@ -176,6 +176,11 @@ typedef enum TaskId_Tag
    * behind everything, and the escape hatch in the platform's main loop
    * writes one block regardless if the ring ever passes half full. */
   TASK_AUDIO = (0x00000001UL << 27U),
+#if defined(SHIMMER3R)
+  /* DEV-699: the firmware update's backup copy, a few pages per run
+   * (FwUpdate/shimmer_fwu_session.c) */
+  TASK_FW_UPDATE = (0x00000001UL << 28U),
+#endif
 #endif
 } TaskId_t;
 //return the task id of the current task

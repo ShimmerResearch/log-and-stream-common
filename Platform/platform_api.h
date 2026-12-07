@@ -68,6 +68,13 @@ extern "C"
    * the clock but leaves the tick itself up to 100 ms off. */
   uint16_t platform_ledTickElapsedRtcTicks(void);
   void platform_ledTickShift(int16_t rtcTicks);
+  /* Bracket a task step that may block for longer than the platform's
+   * hardware watchdog timeout, such as the factory test. Shimmer3R feeds its
+   * watchdog from passes of the main loop, and between these calls from a
+   * timer interrupt instead. They nest. The defaults do nothing, so a
+   * platform without a watchdog needs no change. */
+  void platform_watchdogLongOperationBegin(void);
+  void platform_watchdogLongOperationEnd(void);
 
 #ifdef __cplusplus
 }

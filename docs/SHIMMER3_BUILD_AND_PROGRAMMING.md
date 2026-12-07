@@ -347,6 +347,24 @@ highest-priority indication there is
 ([SHIMMER3_LED_FEEDBACK.md](SHIMMER3_LED_FEEDBACK.md) §6). Entry through the
 dock protocol shows no purple.
 
+#### Shimmer3R boot stage: flash the combined image (DEV-699, in development)
+
+On the DEV-699 branches the Shimmer3R firmware runs behind a 32 KB boot stage,
+at `0x08008000`, and the boot stage starts it only if its image header carries
+the right length and CRC ([SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md)).
+The project's build makes the boot stage too (`makefile.targets`) and writes,
+next to the usual `LogAndStream_Shimmer3R.hex`:
+
+| File | What it is | Flash it with |
+|---|---|---|
+| `LogAndStream_Shimmer3R_combined.hex` | Boot stage and stamped firmware | SWD, ST's USB DFU, the dock, the factory. The Debug and Release launch configurations flash this one |
+| `LogAndStream_Shimmer3R_update.hex` | The stamped firmware alone | An update through the running firmware; ST's DFU on a unit that already has the boot stage |
+| `LogAndStream_Shimmer3R.hex` | The firmware as linked, not stamped | Nothing: the boot stage will not start it |
+
+A release names the combined image as releases always have, and adds
+`_update.hex`. Stamping needs Python 3; a build without it says so and skips the
+two files.
+
 #### Sometimes the new image doesn't start after a USB DFU write (DEV-1316)
 
 After a USB DFU write and verify, the new image is started by asking ST's
