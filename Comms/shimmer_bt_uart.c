@@ -29,6 +29,7 @@
 #include "shimmer_definitions.h"
 #endif
 
+#include "Configuration/shimmer_exg_regs.h"
 #include "log_and_stream_externs.h"
 #include "log_and_stream_includes.h"
 #include "shimmer_definitions.h"
@@ -1511,26 +1512,32 @@ void ShimBt_processCmd(void)
           ShimConfig_storedConfigSet(
               (uint8_t *) &args[3], exgConfigOffset + exgStartAddr, exgLength);
 
-          /* Check if unit is SR47-4 or greater.
-           * If so, amend configuration byte 2 of ADS chip 1 to have bit 3 set
-           * to 1. This ensures clock lines on ADS chip are correct
-           */
-          if (exgChip == 0 && (ShimBrd_getDaughtCardId()->exp_brd_id == EXP_BRD_EXG_UNIFIED)
-              && (ShimBrd_getDaughtCardId()->exp_brd_major >= 4))
-          {
-            storedConfigPtr->exgADS1292rRegsCh1.config2 |= 8;
+          /* This chip's CONFIG2, corrected (Configuration/shimmer_exg_regs.h):
+           * - the reference held at 2.42 V on either chip, since 4.033 V
+           *   needs a 5 V analog supply that no Shimmer board has (DEV-1692);
+           * - on chip 1 of an SR47-4 or later, bit 3 set, so that the tied
+           *   clock lines clock chip 2. */
+          uint16_t exgConfig2Offset = exgConfigOffset + 1;
+          uint8_t exgClockLinesTied = exgChip == 0
+              && (ShimBrd_getDaughtCardId()->exp_brd_id == EXP_BRD_EXG_UNIFIED)
+              && (ShimBrd_getDaughtCardId()->exp_brd_major >= 4);
+          uint8_t exgConfig2 = ShimExgRegs_correctConfig2(
+              storedConfigPtr->rawBytes[exgConfig2Offset], exgChip, exgClockLinesTied);
+          uint8_t exgConfig2Corrected = exgClockLinesTied
+              || exgConfig2 != storedConfigPtr->rawBytes[exgConfig2Offset];
+          storedConfigPtr->rawBytes[exgConfig2Offset] = exgConfig2;
 
-            /* CONFIG2 is register index 1. The writes below only cover the
-             * register window the host asked to write, so commit the forced
-             * bit on its own when CONFIG2 falls outside that window -
-             * otherwise the correction is lost at the next reboot. */
-            if (exgStartAddr > 1 || (uint16_t) (exgStartAddr + exgLength) <= 1)
-            {
-              InfoMem_write(NV_EXG_ADS1292R_1_CONFIG2,
-                  &storedConfigPtr->rawBytes[NV_EXG_ADS1292R_1_CONFIG2], 1);
-              ShimSdHead_sdHeadTextSetByte(SDH_EXG_ADS1292R_1_CONFIG2,
-                  storedConfigPtr->rawBytes[NV_EXG_ADS1292R_1_CONFIG2]);
-            }
+          /* CONFIG2 is register index 1. The writes below only cover the
+           * register window the host asked to write, so commit a corrected
+           * CONFIG2 on its own when it falls outside that window - otherwise
+           * the correction is lost at the next reboot. */
+          if (exgConfig2Corrected
+              && (exgStartAddr > 1 || (uint16_t) (exgStartAddr + exgLength) <= 1))
+          {
+            InfoMem_write(exgConfig2Offset,
+                &storedConfigPtr->rawBytes[exgConfig2Offset], 1);
+            ShimSdHead_sdHeadTextSetByte(exgSdHeadOffset + 1,
+                storedConfigPtr->rawBytes[exgConfig2Offset]);
           }
 
           InfoMem_write(exgConfigOffset + exgStartAddr,

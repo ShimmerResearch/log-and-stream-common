@@ -2894,6 +2894,15 @@ lines together and the bit is required for correct clocking.
 > (`Configuration/shimmer_config.c:541-547`), keyed on
 > `ShimBrd_areADS1292RClockLinesTied()`.
 
+**The 2.42 V reference.** On either chip, bit 4 (`VREF_4V`) of `CONFIG2` is
+cleared after the host's bytes are applied, so the reference stays at 2.42 V:
+4.033 V needs a 5 V analog supply, which no Shimmer board has (DEV-1692; the
+configuration document's §5 has the datasheet sections). Both corrections go
+through `ShimExgRegs_correctConfig2` (`Configuration/shimmer_exg_regs.h`), the
+same rule as `ShimConfig_checkAndCorrectConfig`'s, and a corrected `CONFIG2`
+outside the written range is committed on its own, as the forced bit 3 is.
+Firmware before DEV-1692 keeps bit 4 as written.
+
 > **Caution — earlier firmware does not persist the forced bit.** The main flush
 > writes only the host's requested range (`InfoMem_write(exgConfigOffset +
 > exgStartAddr, …, exgLength)`, `Comms/shimmer_bt_uart.c:1305-1306`), so current
