@@ -29,7 +29,6 @@
 #include "shimmer_definitions.h"
 #endif
 
-#include "Configuration/shimmer_exg_regs.h"
 #include "log_and_stream_externs.h"
 #include "log_and_stream_includes.h"
 #include "shimmer_definitions.h"
@@ -1512,26 +1511,25 @@ void ShimBt_processCmd(void)
           ShimConfig_storedConfigSet(
               (uint8_t *) &args[3], exgConfigOffset + exgStartAddr, exgLength);
 
-          /* This chip's CONFIG2, corrected (Configuration/shimmer_exg_regs.h):
-           * - the reference held at 2.42 V on either chip, since 4.033 V
-           *   needs a 5 V analog supply that no Shimmer board has (DEV-1692);
-           * - on chip 1 of an SR47-4 or later, bit 3 set, so that the tied
-           *   clock lines clock chip 2. */
+          /* The correction pass every other configuration write runs (the
+           * SD configuration file, the dock's and SET_INFOMEM's InfoMem
+           * writes, each setting command). For the ExG registers it corrects
+           * each chip's CONFIG2 (Configuration/shimmer_exg_regs.h): the
+           * reference held at 2.42 V on either chip, since 4.033 V needs a
+           * 5 V analog supply that no Shimmer board has (DEV-1692), and on
+           * chip 1 bit 3 set where the clock lines are tied
+           * (ShimBrd_areADS1292RClockLinesTied), so that chip 2 is clocked.
+           * One rule for every route: this command used to apply its own
+           * copy of the bit-3 rule. */
           uint16_t exgConfig2Offset = exgConfigOffset + 1;
-          uint8_t exgClockLinesTied = exgChip == 0
-              && (ShimBrd_getDaughtCardId()->exp_brd_id == EXP_BRD_EXG_UNIFIED)
-              && (ShimBrd_getDaughtCardId()->exp_brd_major >= 4);
-          uint8_t exgConfig2 = ShimExgRegs_correctConfig2(
-              storedConfigPtr->rawBytes[exgConfig2Offset], exgChip, exgClockLinesTied);
-          uint8_t exgConfig2Corrected = exgClockLinesTied
-              || exgConfig2 != storedConfigPtr->rawBytes[exgConfig2Offset];
-          storedConfigPtr->rawBytes[exgConfig2Offset] = exgConfig2;
+          uint8_t exgConfig2Written = storedConfigPtr->rawBytes[exgConfig2Offset];
+          ShimConfig_checkAndCorrectConfig();
 
           /* CONFIG2 is register index 1. The writes below only cover the
            * register window the host asked to write, so commit a corrected
            * CONFIG2 on its own when it falls outside that window - otherwise
            * the correction is lost at the next reboot. */
-          if (exgConfig2Corrected
+          if (storedConfigPtr->rawBytes[exgConfig2Offset] != exgConfig2Written
               && (exgStartAddr > 1 || (uint16_t) (exgStartAddr + exgLength) <= 1))
           {
             InfoMem_write(exgConfig2Offset,

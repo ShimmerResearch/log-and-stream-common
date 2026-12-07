@@ -1,8 +1,9 @@
 /*
  * Host-side test for Configuration/shimmer_exg_regs.h.
  *
- * Each ExG chip's CONFIG2 is corrected by the configuration correction pass
- * and by SET_EXG_REGS. Two bits are corrected and no others:
+ * Each ExG chip's CONFIG2 is corrected by the configuration correction pass,
+ * which every route that writes the configuration runs, SET_EXG_REGS among
+ * them. Two bits are corrected and no others:
  * - bit 4 (VREF_4V) is cleared on both chips, whatever else is set, because
  *   the 4.033 V reference needs a 5 V analog supply that no Shimmer board has
  *   (DEV-1692);

@@ -462,9 +462,12 @@ These bytes are **written verbatim to the chip** — the firmware does not
 interpret them beyond the two corrections below. Their meaning is the ADS1292R
 datasheet's, not Shimmer's, and a host configuring ExG needs that datasheet.
 
-> **Two `config2` bits are silently rewritten**, by
-> `ShimConfig_checkAndCorrectConfig` and by `SET_EXG_REGS`, through
-> `ShimExgRegs_correctConfig2` (`Configuration/shimmer_exg_regs.h`):
+> **Two `config2` bits are silently rewritten** by
+> `ShimConfig_checkAndCorrectConfig`, through `ShimExgRegs_correctConfig2`
+> (`Configuration/shimmer_exg_regs.h`). Every route that writes the
+> configuration runs that pass: the boot, the SD configuration file, the dock's
+> and `SET_INFOMEM`'s InfoMem writes, each setting command and, from DEV-1692,
+> `SET_EXG_REGS`:
 >
 > - **Bit 4 (`VREF_4V`) is cleared on both chips**, so the reference is always
 >   2.42 V. The bit selects the 4.033 V reference, which the ADS1292R allows

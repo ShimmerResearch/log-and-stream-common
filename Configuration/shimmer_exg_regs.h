@@ -1,9 +1,12 @@
 /*
  * shimmer_exg_regs.h
  *
- * The ADS1292R CONFIG2 rule that the configuration correction pass and
- * SET_EXG_REGS apply to each ExG chip's register image (configuration bytes
- * 11 and 21; docs/SHIMMER3_CONFIGURATION_INFOMEM.md sections 5 and 10.4).
+ * The ADS1292R CONFIG2 rule that the configuration correction pass
+ * (ShimConfig_checkAndCorrectConfig) applies to each ExG chip's register image
+ * (configuration bytes 11 and 21; docs/SHIMMER3_CONFIGURATION_INFOMEM.md
+ * sections 5 and 10.4). Every route that writes the configuration runs that
+ * pass: the boot, the SD configuration file, the dock's and SET_INFOMEM's
+ * InfoMem writes, each setting command and SET_EXG_REGS.
  * Header-only and free of any platform dependency, so every value can be
  * host-tested (Test/host/test_exg_regs.c) without a new source file in either
  * firmware's build.

@@ -2897,11 +2897,21 @@ lines together and the bit is required for correct clocking.
 **The 2.42 V reference.** On either chip, bit 4 (`VREF_4V`) of `CONFIG2` is
 cleared after the host's bytes are applied, so the reference stays at 2.42 V:
 4.033 V needs a 5 V analog supply, which no Shimmer board has (DEV-1692; the
-configuration document's §5 has the datasheet sections). Both corrections go
-through `ShimExgRegs_correctConfig2` (`Configuration/shimmer_exg_regs.h`), the
-same rule as `ShimConfig_checkAndCorrectConfig`'s, and a corrected `CONFIG2`
-outside the written range is committed on its own, as the forced bit 3 is.
-Firmware before DEV-1692 keeps bit 4 as written.
+configuration document's §5 has the datasheet sections). Firmware before
+DEV-1692 keeps bit 4 as written.
+
+**One correction pass for every route.** From DEV-1692 the handler runs
+`ShimConfig_checkAndCorrectConfig` after the host's bytes are applied, the same
+pass as the SD configuration file, the dock's and `SET_INFOMEM`'s InfoMem
+writes and each setting command, so both `CONFIG2` corrections follow one rule
+(`ShimExgRegs_correctConfig2`, `Configuration/shimmer_exg_regs.h`). A
+`CONFIG2` the pass changed outside the written range is committed on its own.
+Bit 3 is then forced where `ShimBrd_areADS1292RClockLinesTied()` says the clock
+lines are tied: a Shimmer3 with an EXG-unified board of major revision 4 or
+greater, as above, and a Shimmer3R with any EXG-unified board. Firmware before
+DEV-1692 applied the handler's own copy of the rule, keyed on the revision
+alone; the two agree on every ExG board made, since a Shimmer3R's is SR47-7 or
+later ([SHIMMER3_BOARD_REVISIONS.md](SHIMMER3_BOARD_REVISIONS.md)).
 
 > **Caution — earlier firmware does not persist the forced bit.** The main flush
 > writes only the host's requested range (`InfoMem_write(exgConfigOffset +
