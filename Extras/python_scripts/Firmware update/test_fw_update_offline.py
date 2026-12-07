@@ -238,7 +238,8 @@ class Replies(unittest.TestCase):
                 parse(b"\x00" * 11)
 
     def test_result_names_cover_every_code(self):
-        self.assertEqual(sorted(fwu.RESULTS), list(range(16)))
+        # 0-16 from the update session (16: A/B only), 17 from the Bluetooth handler
+        self.assertEqual(sorted(fwu.RESULTS), list(range(18)))
 
 
 class FakeDock:
