@@ -310,9 +310,22 @@ Two consequences for hosts:
 
 ### 3.2 Buffer size (byte 2)
 
-`bufferSize` is the number of samples the firmware accumulates before emitting
-a Bluetooth packet. The default is **1** — one sample per packet. Values above 1
-reduce radio overhead at the cost of latency.
+`bufferSize` is kept and reported, but nothing acts on it: every data packet
+carries one sample, whatever the byte holds. Hosts write **1**, as the Java
+driver does.
+
+- **Kept:** the defaults write 1 (`ShimConfig_setDefaultConfig`), and so does
+  reading the SD configuration file (`SDCard/shimmer_sd_cfg_file.c`). A host's
+  write of another value is stored as written.
+- **Reported:** the inquiry response carries it after the channel count
+  (`Comms/shimmer_bt_uart.c`; `SHIMMER3_BT_COMMUNICATION_PROTOCOL.md`, the
+  inquiry), and the SD header mirrors it at `SDH_BUFFER_SIZE`, byte 2.
+- **Not acted on:** no sampling, packet or Bluetooth path reads it, on either
+  platform. A Shimmer3 with an RN4678 does batch its UART writes, but by a size
+  it works out from the packet length and the sampling rate (shimmer3-firmware
+  `RN4X.c`, `calculateClassicBtTxSampleSetBufferSize`), not from this byte.
+
+Until DEV-1691 this section said the byte set how many samples go in a packet.
 
 ### 3.3 Sensor enable bitmaps (bytes 3-5, plus 128-129)
 
