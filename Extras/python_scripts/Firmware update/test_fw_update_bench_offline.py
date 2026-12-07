@@ -357,7 +357,7 @@ class BenchFile(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "b.json"
             p.write_text(json.dumps({"usb_port": "COM7", "layout": 2, "attended": True,
-                                     "test_builds": {"crash_loop": "x.hex"}, "comment": "ok"}))
+                                     "test_builds": {"crash_loop": "x.hex"}, "comment": "ok"}), encoding="utf-8")
             cfg = fb.BenchConfig.load(p)
             self.assertEqual((cfg.usb_port, cfg.layout, cfg.attended), ("COM7", 2, True))
             b = fb.Bench(cfg, quiet=True)
@@ -365,7 +365,7 @@ class BenchFile(unittest.TestCase):
             self.assertTrue(b.has("test_build:crash_loop"))
             self.assertFalse(b.has("test_build:hang_after_start"))
             self.assertFalse(b.has("classic"))
-            p.write_text(json.dumps({"usb_prt": "COM7"}))
+            p.write_text(json.dumps({"usb_prt": "COM7"}), encoding="utf-8")
             with self.assertRaises(ValueError):
                 fb.BenchConfig.load(p)
 
