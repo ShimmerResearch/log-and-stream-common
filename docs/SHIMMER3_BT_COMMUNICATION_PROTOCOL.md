@@ -3311,6 +3311,12 @@ Two radios refuse sniff themselves and need no keep-alive:
   ([§2.1](#21-classic-bluetooth-spp)). Infineon's test build 251 does, and the
   next public release is expected to.
 
+The RN4678's own sniff setting is not a way round it. `SW,<H16>` (Microchip's
+RN4678 command reference, DS50002506: §2.3.24 in revision B, §2.3.26 in
+revision C) only lets the module put itself into sniff. Its default, 0000
+("Disable Sniff mode"), is what the firmware leaves set, and RN4678 v1.00.5 and
+v1.23 both accepted Android's sniff request at that setting.
+
 A Windows PC with an Intel AX201 controller was not seen to put a streaming
 link into sniff mode.
 
