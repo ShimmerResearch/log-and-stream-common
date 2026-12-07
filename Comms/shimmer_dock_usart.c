@@ -16,7 +16,7 @@
 #include "shimmer_dock_args.h"
 #include "version.h"
 #if defined(SHIMMER3R) && defined(FWU_LAYOUT)
-#include "FwUpdate/shimmer_fwu_session.h"
+#include "FwUpdate/usb/shimmer_fwu_usb.h"
 #endif
 
 #if defined(SHIMMER3)
@@ -46,51 +46,18 @@ uint8_t uartRespBuf[UART_RSP_PACKET_SIZE];
 #if defined(SHIMMER3R) && defined(FWU_LAYOUT)
 /* DEV-699: the firmware-update reply, built when the command is processed */
 static uint8_t uartSendRspFwu, uartFwuRspProp, uartFwuRspLen;
-static uint8_t uartFwuRsp[16];
+static uint8_t uartFwuRsp[FWU_USB_RSP_MAX_LEN];
 
 /* Firmware update commands, accepted over USB only: the dock UART path stays
- * as it was. Every SET is answered with the status reply. */
+ * as it was. The update itself is in FwUpdate/usb/. */
 static void processFwUpdateCmd(void)
 {
   uint8_t prop = dockRxBuf[UART_RXBUF_PROP];
   const uint8_t *args = (const uint8_t *) &dockRxBuf[UART_RXBUF_DATA];
   uint16_t argsLen = (uint16_t) dockRxBuf[UART_RXBUF_LEN] - 2U;
 
-  if (!platform_isUsbUartInitialised())
-  {
-    uartSendRspBadCmd = 1;
-    return;
-  }
-  if (uartAction == UART_GET && prop == UART_PROP_FWU_CAPABILITY)
-  {
-    uartFwuRspLen = (uint8_t) ShimFwu_sessionCapability(uartFwuRsp, UART_FWU_MAX_BLOCK);
-  }
-  else if (uartAction == UART_GET && prop == UART_PROP_FWU_STATUS)
-  {
-    uartFwuRspLen = (uint8_t) ShimFwu_sessionStatus(uartFwuRsp);
-  }
-  else if (uartAction == UART_SET
-      && (prop == UART_PROP_FWU_START || prop == UART_PROP_FWU_DATA
-          || prop == UART_PROP_FWU_END || prop == UART_PROP_FWU_ABORT))
-  {
-    switch (prop)
-    {
-      case UART_PROP_FWU_START:
-        (void) ShimFwu_sessionStart(FWU_LINK_USB, args);
-        break;
-      case UART_PROP_FWU_DATA:
-        (void) ShimFwu_sessionData(FWU_LINK_USB, args, argsLen);
-        break;
-      case UART_PROP_FWU_END:
-        (void) ShimFwu_sessionEnd(FWU_LINK_USB);
-        break;
-      default:
-        (void) ShimFwu_sessionAbort(FWU_LINK_USB);
-        break;
-    }
-    uartFwuRspLen = (uint8_t) ShimFwu_sessionStatus(uartFwuRsp);
-  }
-  else
+  if (!platform_isUsbUartInitialised()
+      || !ShimFwuUsb_processCmd(uartAction, prop, args, argsLen, uartFwuRsp, &uartFwuRspLen))
   {
     uartSendRspBadCmd = 1;
     return;
