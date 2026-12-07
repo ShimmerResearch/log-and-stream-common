@@ -459,14 +459,27 @@ Each bank is the `gExgADS1292rRegs` struct, in register order:
 | 9 | `resp2` |
 
 These bytes are **written verbatim to the chip** — the firmware does not
-interpret them beyond the one correction below. Their meaning is the ADS1292R
+interpret them beyond the two corrections below. Their meaning is the ADS1292R
 datasheet's, not Shimmer's, and a host configuring ExG needs that datasheet.
 
-> **One byte is silently rewritten.** On boards where the ADS1292R clock lines
-> are tied (`ShimBrd_areADS1292RClockLinesTied()`),
-> `ShimConfig_checkAndCorrectConfig` forces bit 3 of chip 1's `config2` to 1 and
-> reports a correction. A host that writes that bit as 0 on such a board will
-> read back a 1.
+> **Two `config2` bits are silently rewritten** by
+> `ShimConfig_checkAndCorrectConfig`, through `ShimExgRegs_correctConfig2`
+> (`Configuration/shimmer_exg_regs.h`). Every route that writes the
+> configuration runs that pass: the boot, the SD configuration file, the dock's
+> and `SET_INFOMEM`'s InfoMem writes, each setting command and, from DEV-1692,
+> `SET_EXG_REGS`:
+>
+> - **Bit 4 (`VREF_4V`) is cleared on both chips**, so the reference is always
+>   2.42 V. The bit selects the 4.033 V reference, which the ADS1292R allows
+>   only with a 5 V analog supply (TI SBAS502C, 8.3.6 "Reference"; the bit is
+>   in 8.6.1.3, Table 19), and no Shimmer ExG board has one (DEV-1692).
+>   Firmware before DEV-1692 kept the bit as written, so a unit or an SD file
+>   from it may hold it. Hosts calibrate ExG at 2.42 V whatever the bit says.
+> - **Bit 3 (`CLK_EN`) of chip 1 is forced to 1** on boards where the ADS1292R
+>   clock lines are tied (`ShimBrd_areADS1292RClockLinesTied()`).
+>
+> A host that writes bit 4 as 1, or bit 3 as 0 on such a board, will read the
+> corrected value back.
 
 The firmware ships two canned register sets, applied by
 `ShimConfig_setExgConfigForEcg` (the default) and
@@ -936,6 +949,7 @@ read on both platforms.
 | `buttonLogMode` bit 5 | The TTL input, forced to 0 where `ShimBrd_isTtlInputSupported()` is false: a Shimmer3R SR48-6-0 board |
 | `audioMode` | Forced to 0 where `ShimBrd_isMicrophoneSupported()` is false: every Shimmer3 |
 | `exgADS1292rRegsCh1.config2` bit 3 | Forced to 1 where the ADS1292R clock lines are tied |
+| `exgADS1292rRegsCh1.config2` and `exgADS1292rRegsCh2.config2` bit 4 | Always forced to 0: the 4.033 V reference needs a 5 V analog supply that no Shimmer board has (§5, DEV-1692) |
 | `btPinSetup` | Always forced to 0 — the Bluetooth driver no longer needs it |
 | `unusedIdx4Bit6` (byte 4 bit 6) | Shimmer3R: forced to 0. Until DEV-99 it was `chEnMicrophone`. Setting it started the microphone at each log start but stored and sent no audio, and it added one to the channel count in the inquiry response and in SD header byte 314 (`SDH_NUM_ENABLED_CHANNELS`) with no matching channel ID, so a host that sized packets from that count misread every packet. Audio recording is configured separately (DEV-99). On Shimmer3 the bit is unused and not touched |
 
