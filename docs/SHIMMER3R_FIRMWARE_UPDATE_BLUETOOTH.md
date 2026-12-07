@@ -29,14 +29,16 @@ implement the update from it alone.
 >   `Comms/shimmer_bt_uart.c`, `CRC/shimmer_swCrc.c`,
 >   [SHIMMER3_BT_COMMUNICATION_PROTOCOL.md](SHIMMER3_BT_COMMUNICATION_PROTOCOL.md)
 >   sections 2.3 and 3.
-> - **The Bluetooth OTA commands themselves:** not in code yet. See
->   [Still unverified](#12-still-unverified).
+> - **The Bluetooth OTA commands themselves:** `log-and-stream-common` branch
+>   `DEV-1178_bt_ota_fw_update`, `FwUpdate/BT_OTA/shimmer_fwu_bt.{h,c}` and the
+>   cases in `Comms/shimmer_bt_uart.c`. Compiled for both layouts, not yet run.
+>   See [Still unverified](#12-still-unverified).
 
 **Source references:**
 
 | Layer | File |
 |---|---|
-| Bluetooth OTA commands: framing, CRC, length check, replies | `FwUpdate/BT_OTA/` (in development) |
+| Bluetooth OTA commands: framing, CRC, length check, replies | `FwUpdate/BT_OTA/shimmer_fwu_bt.{h,c}` |
 | Opcodes | `Comms/shimmer_bt_uart.h` |
 | Command parser and dispatcher | `Comms/shimmer_bt_uart.c` |
 | The update session, shared with USB | `FwUpdate/shimmer_fwu_session.h`, selecting `FwUpdate/option1_ab/` or `FwUpdate/option2_copy/` |
@@ -401,8 +403,9 @@ connection interval the host chooses, since the firmware does not request one.
 ## 12. Still unverified
 
 - **Everything Bluetooth-specific in this document** (sections 2 to 6 and 8)
-  is the specification for DEV-1178. It is not in code yet, so it has not been
-  checked against firmware or run on a unit.
+  is in the firmware and compiles for both layouts, but has not been run: no
+  host test drives the Bluetooth commands yet, and no unit has been updated
+  over Bluetooth.
 - **The update session** has been run in host tests only, in both layouts, not
   on a unit over Bluetooth.
 - **Transfer times** have not been measured.

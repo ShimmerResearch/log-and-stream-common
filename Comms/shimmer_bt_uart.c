@@ -33,6 +33,9 @@
 #include "log_and_stream_includes.h"
 #include "shimmer_definitions.h"
 #include "version.h"
+#if defined(SHIMMER3R) && defined(FWU_LAYOUT)
+#include "FwUpdate/BT_OTA/shimmer_fwu_bt.h"
+#endif
 
 uint8_t unwrappedResponse[256] = { 0 };
 volatile uint8_t gAction;
@@ -908,6 +911,20 @@ uint8_t ShimBt_dmaConversionDone(uint8_t *rxBuff)
             gAction = data;
             /* offset u32, windowLen u32, blockPayloadLen u16, pathLen u8 */
             waitingForArgs = 11U;
+            break;
+#endif
+#if defined(SHIMMER3R) && defined(FWU_LAYOUT)
+          /* Firmware update (DEV-1178): every command has a fixed length, its
+           * CRC-16 included, so no byte from the host decides how many are
+           * read (FwUpdate/BT_OTA/) */
+          case FWU_GET_CAPABILITY_COMMAND:
+          case FWU_START_COMMAND:
+          case FWU_DATA_COMMAND:
+          case FWU_END_COMMAND:
+          case FWU_ABORT_COMMAND:
+          case FWU_GET_STATUS_COMMAND:
+            gAction = data;
+            waitingForArgs = ShimFwuBt_argsLen(data);
             break;
 #endif
           case SET_RWC_COMMAND:
@@ -1885,6 +1902,21 @@ void ShimBt_processCmd(void)
         break;
       }
 #endif
+#if defined(SHIMMER3R) && defined(FWU_LAYOUT)
+      case FWU_GET_CAPABILITY_COMMAND:
+      case FWU_START_COMMAND:
+      case FWU_DATA_COMMAND:
+      case FWU_END_COMMAND:
+      case FWU_ABORT_COMMAND:
+      case FWU_GET_STATUS_COMMAND:
+      {
+        /* Not on the blocked-while-sensing list: the session refuses start,
+         * data and end itself while sensing, and keeps the session */
+        ShimFwuBt_processCmd(gAction, (const uint8_t *) args);
+        getCmdWaitingResponse = gAction;
+        break;
+      }
+#endif
       case ACK_COMMAND_PROCESSED:
       {
         if (shimmerStatus.btInSyncMode && ShimSdSync_isBtSdSyncRunning())
@@ -2657,6 +2689,20 @@ void ShimBt_sendRsp(void)
       case SD_DELETE_COMMAND:
       {
         packet_length += ShimSdFileTransfer_buildDeleteRsp(resPacket + packet_length);
+        break;
+      }
+#endif
+#if defined(SHIMMER3R) && defined(FWU_LAYOUT)
+      case FWU_GET_CAPABILITY_COMMAND:
+      case FWU_START_COMMAND:
+      case FWU_DATA_COMMAND:
+      case FWU_END_COMMAND:
+      case FWU_ABORT_COMMAND:
+      case FWU_GET_STATUS_COMMAND:
+      {
+        /* The whole frame, from its first byte: ACK, or NACK for a command
+         * that failed its CRC-16, then the response and 12 bytes */
+        packet_length = ShimFwuBt_buildRsp(resPacket);
         break;
       }
 #endif

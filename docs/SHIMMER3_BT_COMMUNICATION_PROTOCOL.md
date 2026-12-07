@@ -48,6 +48,10 @@ BLE, and over the dock's serial link.
 >   `LogAndStream*` release tag in `shimmer3-firmware` and `shimmer3r-firmware`,
 >   and at the `log-and-stream-common` revision each one pins. A reference marked
 >   `@ <tag>` is read at that tag.
+> - **Firmware-update commands ([§4.7](#47-firmware-update-shimmer3r),
+>   [§7.16](#716-firmware-update-shimmer3r)):** `log-and-stream-common`
+>   branch `DEV-1178_bt_ota_fw_update`, in development and not in a release:
+>   `Comms/shimmer_bt_uart.{h,c}`, `FwUpdate/BT_OTA/shimmer_fwu_bt.{h,c}`.
 > - **Host reference implementations:** `Shimmer-Java-Android-API` @ `edc3f7d9`
 >   (v0.11.8_beta) — `driver/ShimmerObject.java`,
 >   `bluetooth/ShimmerBluetooth.java`, `bluetooth/BtCommandDetails.java`,
@@ -1231,6 +1235,28 @@ The **Notes** column carries comparison flags, all of which are statements about
 | `0x57` | — |  |  |  |  | — |  | `GET_BMP180_PRES_CALIBRATION_COMMAND` |  | JAVA_ONLY |
 | `0x9D` | `RSP_I2C_BATT_STATUS_COMMAND` | RSP |  |  |  | S4 only |  |  |  | no LogAndStream handler; FW_ONLY, SDK_MISSING |
 | `0x9E` | `GET_I2C_BATT_STATUS_COMMAND` | GET |  |  |  | S4 only |  |  |  | no LogAndStream handler; FW_ONLY, SDK_MISSING |
+
+### 4.7 Firmware update (Shimmer3R)
+
+Added by hand with DEV-1178, not by the generator. Built only for Shimmer3R
+with a boot-stage layout (`FWU_LAYOUT`), and in development. **Args** counts
+every byte after the opcode, the command's own CRC-16 included: these are the
+only commands that carry one, and every one has a fixed length. Not blocked
+while sensing by the parser: the update session refuses start, data and end
+itself, with result 2. See [§7.16](#716-firmware-update-shimmer3r).
+
+| Opcode | FW name | Kind | Args | Response opcode | Response payload length | Gen | Blocked while sensing | Java name (if different) | SDK name (if different) | Notes |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `0xE2` | `FWU_GET_CAPABILITY_COMMAND` | GET | 2 | `FWU_CAPABILITY_RESPONSE` | 12 | S3R |  |  |  | FW_ONLY, SDK_MISSING |
+| `0xE3` | `FWU_START_COMMAND` | SET | 15 | `FWU_STATUS_RESPONSE` | 12 | S3R |  |  |  | FW_ONLY, SDK_MISSING |
+| `0xE4` | `FWU_DATA_COMMAND` | SET | 55 | `FWU_STATUS_RESPONSE` | 12 | S3R |  |  |  | FW_ONLY, SDK_MISSING |
+| `0xE5` | `FWU_END_COMMAND` | CTRL | 2 | `FWU_STATUS_RESPONSE` | 12 | S3R |  |  |  | FW_ONLY, SDK_MISSING |
+| `0xE6` | `FWU_ABORT_COMMAND` | CTRL | 2 | `FWU_STATUS_RESPONSE` | 12 | S3R |  |  |  | FW_ONLY, SDK_MISSING |
+| `0xE8` | `FWU_GET_STATUS_COMMAND` | GET | 2 | `FWU_STATUS_RESPONSE` | 12 | S3R |  |  |  | FW_ONLY, SDK_MISSING |
+| `0xEC` | `FWU_CAPABILITY_RESPONSE` | RSP |  |  |  | S3R |  |  |  | FW_ONLY, SDK_MISSING |
+| `0xED` | `FWU_STATUS_RESPONSE` | RSP |  |  |  | S3R |  |  |  | FW_ONLY, SDK_MISSING |
+
+`0xE7`, `0xE9`-`0xEB` and `0xEE`-`0xEF` are reserved for the firmware update.
 
 ## 5. Status, ACK/NACK and in-stream responses
 
@@ -3752,6 +3778,31 @@ Bit 0 of byte 1 is the opt-in as asked for. The task applies it moments later,
 so the sequence number may still be the previous link's.
 
 > `ShimEvt_buildStatus`, `Events/shimmer_events.c`.
+
+### 7.16 Firmware update (Shimmer3R)
+
+Updating the firmware over Bluetooth, through the running firmware and the
+boot stage. The full specification, written for host implementers, is
+[SHIMMER3R_FIRMWARE_UPDATE_BLUETOOTH.md](SHIMMER3R_FIRMWARE_UPDATE_BLUETOOTH.md);
+what differs from the rest of this protocol is:
+
+- **A CRC-16 on the command.** Every update command ends in the CRC of
+  [§3.3](#33-crc-modes) over the whole command, opcode included, low byte
+  first. It is always there, whatever the reply CRC mode.
+- **Fixed lengths.** No update command takes its length from the host
+  (opcodes and lengths in [§4.7](#47-firmware-update-shimmer3r)), so a corrupted
+  byte cannot leave the parser out of step ([§2.3](#23-framing-guarantees-per-transport)).
+  `FWU_DATA_COMMAND` is always 56 bytes: 48 data bytes and a length field the
+  unit checks after the CRC.
+- **A NACK with a payload.** A command that fails its CRC-16 is answered
+  `[NACK][0xED][status × 12][crc ...]`, with result 17 in the status. Every other
+  update reply is `[ACK][0xEC or 0xED][12 bytes][crc ...]`. A bare NACK means
+  the command was refused before it reached the update: SD sync mode
+  ([§5.2](#52-the-three-nack-preconditions)).
+
+> `FwUpdate/BT_OTA/shimmer_fwu_bt.c`; the parser and dispatcher cases in
+> `Comms/shimmer_bt_uart.c` (`ShimBt_dmaConversionDone`, `ShimBt_processCmd`,
+> `ShimBt_sendRsp`).
 
 ## 8. Connection session workflow
 
