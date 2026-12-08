@@ -30,13 +30,14 @@
 #error "TEST_LOG_WITH_USB is Shimmer3R-only"
 #endif
 
-/* 1: a host's START_LOGGING_COMMAND or START_SDBT_COMMAND that cannot start a
- * log (ShimSens_isLogStartRefused) is NACKed and starts nothing (DEV-1431).
- * 0: it is ACKed, START_LOGGING then does nothing and START_SDBT streams
- * alone, as before DEV-1431. Off until the host APIs that read the NACK have
- * shipped: older Android and C# APIs mishandle it. */
+/* 1: a host may opt in, with SET_FEATURE / FEATURE_LOG_START_NACK, to a NACK
+ * for a START_LOGGING_COMMAND or START_SDBT_COMMAND that cannot start a log
+ * (ShimSens_isLogStartRefused, DEV-1431, DEV-1701). A host that has not opted
+ * in is ACKed, as before DEV-1431: older Android and C# APIs mishandle the
+ * NACK. 0: a kill switch. SET_FEATURE then NACKs FEATURE_LOG_START_NACK, as
+ * firmware without it does, and every such start is ACKed. */
 #ifndef LOG_START_REFUSAL_NACK
-#define LOG_START_REFUSAL_NACK 0
+#define LOG_START_REFUSAL_NACK 1
 #endif
 
 #define IS_SUPPORTED_SINGLE_TOUCH 0
