@@ -249,15 +249,15 @@ class ReadIntelHex(TmpImage, unittest.TestCase):
 
     def test_bad_checksum_refused(self):
         p = self.image([(0, b"\x01\x02\x03\x04")])
-        lines = p.read_text().splitlines()
+        lines = p.read_text(encoding="ascii").splitlines()
         lines[1] = lines[1][:-2] + "00"
-        p.write_text("\n".join(lines))
+        p.write_text("\n".join(lines), encoding="ascii")
         with self.assertRaises(bsl.BslError):
             bsl.read_intel_hex(p)
 
     def test_no_data_refused(self):
         p = Path(self.tmp.name) / "empty.hex"
-        p.write_text(hex_record(1, 0, b"") + "\n")
+        p.write_text(hex_record(1, 0, b"") + "\n", encoding="ascii")
         with self.assertRaises(bsl.BslError):
             bsl.read_intel_hex(p)
 
