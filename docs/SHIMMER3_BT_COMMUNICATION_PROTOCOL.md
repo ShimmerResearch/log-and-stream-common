@@ -1622,7 +1622,7 @@ because they carry the time at which they were stamped and must not go out late
 
 **On some Shimmer3 radios a reply could cost one data packet.** With an
 RN4678, the firmware holds data packets back and hands them to the module in
-groups. Over classic, at 512 Hz and below, a group covers at least 20 ms of
+groups. Over classic, at about 683 Hz and below, a group covers at least 20 ms of
 sampling (see [How large a classic group is](#how-large-a-classic-group-is)
 below); over BLE it is up to `BLE_MTU_SIZE` (157) bytes. A command reply is
 handed over at once. This path serves every RN4678 on BLE, and on classic the
@@ -1656,21 +1656,21 @@ calibration dump for example, can still cost one.
 
 #### How large a classic group is
 
-At 512 Hz and below (a divider of 64 ticks or more,
+At about 683 Hz and below (a divider of 48 ticks or more,
 `RN4678_CLASSIC_GROUP_MAX_RATE_TICKS`), a classic group holds enough packets to
 cover at least 20 ms of sampling: 655 ticks of the 32768 Hz clock,
 `RN4678_CLASSIC_GROUP_MIN_TICKS`. At 256 Hz and below it holds at least two.
 The group stops growing when it, one more packet and a short reply
 (`BT_TX_REPLY_RESERVE`) would no longer fit in the 256-byte transmit ring. A
-packet's length includes its CRC bytes. Faster than 512 Hz, each packet goes
-out on its own.
+packet's length includes its CRC bytes. Faster than that, each packet goes out
+on its own.
 
-| Packets of 12 bytes (LN accel, 2-byte CRC) | 256 Hz | 512 Hz | 1024 Hz |
-|---|---|---|---|
-| Packets per group | 6 | 11 | 1 |
-| Hand-overs per second | 43 | 47 | 1024 |
+| Packets of 12 bytes (LN accel, 2-byte CRC) | 256 Hz | 512 Hz | 683 Hz | 1024 Hz |
+|---|---|---|---|---|
+| Packets per group | 6 | 11 | 14 | 1 |
+| Hand-overs per second | 43 | 47 | 49 | 1024 |
 
-At about 100 Hz and below a group is two packets, and faster than 512 Hz one,
+At about 100 Hz and below a group is two packets, and faster than 683 Hz one,
 as before.
 
 **Why the groups are this large.** RN4678 v1.00.5 sends each hand-over as its
@@ -1682,20 +1682,42 @@ refusals). Firmware up to and including v1.01.014 grouped two packets at 256 Hz
 and below and one above. With those groups, that phone lost:
 
 - about 60 % of a 256 Hz stream;
-- 65 % of a 512 Hz stream;
-- 0.6 % at 1024 Hz. The module apparently frames packets that reach it about
-  a millisecond apart together.
+- 64 to 65 % of a 512 Hz stream, and 25 to 29 % at 585 Hz;
+- under 0.1 % from 618 Hz to 910 Hz, and 0.3 to 0.7 % at 993 and 1024 Hz.
 
-With the groups above it lost nothing at 256 or 512 Hz, and 0.3 to 0.4 % at
-1024 Hz (0.4 to 0.7 % on v1.01.014 in the same session).
+With the groups above it lost nothing at 256, 512, 585 or 683 Hz, nor at
+607 Hz with CRC off, and 0.3 to 0.6 % at 1024 Hz (0.4 to 0.7 % on v1.01.014
+in the same sessions).
 
-**Why not above 512 Hz.** Grouping at 1024 Hz too (18 packets, 216 bytes) took
+**Where single packets stop costing.** Sent one at a time, packets share a
+v1.00.5 frame only while the UART is quiet for at most about 1.36 ms between
+them: the sampling interval less the packet's own time at 460800 baud, 21.7 µs
+a byte. Above that the loss grows with the quiet time, whatever the packet
+size:
+
+| Divider | Packet | Quiet | Lost on the phone |
+|---|---|---|---|
+| 53 ticks (618 Hz) | 12 bytes | 1.36 ms | 0 % (two runs) |
+| 52 ticks (630 Hz) | 10 bytes (no CRC) | 1.37 ms | 2.5 % |
+| 54 ticks (607 Hz) | 12 bytes | 1.39 ms | 4 to 9 % |
+| 54 ticks (607 Hz) | 10 bytes (no CRC) | 1.43 ms | 28 % |
+| 56 ticks (585 Hz) | 12 bytes | 1.45 ms | 25 to 29 % |
+
+At 47 ticks, the fastest rate still sent a packet at a time, any packet of 6
+bytes or more leaves at most 1.31 ms.
+
+**Why not faster.** Grouping at 1024 Hz too (18 packets, 216 bytes) took
 that phone's loss there to 0.1 to 0.3 %, but cost more on a PC. In interleaved
 one-minute PC streams at 1024 Hz on an otherwise quiet link, the module held
 RTS in 8 of 24 streams with 18-packet groups, against 4 of 24 with single
 packets from this firmware and 0 of 24 on v1.01.014. During one of the module's
 stall episodes, when it holds RTS for 0.1 to 1 s several times a minute
 ([§7.12](#712-control-and-test)), all three lost about the same (0.6 %).
+
+At 683 Hz, the fastest grouped rate, the 14-packet (168-byte) groups made no
+difference on a PC. In 16 interleaved one-minute streams per build, the groups
+caused no RTS hold shorter than 256 ms (v1.01.014 had one). The module's long
+holds, 0.4 to 1.8 s, came in 2 streams with groups and 3 without.
 
 From a PC at 256 and 512 Hz the groups made no clear difference: those stall
 episodes cost up to about a thousand samples a minute with or without them.
