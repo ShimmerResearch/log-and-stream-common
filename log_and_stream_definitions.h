@@ -30,16 +30,6 @@
 #error "TEST_LOG_WITH_USB is Shimmer3R-only"
 #endif
 
-/* 1: a host may opt in, with SET_FEATURE / FEATURE_LOG_START_NACK, to a NACK
- * for a START_LOGGING_COMMAND or START_SDBT_COMMAND that cannot start a log
- * (ShimSens_isLogStartRefused, DEV-1431, DEV-1701). A host that has not opted
- * in is ACKed, as before DEV-1431: older Android and C# APIs mishandle the
- * NACK. 0: a kill switch. SET_FEATURE then NACKs FEATURE_LOG_START_NACK, as
- * firmware without it does, and every such start is ACKed. */
-#ifndef LOG_START_REFUSAL_NACK
-#define LOG_START_REFUSAL_NACK 1
-#endif
-
 #define IS_SUPPORTED_SINGLE_TOUCH 0
 /* 1: the LED blink phase follows the real-world clock (on an SD-sync node, the
  * centre's clock), so sensors flash in step. 0: free-running blink timer. */

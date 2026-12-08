@@ -1133,7 +1133,6 @@ void ShimBt_processCmd(void)
       }
       case START_SDBT_COMMAND:
       {
-#if LOG_START_REFUSAL_NACK
         /* Refused, not ACKed and dropped, when no log is running and none can
          * start: nothing starts, not even the stream (DEV-1431). Only for a
          * host that opted in with FEATURE_LOG_START_NACK (DEV-1701). */
@@ -1142,20 +1141,17 @@ void ShimBt_processCmd(void)
           sendNack = 1;
           break;
         }
-#endif
         sensingStateChangeFromBtCmd = 1;
         ShimTask_setStartStreamingAndLoggingIfReady();
         break;
       }
       case START_LOGGING_COMMAND:
       {
-#if LOG_START_REFUSAL_NACK
         if (logStartNack && ShimSens_isLogStartRefused())
         {
           sendNack = 1;
           break;
         }
-#endif
         sensingStateChangeFromBtCmd = 1;
         ShimTask_setStartLoggingIfReady();
         break;
@@ -1843,12 +1839,10 @@ void ShimBt_processCmd(void)
         {
           ShimEvt_setBtStream(args[1]);
         }
-#if LOG_START_REFUSAL_NACK
         else if (args[0] == FEATURE_LOG_START_NACK)
         {
           ShimBt_setLogStartNack(args[1]);
         }
-#endif
 #if defined(SHIMMER3)
         else if (args[0] == FEATURE_RN4678_ERROR_LEDS)
         {

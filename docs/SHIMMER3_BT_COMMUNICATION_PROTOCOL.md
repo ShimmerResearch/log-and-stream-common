@@ -1489,9 +1489,7 @@ answer with a bare ACK.
 >   a stream to a log the button started. It is opt-in because host APIs without
 >   the NACK handling mishandle it: an Android API without it drops the
 >   connection on a refused `START_SDBT_COMMAND`, and a C# API without it gets
->   no stream and takes the unit for logging (DEV-1701). A build with
->   `LOG_START_REFUSAL_NACK` at 0 (`log_and_stream_definitions.h`) withdraws the
->   feature: `SET_FEATURE` NACKs it and every such start is ACKed.
+>   no stream and takes the unit for logging (DEV-1701).
 > - **Otherwise the ACK still does not mean "started".** A stream start that
 >   cannot proceed (not connected for streaming, already streaming) is ACKed and
 >   does nothing. **Confirm with the status bits**: bit 4 for streaming, bit 3
