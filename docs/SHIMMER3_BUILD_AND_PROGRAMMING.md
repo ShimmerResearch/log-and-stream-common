@@ -370,7 +370,8 @@ interrupted update no longer boots, so it cannot be sent to DFU.
   hold `nBOOT0 = 1` and need RTS inverted.
 - **Serial settings.** 8 data bits, even parity. The bootloader measures the
   baud rate from the `0x7F` sync byte and answers `0x79`.
-  - 115200 has been checked on the bench. Consensys uses 460800.
+  - 115200 has been checked on the bench, through a single dock and a Base6
+    slot. A 340 KB image takes about 3 minutes. Consensys uses 460800.
   - The STM32U5A5 reports bootloader protocol 3.1 and product ID `0x481`.
 - **Erasing.** A mass erase loses no settings: a Shimmer3R keeps its
   configuration and calibration in the external EEPROM, and internal flash

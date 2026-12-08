@@ -35,11 +35,13 @@ What program() does, as Consensys does it:
 A failure leaves the unit in the bootloader with part of an image, which is
 safe: the next program() starts again from the erase.
 
-Checked on the bench in a single dock, 8 Dec 2026: LogAndStream v1.01.030
-(338,408 bytes) erased, written and read back in 183 s at 115200, about
-3 min 10 s with the version check. Base6 slot: not yet. Consensys flashes a
-Shimmer3R in a Base6 the same way, but no run here has, so flash_base6_slot()
-is written from the Consensys code alone.
+Checked on the bench, 8 Dec 2026, at 115200:
+  single dock   LogAndStream v1.01.030 (338,408 bytes): erased, written and
+                read back in 183 s, 3 min 9 s with the version check
+  Base6 slot 6  LogAndStream v1.01.026 (344,508 bytes): 176 s, 3 min 12 s
+                with the slot select and the version check
+The Base6's channel C drives a Shimmer3R's BOOT0 and NRST with the same
+levels as the single dock's channel A.
 """
 
 from __future__ import annotations
@@ -360,15 +362,17 @@ def flash_dock(bsl_port: str, uart_port: str, image: Path, expect_version: str |
 
 def flash_base6_slot(base6, slot: int, image: Path, expect_version: str | None = None,
                      baud: int = 115200, log=print) -> dict:
-    """Flash the Shimmer3R in a Base6 slot. Not yet checked on a bench: see the
-    module docstring."""
+    """Flash the Shimmer3R in a Base6 slot and confirm the version it then reports
+    over the slot's dock UART. The slot's BSL lines are masked again whatever
+    happens, so the next open of channel C cannot reset the unit."""
     base6.select(slot)
     base6.shimmer_bsl_lines(True)
     try:
         result = program(base6.bsl_port, Path(image), baud, log=log)
     finally:
         base6.shimmer_bsl_lines(False)
-    log(f"slot {slot}: programmed and verified {result['bytes']} bytes in {result['seconds']} s")
+    log(f"slot {slot}: programmed and verified {result['bytes']} bytes in {result['seconds']} s "
+        f"(erase {result['erase_s']} s, write {result['write_s']} s, verify {result['verify_s']} s)")
     v = _confirm(base6.uart_port, expect_version, log)
     return {**result, "after": v.text}
 
