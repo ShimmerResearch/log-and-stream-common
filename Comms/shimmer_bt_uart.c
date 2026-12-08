@@ -73,6 +73,11 @@ volatile uint8_t btDataRateTestState;
 /* One-shot: armed by SET_FEATURE/FEATURE_REBOOT_ON_DISCONNECT, consumed by
  * ShimBt_handleBtRfCommStateChange() when the host disconnects. */
 static uint8_t rebootOnDisconnect = 0;
+/* Set by SET_FEATURE/FEATURE_LOG_START_NACK for this connection; cleared on
+ * connect and disconnect (ShimBt_resetBtResponseVars and
+ * ShimBt_handleBtRfCommStateChange), so a host that has not asked never gets
+ * the NACK, even after a disconnect the firmware missed (DEV-1701). */
+static uint8_t logStartNack = 0;
 volatile uint32_t btDataRateTestCounter;
 #if defined(SHIMMER3)
 volatile uint32_t btDataRateTestCounterSaved;
@@ -212,6 +217,8 @@ void ShimBt_resetBtResponseVars(void)
   useAckPrefixForInstreamResponses = 1;
   /* The event stream is for the host that asked for it, on this connection */
   ShimEvt_setBtStream(0);
+  /* So is the log-start NACK */
+  ShimBt_setLogStartNack(0);
 
 #if defined(SHIMMER4_SDK)
   i2cvBattBtRsp = 0;
@@ -1126,28 +1133,25 @@ void ShimBt_processCmd(void)
       }
       case START_SDBT_COMMAND:
       {
-#if LOG_START_REFUSAL_NACK
         /* Refused, not ACKed and dropped, when no log is running and none can
-         * start: nothing starts, not even the stream (DEV-1431). */
-        if (ShimSens_isLogStartRefused())
+         * start: nothing starts, not even the stream (DEV-1431). Only for a
+         * host that opted in with FEATURE_LOG_START_NACK (DEV-1701). */
+        if (logStartNack && ShimSens_isLogStartRefused())
         {
           sendNack = 1;
           break;
         }
-#endif
         sensingStateChangeFromBtCmd = 1;
         ShimTask_setStartStreamingAndLoggingIfReady();
         break;
       }
       case START_LOGGING_COMMAND:
       {
-#if LOG_START_REFUSAL_NACK
-        if (ShimSens_isLogStartRefused())
+        if (logStartNack && ShimSens_isLogStartRefused())
         {
           sendNack = 1;
           break;
         }
-#endif
         sensingStateChangeFromBtCmd = 1;
         ShimTask_setStartLoggingIfReady();
         break;
@@ -1822,6 +1826,7 @@ void ShimBt_processCmd(void)
            * value still works; this makes the blanket form work too. */
           ShimBt_setRebootOnDisconnect(0);
           ShimEvt_setBtStream(0);
+          ShimBt_setLogStartNack(0);
 #if defined(SHIMMER3)
           RN4678_setErrorLedsEnabled(0);
 #endif
@@ -1833,6 +1838,10 @@ void ShimBt_processCmd(void)
         else if (args[0] == FEATURE_EVENT_STREAM)
         {
           ShimEvt_setBtStream(args[1]);
+        }
+        else if (args[0] == FEATURE_LOG_START_NACK)
+        {
+          ShimBt_setLogStartNack(args[1]);
         }
 #if defined(SHIMMER3)
         else if (args[0] == FEATURE_RN4678_ERROR_LEDS)
@@ -2825,8 +2834,10 @@ void ShimBt_handleBtRfCommStateChange(uint8_t isConnected)
   { //BT is connected
     ShimBt_resetBtRxVariablesOnConnect();
     /* Also on connect, in case the last disconnect was never seen: a host
-     * that has not opted in must never receive an event frame */
+     * that has not opted in must never receive an event frame, nor a
+     * log-start NACK */
     ShimEvt_setBtStream(0);
+    ShimBt_setLogStartNack(0);
 #if defined(SHIMMER3)
     //Reset BT errors upon new connections
     resetLatestBtError();
@@ -2951,6 +2962,16 @@ void ShimBt_setRebootOnDisconnect(uint8_t enable)
 uint8_t ShimBt_isRebootOnDisconnectArmed(void)
 {
   return rebootOnDisconnect;
+}
+
+void ShimBt_setLogStartNack(uint8_t enable)
+{
+  logStartNack = (enable != 0);
+}
+
+uint8_t ShimBt_isLogStartNackOn(void)
+{
+  return logStartNack;
 }
 
 volatile uint8_t *ShimBt_getBtActionPtr(void)

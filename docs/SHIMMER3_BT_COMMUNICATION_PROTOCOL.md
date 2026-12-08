@@ -1281,7 +1281,7 @@ the only per-command refusals in the protocol:
 | `SET_CALIB_DUMP_COMMAND` 0x98 | The chunk is out of range; a start is at offset 1, is shorter than the 2-byte length header, or declares a dump larger than the calibration RAM or shorter than its 8-byte version header; or a chunk at offset ≥ 2 arrives with no transfer in progress ([§7.6](#76-calibration-dump-and-per-sensor-calibration)) |
 | `RESET_BT_ERROR_COUNTS` 0xB6 | Shimmer3R always; Shimmer3 without an EEPROM |
 | `SET_FEATURE` 0xB7 | Unrecognised feature id |
-| `START_SDBT_COMMAND` 0x70, `START_LOGGING_COMMAND` 0x92 | Only in a build with `LOG_START_REFUSAL_NACK` set, which no release has: no log is running and none can start ([§6.1](#61-the-six-startstop-commands)); nothing starts. Releases ACK it |
+| `START_SDBT_COMMAND` 0x70, `START_LOGGING_COMMAND` 0x92 | Only for a host that opted in with `SET_FEATURE` / `FEATURE_LOG_START_NACK`: no log is running and none can start ([§6.1](#61-the-six-startstop-commands)); nothing starts. A host that has not opted in is ACKed |
 | `SET_SD_SYNC_COMMAND` 0xE0 | Not actually in a running sync session |
 | `ACK_COMMAND_PROCESSED` 0xFF | Received outside a running sync session |
 | `GET_BMP180_CALIBRATION_COEFFICIENTS_COMMAND` 0x59 | Shimmer3R (no such sensor) |
@@ -1479,15 +1479,17 @@ answer with a bare ACK.
 >   docked or on USB), `START_LOGGING_COMMAND` is ACKed and nothing starts, and
 >   `START_SDBT_COMMAND` is ACKed and streams alone. A host cannot take the ACK
 >   as a log.
-> - **A build switch NACKs it instead, and no release has it on.** With
->   `LOG_START_REFUSAL_NACK` set (`log_and_stream_definitions.h`), both are
->   NACKed and nothing starts, not even the stream for `START_SDBT_COMMAND`
->   (`ShimSens_isLogStartRefused`, `Sensing/shimmer_sensing.c`). A start sent
->   while a log is already running is ACKed either way, so `START_SDBT_COMMAND`
->   can add a stream to a log the button started. The switch is off because
->   host APIs without the NACK handling mishandle it: an Android API without it
->   drops the connection on a refused `START_SDBT_COMMAND`, and a C# API without
->   it gets no stream and takes the unit for logging.
+> - **A host can opt in to a NACK instead.** After `SET_FEATURE` with
+>   `FEATURE_LOG_START_NACK` and a non-zero value ([§7.12](#712-control-and-test)),
+>   both are NACKed and nothing starts, not even the stream for
+>   `START_SDBT_COMMAND` (`ShimSens_isLogStartRefused`,
+>   `Sensing/shimmer_sensing.c`). The opt-in lasts for the connection
+>   ([§8.1](#81-what-a-connect-and-a-disconnect-reset)). A start sent while a
+>   log is already running is ACKed either way, so `START_SDBT_COMMAND` can add
+>   a stream to a log the button started. It is opt-in because host APIs without
+>   the NACK handling mishandle it: an Android API without it drops the
+>   connection on a refused `START_SDBT_COMMAND`, and a C# API without it gets
+>   no stream and takes the unit for logging (DEV-1701).
 > - **Otherwise the ACK still does not mean "started".** A stream start that
 >   cannot proceed (not connected for streaming, already streaming) is ACKed and
 >   does nothing. **Confirm with the status bits**: bit 4 for streaming, bit 3
@@ -3218,6 +3220,7 @@ Send `[0xA4][0x00]` to stop. A disconnect also stops it
 | `1` | `FEATURE_RN4678_ERROR_LEDS` | Shimmer3 only | Enables/disables the RN4678 error LEDs per `value`; silently ignored if the fitted module is not an RN4678 |
 | `2` | `FEATURE_REBOOT_ON_DISCONNECT` | both | Arms (`value` non-zero) or disarms a one-shot soft reboot that fires when the host disconnects |
 | `3` | `FEATURE_EVENT_STREAM` | both | Starts (`value` non-zero) or stops sending event channel records to this host ([§7.15](#715-event-channel)). Firmware without the event channel NACKs it |
+| `4` | `FEATURE_LOG_START_NACK` | both | With `value` non-zero, a `START_LOGGING_COMMAND` or `START_SDBT_COMMAND` that cannot start a log is NACKed and starts nothing; with zero, or never set, it is ACKed ([§6.1](#61-the-six-startstop-commands)). For this connection only. Firmware without it NACKs it |
 
 > `Comms/shimmer_bt_uart.c:1587-1624`; the enum at
 > `Comms/shimmer_bt_uart.h:288-298`. On Shimmer3R, `feature = 1` reaches the
@@ -3884,6 +3887,7 @@ re-establish them every time the link comes up.
 | — | SD file transfer | Dropped silently (`:2614`) |
 | — | Transmit ring | Cleared (`:2616`) |
 | Event stream opt-in | Event stream opt-in | Off, and its queue dropped (`ShimEvt_setBtStream(0)`; [§7.15](#715-event-channel)). Reset on connect too, so a link the firmware never saw drop does not carry it over |
+| Log-start NACK opt-in | Log-start NACK opt-in | Off (`ShimBt_setLogStartNack(0)`; [§6.1](#61-the-six-startstop-commands)). Reset on connect too, for the same reason: a host that has not opted in must never get the NACK |
 
 The two columns are the two branches of `ShimBt_handleBtRfCommStateChange`
 (`Comms/shimmer_bt_uart.c:2547-2653`), which each platform calls when its
@@ -3915,6 +3919,7 @@ connect
   +-- GET_DEVICE_VERSION_COMMAND      0x3F   generation: fixes inquiry + channel vocabulary
   +-- GET_FW_VERSION_COMMAND          0x2E   feature gates (Appendix A)
   +-- SET_CRC_COMMAND mode 1 or 2     0x8B   optional, and only after the version is known
+  +-- SET_FEATURE 4, 1                0xB7   optional: NACK a refused log start (§6.1)
   |
   +-- GET_INFOMEM_COMMAND × 3         0x8E   offsets 0, 128, 256 - the whole configuration
   +-- GET_CALIB_DUMP_COMMAND × n      0x9A   from offset 0; length comes from the first 2 bytes
@@ -4025,9 +4030,10 @@ reach its SD card while docked. Shimmer3R can, so the read proceeds there.
   commands but sends no replies ([§2.1](#21-classic-bluetooth-spp)). It
   happens up to v1.01.011, mostly while the device is logging. Before
   repeating a command that changes state, such as `START_LOGGING_COMMAND` or
-  `STOP_LOGGING_COMMAND`, reconnect and read `GET_STATUS_COMMAND`. A build with
-  `LOG_START_REFUSAL_NACK` set, which no release has, NACKs a repeated start
-  that has already run.
+  `STOP_LOGGING_COMMAND`, reconnect and read `GET_STATUS_COMMAND`. Opting in
+  with `FEATURE_LOG_START_NACK` doesn't flag a repeat: a start that ran left a
+  log running, and a start sent while a log runs is ACKed
+  ([§6.1](#61-the-six-startstop-commands)).
 - **Correlate replies by response opcode, not by counting ACKs.** Unsolicited
   status pushes carry a leading `0xFF` by default
   ([§5.4](#54-in-stream-responses)), and 0x5D on unsupported hardware emits a
@@ -4231,6 +4237,7 @@ exist nowhere else, which are exactly the ones added after the extraction.
 | Calibration | GET_PRESSURE_CALIBRATION_COEFFICIENTS_COMMAND (sensor-agnostic pressure coefficients) | — | `GET_PRESSURE_CALIBRATION_COEFFICIENTS_COMMAND` | Shimmer3: `LogAndStream_Shimmer3_BLE_v0.16.006`, `LogAndStream_Shimmer3_v1.00.003` (introducing commit a5151db, 2024-07-08)<br>Shimmer3R: ≤ `LogAndStream_Shimmer3R_v0.00.002` (introducing commit 707d1387, 2024-07-01) |
 | Calibration | alternative accel / alternative mag calibration commands | — | `SET_ALT_ACCEL_CALIBRATION_COMMAND` | Shimmer3: `LogAndStream_Shimmer3_BLE_v0.16.013`, `LogAndStream_Shimmer3_v1.00.003` (introducing commit 6459f66, 2024-12-12)<br>Shimmer3R: `LogAndStream_Shimmer3R_v1.00.005` (introducing commit 15947690, 2024-11-28) |
 | SD transfer | SD file transfer over Bluetooth (Shimmer3R) | — | `SD_FILE_READ_COMMAND` | shared module: `LogAndStream_Shimmer3R_v1.01.009` (introducing commit 71d283f, 2026-08-18) |
+| Commands | `FEATURE_LOG_START_NACK` (opt-in NACK for a refused log start) | — | `FEATURE_LOG_START_NACK` | shared module: _not yet released_ (DEV-1701). Older firmware with `SET_FEATURE` NACKs feature 4 |
 | Event channel | `FEATURE_EVENT_STREAM`, `GET_EVENT_CHANNEL_STATUS_COMMAND` and the event record frame | — | `GET_EVENT_CHANNEL_STATUS_COMMAND` | shared module: `LogAndStream_Shimmer3R_v1.01.026` (introducing commit 692bbab, 2026-10-30)<br>Shimmer3: _not yet released_ |
 | Audio | `GET_AUDIO_STATUS_COMMAND` and configuration byte 233 bits 0-3 (audio recording) | _no Java predicate_; web SDK `shimmer3RRecordsAudio`<br>LogAndStream 1.1.26 (Shimmer3R); a build reporting 1.1.25 is asked with `GET_AUDIO_STATUS_COMMAND` | `GET_AUDIO_STATUS_COMMAND` | shared module: `LogAndStream_Shimmer3R_v1.01.026` (introducing commit e3cedf1, 2026-11-02) |
 | Audio | the `SOUND_LEVEL` channel (0x38), configuration byte 233 bit 4 | _no version gate_: write bit 4 and read it back ([SHIMMER3R_AUDIO.md](SHIMMER3R_AUDIO.md) §8) | `AUDIO_SOUND_LEVEL` | shared module: `LogAndStream_Shimmer3R_v1.01.026` (introducing commit f49ccc8, 2026-11-11) |
