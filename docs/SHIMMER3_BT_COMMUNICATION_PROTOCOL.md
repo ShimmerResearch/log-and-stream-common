@@ -3918,9 +3918,10 @@ reach its SD card while docked. Shimmer3R can, so the read proceeds there.
   commands but sends no replies ([§2.1](#21-classic-bluetooth-spp)). It
   happens up to v1.01.011, mostly while the device is logging. Before
   repeating a command that changes state, such as `START_LOGGING_COMMAND` or
-  `STOP_LOGGING_COMMAND`, reconnect and read `GET_STATUS_COMMAND`. A host that
-  opted in with `FEATURE_LOG_START_NACK` gets a NACK for a repeated start that
-  has already run.
+  `STOP_LOGGING_COMMAND`, reconnect and read `GET_STATUS_COMMAND`. Opting in
+  with `FEATURE_LOG_START_NACK` doesn't flag a repeat: a start that ran left a
+  log running, and a start sent while a log runs is ACKed
+  ([§6.1](#61-the-six-startstop-commands)).
 - **Correlate replies by response opcode, not by counting ACKs.** Unsolicited
   status pushes carry a leading `0xFF` by default
   ([§5.4](#54-in-stream-responses)), and 0x5D on unsupported hardware emits a
