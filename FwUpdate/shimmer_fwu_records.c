@@ -110,6 +110,8 @@ void ShimFwu_stateInit(fwu_state_t *state)
   state->trialSlot = FWU_SLOT_NONE;
   state->installSlot = FWU_SLOT_NONE;
   state->lastResult = FWU_RESULT_NONE;
+  state->pendingRoute = FWU_ROUTE_NONE;
+  state->lastRoute = FWU_ROUTE_NONE;
 }
 
 static void setSlot(fwu_slot_state_t *s, fwu_slot_status_t status, uint32_t crc, uint32_t length)
@@ -146,6 +148,7 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
         setSlot(s, FWU_SLOT_READY, rec->imageCrc32, rec->imageLength);
         state->installPending = true;
         state->installSlot = rec->slot;
+        state->pendingRoute = rec->count;
       }
       break;
 
@@ -157,6 +160,7 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
         state->trialSlot = rec->slot;
         state->attempts = 0U;
         state->installPending = false;
+        state->pendingRoute = rec->count;
       }
       break;
 
@@ -183,6 +187,7 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
         state->confirmedSlot = state->trialSlot;
         state->trialActive = false;
         state->lastResult = FWU_RESULT_SUCCESS;
+        state->lastRoute = state->pendingRoute;
       }
       break;
     }
@@ -221,6 +226,13 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
         state->confirmedSlot = rec->slot;
         state->trialActive = false;
         state->installPending = false;
+        /* a new image flashed from outside is an update too: it succeeded, and
+         * its route is recorded. A fallback (count 0) is not an update. */
+        if (rec->count != FWU_ROUTE_NONE)
+        {
+          state->lastResult = FWU_RESULT_SUCCESS;
+          state->lastRoute = rec->count;
+        }
       }
       break;
 
@@ -248,6 +260,10 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
 
     case FWU_REC_RESULT:
       state->lastResult = rec->count;
+      break;
+
+    case FWU_REC_ROUTE:
+      state->lastRoute = rec->count;
       break;
 
     default:
@@ -371,7 +387,8 @@ bool ShimFwu_compact(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_s
 
   /* The records below rebuild state when replayed in this order: the fallback
    * before the confirmed slot (ADOPT turns a confirmed slot into a fallback),
-   * then the slots in progress, then the result. */
+   * then the slots in progress, then the result and the route. The ADOPT here
+   * carries no route, so it does not count as an update. */
   for (uint8_t i = 0U; ok && i < 2U; i++)
   {
     const fwu_slot_state_t *s = &state->slot[i];
@@ -402,7 +419,8 @@ bool ShimFwu_compact(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_s
         ok = putRecord(ops, target, &entry, FWU_REC_DL_START, slot, 0U, s->crc, s->length);
         break;
       case FWU_SLOT_TRIAL:
-        ok = putRecord(ops, target, &entry, FWU_REC_TRIAL, slot, 0U, s->crc, s->length);
+        ok = putRecord(ops, target, &entry, FWU_REC_TRIAL, slot,
+            state->pendingRoute, s->crc, s->length);
         if (ok && state->attempts != 0U)
         {
           ok = putRecord(ops, target, &entry, FWU_REC_ATTEMPT, slot,
@@ -410,7 +428,8 @@ bool ShimFwu_compact(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_s
         }
         break;
       case FWU_SLOT_READY:
-        ok = putRecord(ops, target, &entry, FWU_REC_INSTALL, slot, 0U, s->crc, s->length);
+        ok = putRecord(ops, target, &entry, FWU_REC_INSTALL, slot,
+            state->pendingRoute, s->crc, s->length);
         break;
       default:
         break; /* empty, or written above */
@@ -420,6 +439,11 @@ bool ShimFwu_compact(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_s
   {
     ok = putRecord(ops, target, &entry, FWU_REC_RESULT, FWU_SLOT_NONE,
         state->lastResult, 0U, 0U);
+  }
+  if (ok && state->lastRoute != FWU_ROUTE_NONE)
+  {
+    ok = putRecord(ops, target, &entry, FWU_REC_ROUTE, FWU_SLOT_NONE,
+        state->lastRoute, 0U, 0U);
   }
 
   /* the commit */

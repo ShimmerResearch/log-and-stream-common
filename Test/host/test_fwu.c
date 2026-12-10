@@ -161,7 +161,12 @@ static const fwu_flash_ops_t *ops = &simOpsTable;
 static bool statesEqual(const fwu_state_t *a, const fwu_state_t *b)
 {
   if (a->confirmedSlot != b->confirmedSlot || a->trialActive != b->trialActive
-      || a->installPending != b->installPending || a->lastResult != b->lastResult)
+      || a->installPending != b->installPending
+      || a->lastResult != b->lastResult || a->lastRoute != b->lastRoute)
+  {
+    return false;
+  }
+  if ((a->trialActive || a->installPending) && a->pendingRoute != b->pendingRoute)
   {
     return false;
   }
@@ -209,8 +214,8 @@ static const step_t updateSteps[] = {
   { FWU_REC_KNOWN, FWU_SLOT_B, 0U, CRC_OLD_B, LEN_OLD },
   { FWU_REC_ADOPT, FWU_SLOT_A, 0U, CRC_OLD, LEN_OLD },
   { FWU_REC_DL_START, FWU_SLOT_B, 0U, CRC_NEW, LEN_NEW },
-  { FWU_REC_INSTALL, FWU_SLOT_B, 0U, CRC_NEW, LEN_NEW },
-  { FWU_REC_TRIAL, FWU_SLOT_B, 0U, CRC_NEW, LEN_NEW },
+  { FWU_REC_INSTALL, FWU_SLOT_B, FWU_ROUTE_USB, CRC_NEW, LEN_NEW },
+  { FWU_REC_TRIAL, FWU_SLOT_B, FWU_ROUTE_USB, CRC_NEW, LEN_NEW },
   { FWU_REC_ATTEMPT, FWU_SLOT_B, 1U, CRC_NEW, 0U },
   { FWU_REC_CONFIRM, FWU_SLOT_B, 0U, CRC_NEW, LEN_NEW },
 };
@@ -845,6 +850,9 @@ static void test_decide(void)
 /* The image each slot holds, as its CRC (0 = nothing valid) */
 static uint32_t slotImage[2];
 static fwu_slot_t running;
+/* the route the boot stage gives a new image it adopts: the dock, unless it
+ * entered ST's bootloader before this reset */
+static uint8_t adoptRoute = FWU_ROUTE_DOCK;
 
 static uint32_t imgOf(fwu_slot_t slot)
 {
@@ -874,7 +882,8 @@ static fwu_boot_action_t bootOnce(fwu_store_t *store, bool power, uint32_t faile
     switch (d.action)
     {
       case FWU_BOOT_BEGIN_TRIAL:
-        ShimFwu_append(ops, store, FWU_REC_TRIAL, d.slot, 0U, ss->crc, ss->length);
+        ShimFwu_append(ops, store, FWU_REC_TRIAL, d.slot, s.pendingRoute,
+            ss->crc, ss->length);
         continue;
       case FWU_BOOT_REFUSE_INSTALL:
         ShimFwu_append(ops, store, FWU_REC_REJECT, d.slot, 0U, ss->crc, ss->length);
@@ -896,7 +905,8 @@ static fwu_boot_action_t bootOnce(fwu_store_t *store, bool power, uint32_t faile
         running = d.slot;
         return d.action;
       case FWU_BOOT_ADOPT_AND_START:
-        ShimFwu_append(ops, store, FWU_REC_ADOPT, d.slot, 0U, imgOf(d.slot), LEN_OLD);
+        ShimFwu_append(ops, store, FWU_REC_ADOPT, d.slot,
+            d.count ? adoptRoute : 0U, imgOf(d.slot), LEN_OLD);
         running = d.slot;
         return d.action;
       case FWU_BOOT_START:
@@ -925,7 +935,7 @@ static void firmwareDownload(fwu_store_t *store, uint32_t crc, bool complete)
   slotImage[(dest == FWU_SLOT_B) ? 1 : 0] = complete ? crc : 0U;
   if (complete)
   {
-    ShimFwu_append(ops, store, FWU_REC_INSTALL, dest, 0U, crc, LEN_NEW);
+    ShimFwu_append(ops, store, FWU_REC_INSTALL, dest, FWU_ROUTE_USB, crc, LEN_NEW);
   }
 }
 
@@ -1068,6 +1078,176 @@ static void test_debug_flash_one_slot(void)
   expectU("B", running, FWU_SLOT_B);
 }
 
+/* How the last successful update came, whatever the route: the update
+ * commands (USB, Bluetooth), or an image flashed from outside (ST's
+ * bootloader, the dock). A failed trial and a fallback leave it alone, and a
+ * compaction keeps it. */
+static void test_route_reporting(void)
+{
+  fwu_store_t store;
+  fwu_state_t s;
+
+  testCase("test_route_reporting");
+  simReset();
+  slotImage[0] = CRC_OLD;
+  slotImage[1] = CRC_OLD_B;
+  running = FWU_SLOT_NONE;
+  ShimFwu_scan(ops, &store, &s);
+
+  /* a unit fresh from the factory: the full release, flashed from outside */
+  adoptRoute = FWU_ROUTE_DOCK;
+  expectU("first boot adopts", bootOnce(&store, false, 0U), FWU_BOOT_ADOPT_AND_START);
+  ShimFwu_scan(ops, &store, &s);
+  expectU("an outside flash is a successful update", s.lastResult, FWU_RESULT_SUCCESS);
+  expectU("by the dock (no ST bootloader marker)", s.lastRoute, FWU_ROUTE_DOCK);
+
+  /* an update over USB, confirmed */
+  firmwareDownload(&store, CRC_NEW, true);
+  ShimFwu_scan(ops, &store, &s);
+  expectU("INSTALL carries the route", s.pendingRoute, FWU_ROUTE_USB);
+  expectU("not an update yet", s.lastRoute, FWU_ROUTE_DOCK);
+  expectU("trial start", bootOnce(&store, false, 0U), FWU_BOOT_START_TRIAL);
+  ShimFwu_scan(ops, &store, &s);
+  expectU("TRIAL carries the route", s.pendingRoute, FWU_ROUTE_USB);
+  confirmRunning(&store);
+  ShimFwu_scan(ops, &store, &s);
+  expectU("confirmed: succeeded", s.lastResult, FWU_RESULT_SUCCESS);
+  expectU("over USB", s.lastRoute, FWU_ROUTE_USB);
+
+  /* an update that fails its trial: the route of the last SUCCESS stays */
+  firmwareDownload(&store, 0x33333333UL, true);
+  bootOnce(&store, false, 0U);
+  bootOnce(&store, false, 0U);
+  bootOnce(&store, false, 0U);
+  ShimFwu_scan(ops, &store, &s);
+  expectU("failed, rolled back", s.lastResult, FWU_RESULT_FAILED);
+  expectU("last successful update still USB", s.lastRoute, FWU_ROUTE_USB);
+
+  /* a recovery through ST's bootloader: a new image in slot A */
+  adoptRoute = FWU_ROUTE_ST_BOOTLOADER;
+  slotImage[0] = 0x44444444UL;
+  expectU("the new image is adopted", bootOnce(&store, false, 0U), FWU_BOOT_ADOPT_AND_START);
+  ShimFwu_scan(ops, &store, &s);
+  expectU("succeeded again", s.lastResult, FWU_RESULT_SUCCESS);
+  expectU("through ST's bootloader", s.lastRoute, FWU_ROUTE_ST_BOOTLOADER);
+
+  /* the next boot: no change */
+  expectU("plain start", bootOnce(&store, false, 0U), FWU_BOOT_START);
+  ShimFwu_scan(ops, &store, &s);
+  expectU("still ST's bootloader", s.lastRoute, FWU_ROUTE_ST_BOOTLOADER);
+
+  /* a compaction keeps the route and the result */
+  {
+    fwu_state_t before = s;
+    expectTrue("compaction", ShimFwu_compact(ops, &store, &before));
+    ShimFwu_scan(ops, &store, &s);
+    expectU("route kept", s.lastRoute, FWU_ROUTE_ST_BOOTLOADER);
+    expectU("result kept", s.lastResult, FWU_RESULT_SUCCESS);
+  }
+
+  /* a compaction in the middle of a trial keeps the trial's route */
+  firmwareDownload(&store, 0x55555555UL, true);
+  bootOnce(&store, false, 0U);
+  ShimFwu_scan(ops, &store, &s);
+  {
+    fwu_state_t before = s;
+    expectTrue("compaction on trial", ShimFwu_compact(ops, &store, &before));
+  }
+  confirmRunning(&store);
+  ShimFwu_scan(ops, &store, &s);
+  expectU("confirmed after compaction", s.lastResult, FWU_RESULT_SUCCESS);
+  expectU("route came through compaction", s.lastRoute, FWU_ROUTE_USB);
+
+  /* the fallback adopted when the confirmed image is damaged: not an update */
+  adoptRoute = FWU_ROUTE_DOCK;
+  slotImage[(running == FWU_SLOT_B) ? 1 : 0] = 0U;
+  expectU("fallback adopted", bootOnce(&store, false, 0U), FWU_BOOT_ADOPT_AND_START);
+  ShimFwu_scan(ops, &store, &s);
+  expectU("a fallback leaves the route", s.lastRoute, FWU_ROUTE_USB);
+}
+
+/* When a record cannot be written at this reset, the boot stage writes nothing
+ * more and starts the best valid image; it waits or enters ST's bootloader
+ * only when nothing valid is left */
+static void test_records_blocked(void)
+{
+  fwu_state_t s;
+  fwu_boot_inputs_t in;
+
+  testCase("test_records_blocked");
+
+  /* an install waiting: it would be put on trial, but nothing can be written */
+  s = stateAfter(4U); /* KNOWN B, ADOPT A, DL_START B, INSTALL B */
+  in = inputs(CRC_OLD, CRC_NEW, false);
+  expectDecision("normally: begin the trial", ShimFwu_decide(&s, &in),
+      FWU_BOOT_BEGIN_TRIAL, FWU_SLOT_B);
+  in.recordsBlocked = true;
+  expectDecision("blocked: start the confirmed firmware",
+      ShimFwu_decide(&s, &in), FWU_BOOT_START, FWU_SLOT_A);
+
+  /* the confirmed image is damaged: the fallback, without an ADOPT */
+  s = stateAfter(2U); /* KNOWN B, ADOPT A */
+  in = inputs(0U, CRC_OLD_B, false);
+  in.recordsBlocked = true;
+  expectDecision("blocked: the fallback", ShimFwu_decide(&s, &in), FWU_BOOT_START, FWU_SLOT_B);
+
+  /* no records at all, a new image: started without adopting it */
+  ShimFwu_stateInit(&s);
+  in = inputs(CRC_OLD, 0U, false);
+  in.recordsBlocked = true;
+  expectDecision("blocked: any valid image", ShimFwu_decide(&s, &in),
+      FWU_BOOT_START, FWU_SLOT_A);
+
+  /* only a rejected image is left: never started */
+  ShimFwu_stateInit(&s);
+  {
+    fwu_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.type = FWU_REC_REJECT;
+    rec.format = FWU_RECORD_FORMAT;
+    rec.slot = FWU_SLOT_B;
+    rec.imageCrc32 = CRC_NEW;
+    rec.imageLength = LEN_NEW;
+    ShimFwu_apply(&s, &rec);
+  }
+  in = inputs(0U, CRC_NEW, false);
+  in.recordsBlocked = true;
+  expectDecision("blocked, only a rejected image: wait",
+      ShimFwu_decide(&s, &in), FWU_BOOT_WAIT_FOR_POWER, FWU_SLOT_NONE);
+  in.externalPower = true;
+  expectDecision("with power: ST's bootloader", ShimFwu_decide(&s, &in),
+      FWU_BOOT_ENTER_ST_BOOTLOADER, FWU_SLOT_NONE);
+
+  /* the ST bootloader request still comes first */
+  s = stateAfter(2U);
+  in = inputs(CRC_OLD, CRC_OLD_B, true);
+  in.stBootloaderRequested = true;
+  in.recordsBlocked = true;
+  expectDecision("request first", ShimFwu_decide(&s, &in),
+      FWU_BOOT_ENTER_ST_BOOTLOADER, FWU_SLOT_NONE);
+}
+
+/* An outside image is adopted with count 1, a fallback with count 0 */
+static void test_adopt_count(void)
+{
+  fwu_state_t s;
+  fwu_boot_inputs_t in;
+  fwu_boot_decision_t d;
+
+  testCase("test_adopt_count");
+  ShimFwu_stateInit(&s);
+  in = inputs(CRC_OLD, 0U, false);
+  d = ShimFwu_decide(&s, &in);
+  expectU("outside image: adopt", d.action, FWU_BOOT_ADOPT_AND_START);
+  expectU("count 1 = a new image", d.count, 1U);
+
+  s = stateAfter(2U); /* KNOWN B, ADOPT A */
+  in = inputs(0U, CRC_OLD_B, false);
+  d = ShimFwu_decide(&s, &in);
+  expectU("damaged confirmed: adopt the fallback", d.action, FWU_BOOT_ADOPT_AND_START);
+  expectU("count 0 = not an update", d.count, 0U);
+}
+
 /* If the trial's starts cannot be recorded, the trial image never runs: an
  * uncounted trial could never be rolled back */
 static void test_trial_start_not_recorded(void)
@@ -1160,6 +1340,9 @@ int main(void)
   test_decide();
   test_whole_updates();
   test_debug_flash_one_slot();
+  test_route_reporting();
+  test_records_blocked();
+  test_adopt_count();
   test_trial_start_not_recorded();
   test_update_cut_everywhere();
   return hostTestReport("fwu");

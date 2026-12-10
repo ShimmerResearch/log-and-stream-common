@@ -130,17 +130,31 @@ current. An entry is written once between erases.
 | Type | Value | Written by | Meaning |
 |---|---|---|---|
 | `DL_START` | `0x01` | firmware | A download into the slot has started. Written before the first erase, so the image is on record before it is in flash |
-| `INSTALL` | `0x02` | firmware | The image in the slot is complete and checked, and the battery is good enough: start it on trial at the next reset |
-| `TRIAL` | `0x03` | boot stage | The slot's image is on trial |
+| `INSTALL` | `0x02` | firmware | The image in the slot is complete and checked, and the battery is good enough: start it on trial at the next reset. Count = the route it came by: 1 USB, 2 Bluetooth |
+| `TRIAL` | `0x03` | boot stage | The slot's image is on trial. Count = its route, copied from `INSTALL` |
 | `ATTEMPT` | `0x04` | boot stage | One start of the trial image. Count = starts so far |
-| `CONFIRM` | `0x05` | firmware | The trial image reached the healthy point. It becomes the confirmed firmware, and the slot it replaced keeps the previous firmware as the fallback |
-| `TRIAL_FAILED` | `0x06` | boot stage | The trial image used up its starts. The confirmed firmware starts again |
-| `ADOPT` | `0x07` | boot stage | The slot's image becomes the confirmed firmware: an image no record names (programmed from outside: ST's DFU, the dock, a debug probe), or the fallback when the confirmed firmware is damaged |
+| `CONFIRM` | `0x05` | firmware | The trial image reached the healthy point. It becomes the confirmed firmware, and the slot it replaced keeps the previous firmware as the fallback. **Sets the last update to succeeded**, by the trial's route |
+| `TRIAL_FAILED` | `0x06` | boot stage | The trial image used up its starts. The confirmed firmware starts again. **Sets the last update to failed and rolled back**; the route of the last successful update stays |
+| `ADOPT` | `0x07` | boot stage | The slot's image becomes the confirmed firmware: an image no record names (programmed from outside: ST's DFU, the dock, a debug probe), or the fallback when the confirmed firmware is damaged. Count = the route of a new image from outside: 3 ST's bootloader, 4 the dock; such an ADOPT **sets the last update to succeeded**. Count 0 (the fallback, or a compaction) changes neither |
 | `REJECT` | `0x08` | either | The slot's image must never be started: a download that was refused, or an install that could not be tried |
-| `RESULT` | `0x0B` | either | Outcome of the last update. Count: 0 none, 1 succeeded, 2 failed and rolled back, 3 refused or abandoned |
+| `RESULT` | `0x0B` | either | Outcome of the last update. Count: 0 none, 1 succeeded, 2 failed and rolled back, 3 refused or abandoned. Written for an update that was refused or abandoned, and by compaction; a success or a rollback is set by `CONFIRM`, `TRIAL_FAILED` or `ADOPT` themselves |
 | `KNOWN` | `0x0C` | boot stage | A valid image kept in the slot as the fallback: the other half of a full flash |
+| `ROUTE` | `0x0D` | boot stage (compaction) | How the last successful update came. Count = the route (below) |
 
 `0x09` and `0x0A` are not used by this layout.
+
+**How the last successful update came** (the route, in the status reply's byte
+12):
+
+| Route | Value | How the unit knows |
+|---|---|---|
+| USB | 1 | The update commands over USB-C: the link is in `INSTALL` |
+| Bluetooth | 2 | The update commands over Bluetooth (DEV-1178): the link is in `INSTALL` |
+| ST's bootloader | 3 | A new image from outside, found after the boot stage entered ST's bootloader (`0x09` or the button hold): it leaves a marker in the hand-off block first (section 6) |
+| The dock | 4 | A new image from outside with no marker. The dock forces ST's bootloader with BOOT0 and NRST, so the boot stage never runs before it. SWD is not told apart from the dock: it is not a route used in the field |
+
+The route changes only when an update succeeds. A failed trial, a refused or
+abandoned download, or a tool flash that leaves no valid image changes it not.
 
 ### 4.3 What the records say a slot holds
 
@@ -171,6 +185,15 @@ the record before it stands. The download record is written before the first
 erase, so a cut at any point leaves either the old firmware confirmed or the new
 one on record; the boot stage never takes a half-made update for an outside
 flash.
+
+A cut write might also leave an entry that reads back as erased, if only some of
+its error-check cells were programmed; whether the STM32U5 can do this is not
+confirmed. The scan then stops there, and the next write to that entry may be
+refused. The boot stage copes with any record that will not write: it compacts
+once onto the other page and tries again, and if that fails too it writes
+nothing more at this reset and starts the best valid image (section 5). The
+firmware's own record writes then fail until the next reset, so an update is
+refused rather than half recorded.
 
 ### 4.5 Compaction
 
@@ -206,6 +229,14 @@ row the firmware has started without reaching the healthy point. In order:
 7. **Nothing valid:** ST's bootloader with external power; otherwise Stop mode
    until USB power, the dock or the button wakes the chip.
 
+**A record that will not write.** Steps 2, 3, 4 and 6 each write a record.
+If one will not write, the boot stage compacts once onto the other page and
+tries again. If it still will not write, it writes nothing more at this reset
+and starts the confirmed firmware, else the fallback, else any valid image that
+the records do not reject, slot A first; only with nothing valid does it go to
+ST's bootloader or wait. A trial is never started then, because its start could
+not be counted.
+
 A confirmed firmware that has started **10 times in a row** without reaching the
 healthy point goes to ST's bootloader, but only with external power. On battery
 it keeps starting, because it may still partly work: a bad SD card or a low
@@ -232,14 +263,15 @@ its long start-up steps and sets its own 10 s timeout once it is up.
 It passes three words to the firmware in the RTC backup registers 24-31
 (`FwUpdate/shimmer_fwu_handoff.h`), which keep their contents across every
 reset while the battery is connected: the reset cause, a request for ST's
-bootloader, and the count of starts in a row that never got healthy. None of
-them lasts long:
+bootloader, the count of starts in a row that never got healthy, and a marker
+that the boot stage entered ST's bootloader. None of them lasts long:
 
 | Word | Written | Cleared or replaced |
 |---|---|---|
 | Request for ST's bootloader | by the firmware on `0x09`, just before it resets | by the boot stage as soon as it reads it |
 | Reset cause | by the boot stage at every start | at the next start |
-| Starts that never got healthy | +1 by the boot stage at each start of the confirmed firmware | set to 0 by the firmware after 10 s of its main loop |
+| Starts that never got healthy | +1 by the boot stage at every start (a trial start resets it first, so it counts as 1) | set to 0 by the firmware after 10 s of its main loop |
+| ST's bootloader entered | by the boot stage, just before it enters ST's bootloader | read and cleared by the boot stage at its next start: a new image found then came through ST's bootloader |
 
 The update's own state (install, trial, confirm, result) is in the flash
 records, never here. A backup-domain reset clears the registers: the firmware's
@@ -279,7 +311,11 @@ does not know the link, so Bluetooth (DEV-1178) will call the same code.
 ### 7.1 Commands
 
 All values are little-endian. Every SET is answered with the status reply
-(section 7.2) as a `UART_RESPONSE` for component `0x0C` and the same property.
+(section 7.2) as a `UART_RESPONSE` for component `0x0C` and the same property,
+except one whose arguments are the wrong size: the dock layer answers that with
+`BAD_ARG` before the update sees it (`Comms/shimmer_dock_args.c`). That is a
+data block that is not 16 to 112 bytes or not a multiple of 16, or a start,
+end, abort or GET with the wrong number of argument bytes.
 
 | Property | Action | Payload | What it does |
 |---|---|---|---|
@@ -304,11 +340,13 @@ All values are little-endian. Every SET is answered with the status reply
 | 8-9 | Running version major |
 | 10 | Running version minor |
 | 11 | Running version patch |
+| 12 | How the last successful update came: 0 none known, 1 USB, 2 Bluetooth, 3 ST's bootloader, 4 the dock (section 4.2) |
 
 Results: 0 ok, 2 refused while logging or streaming, 3 another link has a
 session, 4 too large, 5 older than the running firmware, 6 battery below the
 limit, 7 the running firmware is on trial, 8 bad offset (bytes 2-5 say which),
-9 bad length, 10 a repeated block differs, 11 flash error, 12 no session,
+9 bad length (start's image length is not a multiple of 16; a block runs past
+the image length; end before the whole image has arrived), 10 a repeated block differs, 11 flash error, 12 no session,
 13 bad image, 14 the records are full (reset first), 15 older than the floor
 (section 7.3), 16 the build for the slot the unit runs from (section 7.3). Result 1 (busy) is not used
 by this layout.

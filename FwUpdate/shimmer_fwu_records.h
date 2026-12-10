@@ -54,16 +54,34 @@
 typedef enum
 {
   FWU_REC_DL_START = 0x01, /* firmware: before the first erase of a download into a slot */
-  FWU_REC_INSTALL = 0x02, /* firmware: the slot's image is complete and checked: start it on trial */
-  FWU_REC_TRIAL = 0x03, /* boot stage: the slot's image is on trial */
+  FWU_REC_INSTALL = 0x02, /* firmware: the slot's image is complete and checked: start it on
+                           * trial. count = fwu_route_t it arrived by (USB or Bluetooth) */
+  FWU_REC_TRIAL = 0x03, /* boot stage: the slot's image is on trial. count = its fwu_route_t */
   FWU_REC_ATTEMPT = 0x04, /* boot stage: one start of the trial image. count = starts so far */
   FWU_REC_CONFIRM = 0x05,      /* firmware: the trial image is healthy */
   FWU_REC_TRIAL_FAILED = 0x06, /* boot stage: the trial image used up its starts */
-  FWU_REC_ADOPT = 0x07, /* boot stage: the slot's image becomes the confirmed firmware */
+  FWU_REC_ADOPT = 0x07, /* boot stage: the slot's image becomes the confirmed firmware.
+                         * count = fwu_route_t of a new image flashed from outside (ST's
+                         * bootloader or the dock), 0 for a fallback or a compaction */
   FWU_REC_REJECT = 0x08, /* either: the slot's image must never be started */
   FWU_REC_RESULT = 0x0B, /* outcome of the last update. count = fwu_result_t */
   FWU_REC_KNOWN = 0x0C, /* boot stage: a valid image kept in the slot as a fallback */
+  FWU_REC_ROUTE = 0x0D, /* compaction: how the last successful update came. count = fwu_route_t */
 } fwu_rec_type_t;
+
+/* How a firmware image reached the unit: by the update commands over USB-C or
+ * Bluetooth, or written from outside the firmware, through ST's bootloader
+ * entered from the boot stage (0x09 or the button hold) or through the dock
+ * (which forces ST's bootloader with BOOT0 and NRST, so the boot stage never
+ * runs first). SWD is not told apart from the dock. */
+typedef enum
+{
+  FWU_ROUTE_NONE = 0,
+  FWU_ROUTE_USB = 1,       /* = FWU_LINK_USB */
+  FWU_ROUTE_BLUETOOTH = 2, /* = FWU_LINK_BLUETOOTH */
+  FWU_ROUTE_ST_BOOTLOADER = 3,
+  FWU_ROUTE_DOCK = 4,
+} fwu_route_t;
 
 typedef enum
 {
@@ -133,8 +151,10 @@ typedef struct
   uint8_t trialSlot; /* fwu_slot_t */
   uint8_t attempts;
   bool installPending;
-  uint8_t installSlot; /* fwu_slot_t */
-  uint8_t lastResult;  /* fwu_result_t */
+  uint8_t installSlot;  /* fwu_slot_t */
+  uint8_t lastResult;   /* fwu_result_t */
+  uint8_t pendingRoute; /* fwu_route_t of the image installed or on trial */
+  uint8_t lastRoute;    /* fwu_route_t of the last successful update */
 } fwu_state_t;
 
 /* Where records go */

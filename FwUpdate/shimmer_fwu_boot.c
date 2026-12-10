@@ -14,6 +14,11 @@
  *   6. the fallback, if the confirmed firmware is damaged
  *   7. nothing valid: ST's bootloader with external power, else wait for it
  *
+ * When a record will not write even after a compaction (recordsBlocked), the
+ * boot stage writes nothing more at this reset: it starts the confirmed
+ * firmware, else the fallback, else any valid image, slot A first, and goes to
+ * ST's bootloader or waits only when nothing valid is left.
+ *
  * A confirmed image that has started FWU_BOOT_LOOP_LIMIT times in a row without
  * reaching the healthy point goes to ST's bootloader, but only with external
  * power: on battery it keeps starting, because it may still partly work.
@@ -55,13 +60,19 @@ static bool holdsUnnamed(const fwu_state_t *state, const fwu_boot_inputs_t *in, 
 }
 
 static fwu_boot_decision_t
-startOrLeave(const fwu_boot_inputs_t *in, fwu_boot_action_t start, fwu_slot_t slot)
+startOrLeaveCount(const fwu_boot_inputs_t *in, fwu_boot_action_t start, fwu_slot_t slot, uint8_t count)
 {
   if (in->failedStarts >= FWU_BOOT_LOOP_LIMIT && in->externalPower)
   {
     return make(FWU_BOOT_ENTER_ST_BOOTLOADER, FWU_SLOT_NONE, 0U);
   }
-  return make(start, slot, 0U);
+  return make(start, slot, count);
+}
+
+static fwu_boot_decision_t
+startOrLeave(const fwu_boot_inputs_t *in, fwu_boot_action_t start, fwu_slot_t slot)
+{
+  return startOrLeaveCount(in, start, slot, 0U);
 }
 
 fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inputs_t *in)
@@ -70,6 +81,40 @@ fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inpu
   if (in->stBootloaderRequested && in->externalPower)
   {
     return make(FWU_BOOT_ENTER_ST_BOOTLOADER, FWU_SLOT_NONE, 0U);
+  }
+
+  /* the records cannot be written at this reset: start the best valid image */
+  if (in->recordsBlocked)
+  {
+    if (state->confirmedSlot != FWU_SLOT_NONE
+        && holdsNamed(state, in, (fwu_slot_t) state->confirmedSlot))
+    {
+      return startOrLeave(in, FWU_BOOT_START, (fwu_slot_t) state->confirmedSlot);
+    }
+    for (uint8_t i = 0U; i < 2U; i++)
+    {
+      fwu_slot_t slot = (i == 0U) ? FWU_SLOT_A : FWU_SLOT_B;
+      const fwu_slot_state_t *s = ShimFwu_slotState(state, slot);
+
+      if (s->status == FWU_SLOT_FALLBACK && holdsNamed(state, in, slot))
+      {
+        return startOrLeave(in, FWU_BOOT_START, slot);
+      }
+    }
+    for (uint8_t i = 0U; i < 2U; i++)
+    {
+      fwu_slot_t slot = (i == 0U) ? FWU_SLOT_A : FWU_SLOT_B;
+      const fwu_slot_state_t *s = ShimFwu_slotState(state, slot);
+
+      /* never one the records reject: a failed trial or a refused image */
+      if (image(in, slot)->valid
+          && !(s->status == FWU_SLOT_REJECTED && s->crc == image(in, slot)->crc))
+      {
+        return startOrLeave(in, FWU_BOOT_START, slot);
+      }
+    }
+    return in->externalPower ? make(FWU_BOOT_ENTER_ST_BOOTLOADER, FWU_SLOT_NONE, 0U) :
+                               make(FWU_BOOT_WAIT_FOR_POWER, FWU_SLOT_NONE, 0U);
   }
 
   /* 2: the image must still be there, and must not be the confirmed one */
@@ -103,11 +148,11 @@ fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inpu
     {
       return make(FWU_BOOT_KEEP_AS_FALLBACK, FWU_SLOT_B, 0U);
     }
-    return startOrLeave(in, FWU_BOOT_ADOPT_AND_START, FWU_SLOT_A);
+    return startOrLeaveCount(in, FWU_BOOT_ADOPT_AND_START, FWU_SLOT_A, 1U);
   }
   if (holdsUnnamed(state, in, FWU_SLOT_B))
   {
-    return startOrLeave(in, FWU_BOOT_ADOPT_AND_START, FWU_SLOT_B);
+    return startOrLeaveCount(in, FWU_BOOT_ADOPT_AND_START, FWU_SLOT_B, 1U);
   }
 
   /* 5 */

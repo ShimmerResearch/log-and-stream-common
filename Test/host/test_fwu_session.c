@@ -297,7 +297,8 @@ static void bootStageTrial(void)
   fwu_boot_decision_t d = ShimFwu_decide(&st, &in);
   expectU("boot stage begins the trial", d.action, FWU_BOOT_BEGIN_TRIAL);
   const fwu_slot_state_t *s = ShimFwu_slotState(&st, d.slot);
-  ShimFwu_append(&flashOps, &store, FWU_REC_TRIAL, d.slot, 0U, s->crc, s->length);
+  ShimFwu_append(&flashOps, &store, FWU_REC_TRIAL, d.slot, st.pendingRoute,
+      s->crc, s->length);
   ShimFwu_scan(&flashOps, &store, &st);
   d = ShimFwu_decide(&st, &in);
   expectU("and starts it", d.action, FWU_BOOT_START_TRIAL);
@@ -350,6 +351,7 @@ static void test_good_update(void)
   ShimFwu_sessionStatus(st);
   expectU("running state confirmed", st[7], 0U);
   expectU("running version patch 30", st[11], 30U);
+  expectU("no update recorded yet", st[12], FWU_ROUTE_NONE);
 
   expectU("Start: straight away, nothing to copy first", startNew(FWU_LINK_USB), FWU_OK);
   readState(&rec);
@@ -376,6 +378,7 @@ static void test_good_update(void)
   ShimFwu_sessionStatus(st);
   expectU("confirmed", st[7], 0U);
   expectU("last update succeeded", st[6], FWU_RESULT_SUCCESS);
+  expectU("by USB", st[12], FWU_ROUTE_USB);
   readState(&rec);
   expectU("slot A is the fallback", rec.slot[0].status, FWU_SLOT_FALLBACK);
   ShimFwu_sessionCapability(r, 112U);
@@ -451,6 +454,14 @@ static void test_resume_and_repeats(void)
   off = 232U;
   memcpy(args, &off, 4U);
   expectU("offset not aligned", ShimFwu_sessionData(FWU_LINK_USB, args, 20U), FWU_BAD_OFFSET);
+
+  /* an offset near 4 GB: offset + n would wrap to 0 */
+  off = 0xFFFFFFF0UL;
+  memcpy(args, &off, 4U);
+  before = writes;
+  expectU("an offset that would wrap: bad length",
+      ShimFwu_sessionData(FWU_LINK_USB, args, 20U), FWU_BAD_LENGTH);
+  expectU("nothing written", writes, before);
 }
 
 static void test_links(void)

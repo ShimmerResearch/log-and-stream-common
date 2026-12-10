@@ -24,6 +24,10 @@
 
 #define CRC_CHUNK 256U
 
+_Static_assert((int) FWU_LINK_USB == (int) FWU_ROUTE_USB, "INSTALL's count is the link");
+_Static_assert((int) FWU_LINK_BLUETOOTH == (int) FWU_ROUTE_BLUETOOTH,
+    "INSTALL's count is the link");
+
 static const fwu_session_platform_t *plat;
 static fwu_store_t store;
 static fwu_state_t rec;
@@ -300,7 +304,8 @@ fwu_result_code_t ShimFwu_sessionData(fwu_link_t link, const uint8_t *args, uint
   uint32_t n = (uint32_t) argsLen - FWU_DATA_HEADER_LEN;
   uint32_t base = ShimFwu_slotAddr((fwu_slot_t) s.dest);
 
-  if ((n % FWU_FLASH_WRITE_SIZE) != 0U || offset + n > s.length)
+  /* written so that offset + n cannot wrap */
+  if ((n % FWU_FLASH_WRITE_SIZE) != 0U || offset > s.length || n > s.length - offset)
   {
     return done(FWU_BAD_LENGTH);
   }
@@ -411,7 +416,9 @@ fwu_result_code_t ShimFwu_sessionEnd(fwu_link_t link)
   {
     return done(FWU_REFUSED_BATTERY); /* the session stays: End again once charged */
   }
-  if (!append(FWU_REC_INSTALL, (fwu_slot_t) s.dest, 0U, s.crc, s.length))
+  /* the route the image came by: FWU_LINK_USB and FWU_LINK_BLUETOOTH are
+   * FWU_ROUTE_USB and FWU_ROUTE_BLUETOOTH */
+  if (!append(FWU_REC_INSTALL, (fwu_slot_t) s.dest, (uint8_t) s.owner, s.crc, s.length))
   {
     return done(FWU_FLASH_ERROR);
   }
@@ -466,6 +473,7 @@ uint16_t ShimFwu_sessionStatus(uint8_t *dst)
   dst[9] = haveRunning ? (uint8_t) (running.verMajor >> 8) : 0U;
   dst[10] = haveRunning ? running.verMinor : 0U;
   dst[11] = haveRunning ? running.verPatch : 0U;
+  dst[12] = rec.lastRoute; /* fwu_route_t of the last successful update */
   return FWU_STATUS_REPLY_LEN;
 }
 

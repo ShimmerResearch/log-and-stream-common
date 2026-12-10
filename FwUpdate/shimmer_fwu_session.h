@@ -25,7 +25,7 @@
 #define FWU_START_ARGS_LEN \
   13U /* length 4, major 2, minor 1, patch 1, CRC 4, flags 1 */
 #define FWU_DATA_HEADER_LEN      4U /* offset */
-#define FWU_STATUS_REPLY_LEN     12U
+#define FWU_STATUS_REPLY_LEN     13U
 #define FWU_CAPABILITY_REPLY_LEN 12U
 #define FWU_SESSION_TIMEOUT_S    60U /* a session whose link has gone quiet ends */
 #define FWU_RESET_DELAY_S \
@@ -106,9 +106,11 @@ fwu_result_code_t ShimFwu_sessionAbort(fwu_link_t link);
 
 /* Replies, written to dst; each returns its length.
  *
- * Status (12 bytes): session state, result of the last command, next offset
+ * Status (13 bytes): session state, result of the last command, next offset
  * expected (4), result of the last update (fwu_result_t), running state
- * (0 confirmed, 1 on trial, 2 unknown), running version major (2), minor, patch.
+ * (0 confirmed, 1 on trial, 2 unknown), running version major (2), minor,
+ * patch, and how the last successful update came (fwu_route_t: 1 USB, 2
+ * Bluetooth, 3 ST's bootloader, 4 the dock, 0 none known).
  *
  * Capability (12 bytes): protocol version, layout (1 = A/B slots), boot stage
  * version (2), largest image (4), largest data block on this link (2), the

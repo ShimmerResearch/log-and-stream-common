@@ -40,6 +40,11 @@ typedef struct
   /* the ATTEMPT record for the trial could not be written at this reset: an
    * uncounted trial is never started, so the confirmed firmware runs instead */
   bool trialBlocked;
+  /* a record could not be written at this reset, even after a compaction:
+   * write nothing more, and start the confirmed firmware, else the fallback,
+   * else any valid image. Only with nothing valid is it ST's bootloader or the
+   * wait. */
+  bool recordsBlocked;
 } fwu_boot_inputs_t;
 
 typedef enum
@@ -61,9 +66,11 @@ typedef enum
   /* write KNOWN(slot) for the image there: the other half of a full flash */
   FWU_BOOT_KEEP_AS_FALLBACK,
   /* write ADOPT(slot) for the image there, then start it: an image programmed
-   * from outside, or the fallback when the confirmed firmware is damaged */
+   * from outside (count 1), or the fallback when the confirmed firmware is
+   * damaged (count 0) */
   FWU_BOOT_ADOPT_AND_START,
-  /* start the confirmed firmware in slot */
+  /* start the firmware in slot: the confirmed one, or, with recordsBlocked,
+   * the best valid image, without writing anything */
   FWU_BOOT_START,
 } fwu_boot_action_t;
 
@@ -71,7 +78,8 @@ typedef struct
 {
   fwu_boot_action_t action;
   fwu_slot_t slot;
-  uint8_t count; /* START_TRIAL: the value for the ATTEMPT record */
+  uint8_t count; /* START_TRIAL: the value for the ATTEMPT record. ADOPT_AND_START:
+                  * 1 for a new image flashed from outside, 0 for the fallback */
 } fwu_boot_decision_t;
 
 fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inputs_t *in);
