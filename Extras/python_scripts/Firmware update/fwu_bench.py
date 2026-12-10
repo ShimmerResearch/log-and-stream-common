@@ -293,8 +293,12 @@ def replay(layout: int, records: list[Record]) -> Replay:
                 if rp.trial_loc == r.loc:
                     rp.trial_loc = rp.trial_crc = None
                     rp.attempts = 0
+                if r.type == CONFIRM:
+                    rp.last_result = fwu.LAST_OK          # as the firmware reads it: no RESULT record follows
             elif r.type in (TRIAL_FAILED, REJECT):
                 lo.state, lo.crc = "rejected", r.crc
+                if r.type == TRIAL_FAILED:
+                    rp.last_result = fwu.LAST_ROLLED_BACK
                 if rp.trial_loc == r.loc:
                     rp.trial_loc = rp.trial_crc = None
                     rp.attempts = 0
@@ -331,9 +335,11 @@ def replay(layout: int, records: list[Record]) -> Replay:
                 rp.named_crcs.discard(r.crc)
                 rp.trial_loc = rp.trial_crc = None
                 rp.attempts = 0
+                rp.last_result = fwu.LAST_OK
             elif r.type == TRIAL_FAILED:
                 rp.locs[1] = Loc("rejected", r.crc, r.length)
                 rp.named_crcs.add(r.crc)
+                rp.last_result = fwu.LAST_ROLLED_BACK
                 rp.trial_loc = rp.trial_crc = None
                 rp.attempts = 0
             elif r.type == INVALIDATE and lo is not None:

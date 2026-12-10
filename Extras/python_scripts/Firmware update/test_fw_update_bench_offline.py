@@ -137,6 +137,21 @@ class ReplayAB(unittest.TestCase):
         self.assertFalse(rp.named(2, OTHER))
         self.assertEqual(rp.last_result, fwu.LAST_ROLLED_BACK)
 
+    def test_confirm_and_trial_failed_set_the_result_without_a_result_record(self):
+        # Both layouts' shimmer_fwu_records.c: CONFIRM means succeeded and TRIAL_FAILED
+        # rolled back; a RESULT record is written only for an abandoned update (or by
+        # compaction). Seen on unit C, option 1, 10 Dec 2026: no RESULT after CONFIRM.
+        rp = fb.replay(AB, recs(AB, *AB_UPDATE[:-1]))
+        self.assertEqual(rp.last_result, fwu.LAST_OK)
+        rp = fb.replay(AB, recs(AB, *AB_UPDATE[:5], E(fb.ATTEMPT, 2, 2, NEW), E(fb.TRIAL_FAILED, 2, 0, NEW)))
+        self.assertEqual(rp.last_result, fwu.LAST_ROLLED_BACK)
+        rp = fb.replay(CI, recs(CI, *CI_UPDATE[:-1]))
+        self.assertEqual(rp.last_result, fwu.LAST_OK)
+        rp = fb.replay(CI, recs(CI, *CI_UPDATE[:6], E(fb.ATTEMPT, 2, 2, NEW), E(fb.TRIAL_FAILED, 1, 0, NEW)))
+        self.assertEqual(rp.last_result, fwu.LAST_ROLLED_BACK)
+        rp = fb.replay(AB, recs(AB, E(fb.ADOPT, 1, 0, OLD)))
+        self.assertEqual(rp.last_result, fwu.LAST_NONE, "an outside flash is not an update")
+
     def test_pending_install_and_trial(self):
         rp = fb.replay(AB, recs(AB, *AB_UPDATE[:3]))
         self.assertEqual((rp.install_loc, rp.install_crc), (2, NEW))
