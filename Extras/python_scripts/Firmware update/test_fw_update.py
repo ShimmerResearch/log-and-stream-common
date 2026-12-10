@@ -427,8 +427,13 @@ class G1BootStage(BenchCase):
                 d.close()
             text = "".join(lines)
             b.ev.save(f"factory_{suite}.txt", text)
-            results[suite] = next((ln.strip() for ln in lines if "Overall Result" in ln), None)
-            self.assertIsNotNone(results[suite], f"{suite}: no 'Overall Result' line (a reset part-way?)")
+            # Ran to the end without a reset: TEST END arrives. Only MAIN prints an "Overall
+            # Result" line; LEDS does not (first bench run, 10 Dec 2026). Its PASS/FAIL is
+            # recorded, not asserted: it covers the board and the test rig, not the update.
+            self.assertTrue(any("TEST END" in ln for ln in lines), f"{suite}: no TEST END line (a reset part-way?)")
+            results[suite] = next((ln.strip() for ln in lines if "Overall Result" in ln), "no overall result line")
+            if suite == "MAIN":
+                self.assertNotEqual(results[suite], "no overall result line", "MAIN: no 'Overall Result' line")
         h1 = b.handoff()
         self.assertEqual(h0.failed_starts, h1.failed_starts, "the start count moved: the unit reset")
         self.assertTrue(b.usb_present(), "USB dropped during the factory test")
