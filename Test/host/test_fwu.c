@@ -1218,6 +1218,18 @@ static void test_records_blocked(void)
   expectDecision("with power: ST's bootloader", ShimFwu_decide(&s, &in),
       FWU_BOOT_ENTER_ST_BOOTLOADER, FWU_SLOT_NONE);
 
+  /* nothing better than a download End never checked: not started */
+  s = stateAfter(3U); /* KNOWN B, ADOPT A, DL_START B */
+  in = inputs(0U, CRC_NEW, false);
+  in.recordsBlocked = true;
+  expectDecision("blocked, only an unchecked download: wait",
+      ShimFwu_decide(&s, &in), FWU_BOOT_WAIT_FOR_POWER, FWU_SLOT_NONE);
+  /* but another image flashed into that slot from outside is */
+  in = inputs(0U, CRC_OLD_B, false);
+  in.recordsBlocked = true;
+  expectDecision("blocked, an outside image in it: started",
+      ShimFwu_decide(&s, &in), FWU_BOOT_START, FWU_SLOT_B);
+
   /* the ST bootloader request still comes first */
   s = stateAfter(2U);
   in = inputs(CRC_OLD, CRC_OLD_B, true);

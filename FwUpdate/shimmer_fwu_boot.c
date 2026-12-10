@@ -16,8 +16,9 @@
  *
  * When a record will not write even after a compaction (recordsBlocked), the
  * boot stage writes nothing more at this reset: it starts the confirmed
- * firmware, else the fallback, else any valid image, slot A first, and goes to
- * ST's bootloader or waits only when nothing valid is left.
+ * firmware, else the fallback, else any valid image the records neither reject
+ * nor hold as an unchecked download, slot A first, and goes to ST's bootloader
+ * or waits only when nothing valid is left.
  *
  * A confirmed image that has started FWU_BOOT_LOOP_LIMIT times in a row without
  * reaching the healthy point goes to ST's bootloader, but only with external
@@ -106,9 +107,13 @@ fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inpu
       fwu_slot_t slot = (i == 0U) ? FWU_SLOT_A : FWU_SLOT_B;
       const fwu_slot_state_t *s = ShimFwu_slotState(state, slot);
 
-      /* never one the records reject: a failed trial or a refused image */
-      if (image(in, slot)->valid
-          && !(s->status == FWU_SLOT_REJECTED && s->crc == image(in, slot)->crc))
+      /* never one the records reject (a failed trial or a refused image), nor
+       * a download End never checked. One waiting for its trial, or on trial,
+       * can be started: End checked it, and nothing better is left, but the
+       * start is not counted (SHIMMER3R_FIRMWARE_UPDATE.md section 5) */
+      bool named = s->crc == image(in, slot)->crc;
+      if (image(in, slot)->valid && !(named && s->status == FWU_SLOT_REJECTED)
+          && !(named && s->status == FWU_SLOT_DOWNLOADING))
       {
         return startOrLeave(in, FWU_BOOT_START, slot);
       }

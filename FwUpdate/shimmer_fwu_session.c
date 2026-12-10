@@ -54,6 +54,12 @@ static bool append(fwu_rec_type_t type, fwu_slot_t slot, uint8_t count, uint32_t
 {
   bool ok = ShimFwu_append(plat->flash, &store, type, slot, count, crc, len);
   ShimFwu_scan(plat->flash, &store, &rec);
+  if (!ok)
+  {
+    /* an entry a power cut left unwritable stays in the way of every append
+     * until the records are compacted, which only the boot stage does */
+    plat->recordWriteFailed();
+  }
   return ok;
 }
 
@@ -275,6 +281,16 @@ fwu_result_code_t ShimFwu_sessionStart(fwu_link_t link, const uint8_t *args)
   s.nextOffset = 0U;
   s.erasedTo = 0U;
   s.quietS = 0U;
+  /* the image in the destination stops being valid before the records rename
+   * the slot: a reset between Start and the first block must not leave a
+   * complete image that no record names, which the boot stage would adopt
+   * and start untried. Its first page holds the vectors and the header. */
+  if (!plat->flash->erasePage(ShimFwu_slotAddr((fwu_slot_t) s.dest)))
+  {
+    endSession();
+    return done(FWU_FLASH_ERROR);
+  }
+  s.erasedTo = FWU_FLASH_PAGE_SIZE;
   if (!append(FWU_REC_DL_START, (fwu_slot_t) s.dest, 0U, crc, length))
   {
     endSession();
@@ -390,6 +406,7 @@ fwu_result_code_t ShimFwu_sessionEnd(fwu_link_t link)
   {
     return done(FWU_NO_SESSION);
   }
+  s.quietS = 0U; /* a host polling End during a log keeps the session */
   if (s.nextOffset != s.length)
   {
     return done(FWU_BAD_LENGTH);
@@ -449,6 +466,10 @@ uint16_t ShimFwu_sessionStatus(uint8_t *dst)
   fwu_slot_t here = plat->runningSlot();
   const fwu_slot_state_t *hs = ShimFwu_slotState(&rec, here);
 
+  if (s.state == FWU_SESSION_RECEIVING)
+  {
+    s.quietS = 0U; /* any command keeps the session, Status included */
+  }
   dst[0] = (uint8_t) s.state;
   dst[1] = (uint8_t) s.lastCode;
   putU32(&dst[2], s.nextOffset);

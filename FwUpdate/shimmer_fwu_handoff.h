@@ -19,6 +19,9 @@
  *   start. A new image found then came through ST's bootloader; a new image
  *   found without it came through the dock, which forces ST's bootloader with
  *   BOOT0 and NRST so the boot stage never runs first.
+ * - compactRequest: set by the firmware when a record would not write (an
+ *   entry a power cut left unwritable blocks every later append). The boot
+ *   stage reads and clears it at its next start and compacts the records.
  *
  * None of it is kept for long: the boot stage clears the request as it reads
  * it and writes the reset cause at every start, and the firmware clears the
@@ -44,6 +47,7 @@
 #define FWU_HANDOFF_MAGIC         0x46484453UL /* "SDHF" */
 #define FWU_REQUEST_ST_BOOTLOADER 0xB0071D0FUL
 #define FWU_ENTERED_ST_BOOTLOADER 0x57B1E7E5UL
+#define FWU_REQUEST_COMPACT       0xC0A9AC75UL
 
 typedef struct
 {
@@ -53,7 +57,8 @@ typedef struct
   uint32_t failedStarts;
   uint32_t check; /* ~(magic ^ resetCause ^ bootloaderRequest ^ failedStarts) */
   uint32_t stBootloaderEntered; /* FWU_ENTERED_ST_BOOTLOADER, or anything else */
-  uint32_t reserved[2];
+  uint32_t compactRequest;      /* FWU_REQUEST_COMPACT, or anything else */
+  uint32_t reserved;
 } fwu_handoff_t;
 
 #define FWU_HANDOFF ((volatile fwu_handoff_t *) FWU_HANDOFF_ADDR)

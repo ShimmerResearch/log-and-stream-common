@@ -93,6 +93,9 @@ typedef struct
   uint16_t (*batteryMv)(void);
   void (*reset)(void);             /* restart the chip, into the boot stage */
   fwu_slot_t (*runningSlot)(void); /* the slot the firmware was linked for */
+  /* a record would not write: ask the boot stage to compact the records at
+   * the next reset (the firmware never compacts them itself) */
+  void (*recordWriteFailed)(void);
 } fwu_session_platform_t;
 
 void ShimFwu_sessionInit(const fwu_session_platform_t *platform);

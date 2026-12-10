@@ -110,6 +110,13 @@ static fwu_slot_t platRunningSlot(void)
   return here;
 }
 
+static int compactRequests;
+
+static void platRecordWriteFailed(void)
+{
+  compactRequests++;
+}
+
 static const fwu_session_platform_t platform = {
   &flashOps,
   platIsSensing,
@@ -117,6 +124,7 @@ static const fwu_session_platform_t platform = {
   platBatteryMv,
   platReset,
   platRunningSlot,
+  platRecordWriteFailed,
 };
 
 /* ---- images ----------------------------------------------------------------- */
@@ -190,6 +198,7 @@ static void freshUnit(void)
   externalPower = false;
   batteryMv = 4000U;
   resets = 0;
+  compactRequests = 0;
   ShimFwu_sessionInit(&platform);
 }
 
@@ -574,6 +583,108 @@ static void test_reset_waits_for_logging(void)
   expectU("reset once it stops", resets, 1);
 }
 
+/* A reset between Start and the first block: the slot's old image must not be
+ * adopted, untried, as if flashed from outside */
+static void test_start_then_reset(void)
+{
+  fwu_state_t st;
+  fwu_boot_inputs_t in;
+  fwu_boot_decision_t d;
+
+  testCase("test_start_then_reset");
+  freshUnit();
+  /* B confirmed with the new build; A keeps the old one as the fallback */
+  expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  bootStageTrial();
+  ShimFwu_sessionInit(&platform);
+  ShimFwu_sessionHealthy();
+  readState(&st);
+  expectU("B confirmed", st.confirmedSlot, FWU_SLOT_B);
+  in = bootInputs();
+  expectU("A holds the fallback", in.image[0].valid, true);
+
+  /* Start into A, then a reset (or Abort) before any block */
+  expectU("Start into A", startWith(FWU_LINK_USB, crcNewA), FWU_OK);
+  in = bootInputs();
+  expectU("A's old image no longer valid", in.image[0].valid, false);
+  readState(&st);
+  d = ShimFwu_decide(&st, &in);
+  expectU("reset: the confirmed B starts", d.action, FWU_BOOT_START);
+  expectU("in B", d.slot, FWU_SLOT_B);
+  expectU("Abort", ShimFwu_sessionAbort(FWU_LINK_USB), FWU_OK);
+  readState(&st);
+  d = ShimFwu_decide(&st, &in);
+  expectU("after Abort too", d.action, FWU_BOOT_START);
+  expectU("in B, still", d.slot, FWU_SLOT_B);
+  expectU("the last update did not succeed", st.lastResult, FWU_RESULT_INCOMPLETE);
+
+  /* a whole image with no End, then Start again with another CRC: not
+   * adopted either */
+  ShimFwu_sessionInit(&platform);
+  expectU("Start", startWith(FWU_LINK_USB, crcNewA), FWU_OK);
+  expectU("every block", sendBlocks(FWU_LINK_USB, imgNewA), FWU_OK);
+  expectU("Start again, another CRC", startWith(FWU_LINK_USB, crcOld), FWU_OK);
+  in = bootInputs();
+  expectU("A not valid", in.image[0].valid, false);
+  readState(&st);
+  d = ShimFwu_decide(&st, &in);
+  expectU("the confirmed B starts", d.slot, FWU_SLOT_B);
+}
+
+/* A host that polls End through a log keeps its session past 60 s */
+static void test_end_polled_while_logging(void)
+{
+  testCase("test_end_polled_while_logging");
+  freshUnit();
+  expectU("Start", startNew(FWU_LINK_USB), FWU_OK);
+  expectU("every block", sendBlocks(FWU_LINK_USB, imgNew), FWU_OK);
+  sensing = true;
+  for (uint32_t i = 0U; i < 2U * FWU_SESSION_TIMEOUT_S; i++)
+  {
+    (void) ShimFwu_sessionEnd(FWU_LINK_USB);
+    ShimFwu_sessionTick1s();
+  }
+  sensing = false;
+  expectU("End once the log stops", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_OK);
+
+  /* Status polling keeps it too */
+  freshUnit();
+  uint8_t st[FWU_STATUS_REPLY_LEN];
+  expectU("Start", startNew(FWU_LINK_USB), FWU_OK);
+  for (uint32_t i = 0U; i < 2U * FWU_SESSION_TIMEOUT_S; i++)
+  {
+    (void) ShimFwu_sessionStatus(st);
+    ShimFwu_sessionTick1s();
+  }
+  expectU("still receiving", ShimFwu_sessionStatus(st) && st[0] == FWU_SESSION_RECEIVING, 1);
+  /* and with no command at all it ends */
+  for (uint32_t i = 0U; i < FWU_SESSION_TIMEOUT_S; i++)
+  {
+    ShimFwu_sessionTick1s();
+  }
+  expectU("ended after 60 s with no command",
+      ShimFwu_sessionData(FWU_LINK_USB, imgNew, 20U), FWU_NO_SESSION);
+}
+
+/* A record that will not write asks the boot stage for a compaction */
+static void test_record_write_failure(void)
+{
+  fwu_store_t store;
+  fwu_state_t st;
+
+  testCase("test_record_write_failure");
+  freshUnit();
+  ShimFwu_scan(&flashOps, &store, &st);
+  /* the next entry reads as erased but will not program (a torn write) */
+  uint32_t entry = store.page + (uint32_t) store.nextEntry * 16U;
+  written[(entry - FLASH_BASE_ADDR) / 16U] = 1U;
+  expectU("Start: the record will not write", startNew(FWU_LINK_USB), FWU_FLASH_ERROR);
+  expectU("the boot stage is asked to compact", compactRequests, 1);
+  freshUnit();
+  expectU("an update that works", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  expectU("no request", compactRequests, 0);
+}
+
 /* Start with these args, send the image whole, and End: the first refusal */
 static fwu_result_code_t sendClaimed(const uint8_t *args, const uint8_t *img)
 {
@@ -697,6 +808,9 @@ int main(void)
   test_refusals();
   test_reset_waits_for_logging();
   test_bad_image();
+  test_start_then_reset();
+  test_end_polled_while_logging();
+  test_record_write_failure();
   return hostTestReport("fwu_session");
 }
 
