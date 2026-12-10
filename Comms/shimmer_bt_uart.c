@@ -73,6 +73,11 @@ volatile uint8_t btDataRateTestState;
 /* One-shot: armed by SET_FEATURE/FEATURE_REBOOT_ON_DISCONNECT, consumed by
  * ShimBt_handleBtRfCommStateChange() when the host disconnects. */
 static uint8_t rebootOnDisconnect = 0;
+/* Set by SET_FEATURE/FEATURE_LOG_START_NACK for this connection; cleared on
+ * connect and disconnect (ShimBt_resetBtResponseVars and
+ * ShimBt_handleBtRfCommStateChange), so a host that has not asked never gets
+ * the NACK, even after a disconnect the firmware missed (DEV-1701). */
+static uint8_t logStartNack = 0;
 volatile uint32_t btDataRateTestCounter;
 #if defined(SHIMMER3)
 volatile uint32_t btDataRateTestCounterSaved;
@@ -212,6 +217,8 @@ void ShimBt_resetBtResponseVars(void)
   useAckPrefixForInstreamResponses = 1;
   /* The event stream is for the host that asked for it, on this connection */
   ShimEvt_setBtStream(0);
+  /* So is the log-start NACK */
+  ShimBt_setLogStartNack(0);
 
 #if defined(SHIMMER4_SDK)
   i2cvBattBtRsp = 0;
@@ -1126,28 +1133,25 @@ void ShimBt_processCmd(void)
       }
       case START_SDBT_COMMAND:
       {
-#if LOG_START_REFUSAL_NACK
         /* Refused, not ACKed and dropped, when no log is running and none can
-         * start: nothing starts, not even the stream (DEV-1431). */
-        if (ShimSens_isLogStartRefused())
+         * start: nothing starts, not even the stream (DEV-1431). Only for a
+         * host that opted in with FEATURE_LOG_START_NACK (DEV-1701). */
+        if (logStartNack && ShimSens_isLogStartRefused())
         {
           sendNack = 1;
           break;
         }
-#endif
         sensingStateChangeFromBtCmd = 1;
         ShimTask_setStartStreamingAndLoggingIfReady();
         break;
       }
       case START_LOGGING_COMMAND:
       {
-#if LOG_START_REFUSAL_NACK
-        if (ShimSens_isLogStartRefused())
+        if (logStartNack && ShimSens_isLogStartRefused())
         {
           sendNack = 1;
           break;
         }
-#endif
         sensingStateChangeFromBtCmd = 1;
         ShimTask_setStartLoggingIfReady();
         break;
@@ -1511,26 +1515,31 @@ void ShimBt_processCmd(void)
           ShimConfig_storedConfigSet(
               (uint8_t *) &args[3], exgConfigOffset + exgStartAddr, exgLength);
 
-          /* Check if unit is SR47-4 or greater.
-           * If so, amend configuration byte 2 of ADS chip 1 to have bit 3 set
-           * to 1. This ensures clock lines on ADS chip are correct
-           */
-          if (exgChip == 0 && (ShimBrd_getDaughtCardId()->exp_brd_id == EXP_BRD_EXG_UNIFIED)
-              && (ShimBrd_getDaughtCardId()->exp_brd_major >= 4))
-          {
-            storedConfigPtr->exgADS1292rRegsCh1.config2 |= 8;
+          /* The correction pass every other configuration write runs (the
+           * SD configuration file, the dock's and SET_INFOMEM's InfoMem
+           * writes, each setting command). For the ExG registers it corrects
+           * each chip's CONFIG2 (Configuration/shimmer_exg_regs.h): the
+           * reference held at 2.42 V on either chip, since 4.033 V needs a
+           * 5 V analog supply that no Shimmer board has (DEV-1692), and on
+           * chip 1 bit 3 set where the clock lines are tied
+           * (ShimBrd_areADS1292RClockLinesTied), so that chip 2 is clocked.
+           * One rule for every route: this command used to apply its own
+           * copy of the bit-3 rule. */
+          uint16_t exgConfig2Offset = exgConfigOffset + 1;
+          uint8_t exgConfig2Written = storedConfigPtr->rawBytes[exgConfig2Offset];
+          ShimConfig_checkAndCorrectConfig();
 
-            /* CONFIG2 is register index 1. The writes below only cover the
-             * register window the host asked to write, so commit the forced
-             * bit on its own when CONFIG2 falls outside that window -
-             * otherwise the correction is lost at the next reboot. */
-            if (exgStartAddr > 1 || (uint16_t) (exgStartAddr + exgLength) <= 1)
-            {
-              InfoMem_write(NV_EXG_ADS1292R_1_CONFIG2,
-                  &storedConfigPtr->rawBytes[NV_EXG_ADS1292R_1_CONFIG2], 1);
-              ShimSdHead_sdHeadTextSetByte(SDH_EXG_ADS1292R_1_CONFIG2,
-                  storedConfigPtr->rawBytes[NV_EXG_ADS1292R_1_CONFIG2]);
-            }
+          /* CONFIG2 is register index 1. The writes below only cover the
+           * register window the host asked to write, so commit a corrected
+           * CONFIG2 on its own when it falls outside that window - otherwise
+           * the correction is lost at the next reboot. */
+          if (storedConfigPtr->rawBytes[exgConfig2Offset] != exgConfig2Written
+              && (exgStartAddr > 1 || (uint16_t) (exgStartAddr + exgLength) <= 1))
+          {
+            InfoMem_write(exgConfig2Offset,
+                &storedConfigPtr->rawBytes[exgConfig2Offset], 1);
+            ShimSdHead_sdHeadTextSetByte(exgSdHeadOffset + 1,
+                storedConfigPtr->rawBytes[exgConfig2Offset]);
           }
 
           InfoMem_write(exgConfigOffset + exgStartAddr,
@@ -1817,6 +1826,7 @@ void ShimBt_processCmd(void)
            * value still works; this makes the blanket form work too. */
           ShimBt_setRebootOnDisconnect(0);
           ShimEvt_setBtStream(0);
+          ShimBt_setLogStartNack(0);
 #if defined(SHIMMER3)
           RN4678_setErrorLedsEnabled(0);
 #endif
@@ -1828,6 +1838,10 @@ void ShimBt_processCmd(void)
         else if (args[0] == FEATURE_EVENT_STREAM)
         {
           ShimEvt_setBtStream(args[1]);
+        }
+        else if (args[0] == FEATURE_LOG_START_NACK)
+        {
+          ShimBt_setLogStartNack(args[1]);
         }
 #if defined(SHIMMER3)
         else if (args[0] == FEATURE_RN4678_ERROR_LEDS)
@@ -2820,8 +2834,10 @@ void ShimBt_handleBtRfCommStateChange(uint8_t isConnected)
   { //BT is connected
     ShimBt_resetBtRxVariablesOnConnect();
     /* Also on connect, in case the last disconnect was never seen: a host
-     * that has not opted in must never receive an event frame */
+     * that has not opted in must never receive an event frame, nor a
+     * log-start NACK */
     ShimEvt_setBtStream(0);
+    ShimBt_setLogStartNack(0);
 #if defined(SHIMMER3)
     //Reset BT errors upon new connections
     resetLatestBtError();
@@ -2946,6 +2962,16 @@ void ShimBt_setRebootOnDisconnect(uint8_t enable)
 uint8_t ShimBt_isRebootOnDisconnectArmed(void)
 {
   return rebootOnDisconnect;
+}
+
+void ShimBt_setLogStartNack(uint8_t enable)
+{
+  logStartNack = (enable != 0);
+}
+
+uint8_t ShimBt_isLogStartNackOn(void)
+{
+  return logStartNack;
 }
 
 volatile uint8_t *ShimBt_getBtActionPtr(void)
