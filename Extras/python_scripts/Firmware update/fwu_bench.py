@@ -1035,6 +1035,8 @@ class Bench:
         if self.ev:
             self.ev.save(f"status_pages_{tag}.bin", pages[0] + pages[1])
             self.ev.save(f"snapshot_{tag}.txt", snap.text() + "\n\n" + snap.records.text(lay))
+            if snap.infomem:
+                self.ev.save(f"infomem_{tag}.bin", snap.infomem)    # so an I2 failure can be diffed
         return snap
 
     # --- ST's DFU -------------------------------------------------------------------

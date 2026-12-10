@@ -708,14 +708,22 @@ class G3UsbUpdate(BenchCase):
                                    fwu.BELOW_FLOOR, "below the floor, allow-older set")
             with self.subTest("no session"):
                 self.assert_result(fl.data(0, img.data[:fb.BLOCK_USB]), fwu.NO_SESSION, "data with no session")
+            with self.subTest("bad length: image length not a multiple of 16"):
+                self.assert_result(fl.start_raw(newer.length + 8, newer.version, newer.crc), fwu.BAD_LENGTH,
+                                   "Start with a length that is not a multiple of 16")
             st = fwu.start_session(fl, newer)
             self.assert_result(st, fwu.OK, "Start")
             with self.subTest("bad offset"):
                 st = fl.data(fb.BLOCK_USB, img.data[fb.BLOCK_USB:2 * fb.BLOCK_USB])
                 self.assert_result(st, fwu.BAD_OFFSET, "data at the wrong offset")
                 self.assertEqual(st.next_offset, 0, "bad offset: the reply must give the offset wanted")
-            with self.subTest("bad length"):
-                self.assert_result(fl.data(0, newer.data[:20]), fwu.BAD_LENGTH, "a 20-byte block")
+            with self.subTest("block size: 20 bytes is refused by the dock layer"):
+                # shimmer_dock_args.c: a block is 16-112 bytes, a multiple of 16, or the frame
+                # gets BAD_ARG before the update session sees it (first bench run, 10 Dec 2026).
+                r = d.request(fwu.CMD_SET, fwu.COMP_FW_UPDATE, fwu.PROP_DATA, struct.pack("<I", 0) + newer.data[:20])
+                self.assertEqual(r.code, fwu.BAD_ARG, f"a 20-byte block got {r.name}")
+            with self.subTest("bad length: End before the whole image"):
+                self.assert_result(fl.end(), fwu.BAD_LENGTH, "End with nothing sent")
             fl.abort()
             st = fl.status()
         self.assertEqual(st.session, fwu.SESSION_IDLE)
