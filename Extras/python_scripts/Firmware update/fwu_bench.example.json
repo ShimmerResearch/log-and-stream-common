@@ -14,6 +14,7 @@
   "ble_mac": null,
   "dock_port": null,
   "attended": false,
+  "battery": "removable",
   "test_builds": {},
   "timeouts": {}
 }

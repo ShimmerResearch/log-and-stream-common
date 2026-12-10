@@ -62,6 +62,8 @@ The three `*_offline.py` files need no unit, and `make -C Test/host test` runs t
 - `test_builds` (`hang_after_start`, `crash_loop`);
 - `bt_classic_port`, `ble_mac` and `dock_port`.
 
+`battery` says what cuts the unit's power: `none` (no battery: unplugging USB-C cuts it), `wired` (the battery cannot be pulled, so the power-cut cases skip) or `removable` (the default). Cases that run on the battery skip on `none`.
+
 **Running it.** The unit's USB-C COM port comes first, as in the other on-device suites:
 
 ```
@@ -78,6 +80,7 @@ python test_fw_update.py --list
 | `first-pass` | The ten items that show an option works at all |
 | `automated` | Every G1, G3 and G5 item that needs no operator |
 | `attended` | Every G1, G3 and G5 item that prompts the operator |
+| `option1` | The 37 items that verify option 1's own code (`option1-unattended`: the 24 with no operator; `option1-attended`: the 13 with one) |
 | `verdicts` | `fwu.g1.vos` and `fwu.g1.torn_record` |
 | `bluetooth` | The G4 items, over Classic and over BLE, and the G3 first-pass items again: on an option N + Bluetooth build |
 | `all` | Everything |

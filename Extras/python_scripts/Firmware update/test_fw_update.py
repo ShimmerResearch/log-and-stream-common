@@ -412,7 +412,7 @@ class G1BootStage(BenchCase):
                               "switching to the firmware's setting (decided 3 Dec) is still to be confirmed"}
         b.ev.save("verdict.json", json.dumps({**verdict, "per_update": written}, indent=2))
 
-    @case("fwu.g1.torn_record", how="P,V")
+    @case("fwu.g1.torn_record", how="P,V", needs=("power_cut",))
     def test_torn_record(self):
         """Battery pulled at End, when the install record is written; 10 times. Torn records skipped."""
         b = self.bench
@@ -421,13 +421,12 @@ class G1BootStage(BenchCase):
             cap = b.capability()
             img = self.newer(cap) if n % 2 == 0 else b.release_for(cap)
             self.send_no_end(img, allow_older=n % 2 == 1)
-            b.prompt(f"Pull {n + 1}/10. Have the USB-C cable in one hand and the battery connector ready. "
-                     "Press Enter, and as soon as NOW appears unplug USB-C AND pull the battery.")
+            b.prompt(f"Cut {n + 1}/10. Press Enter, and as soon as NOW appears {b.cut_words}.")
             with b.usb() as d:
                 fwu.FwuLink(d).end()
             print("\n>>> NOW <<<\n", flush=True)
             b.ev.log("cut", step="End answered: install record written")
-            b.prompt("Refit the battery, then plug USB-C back in.")
+            b.prompt(b.restore_words)
             self.assertTrue(b.wait_usb(True), "the unit did not come back")
             out = b.wait_settled()
             rec = b.read_records()
@@ -441,7 +440,7 @@ class G1BootStage(BenchCase):
                                               "verdict": "record whether any pull tore a record, and the "
                                                          "reset causes seen (NMI vs fault)"}, indent=2))
 
-    @case("fwu.g1.wdg_idle", how="P", needs=("classic",))
+    @case("fwu.g1.wdg_idle", how="P", needs=("classic", "battery"))
     def test_wdg_idle(self):
         """Undocked and idle for 5 minutes, Bluetooth connected: the link never drops."""
         import serial
@@ -595,13 +594,13 @@ class G1BootStage(BenchCase):
         self.assert_settled(out, self.st0.version, fwu.LAST_ROLLED_BACK)
         self.assert_invariants(out.status, changed=self.target_locs())
 
-    @case("fwu.g1.cut_download", how="P")
+    @case("fwu.g1.cut_download", how="P", needs=("power_cut",))
     def test_cut_download(self):
         """Battery pulled during the download: old image runs; the next update starts at offset 0."""
         b = self.bench
         img = self.newer()
         self.send_no_end(img, stop_after=len(img.data) // 2)
-        b.prompt("Unplug USB-C, pull the battery for 5 s, then refit it. Then plug USB-C back in.")
+        b.prompt(f"Now {b.cut_words}; wait 5 s. {b.restore_words}")
         self.assertTrue(b.wait_usb(True), "the unit did not come back")
         out = b.wait_settled()
         self.assert_settled(out, self.st0.version)
@@ -610,17 +609,17 @@ class G1BootStage(BenchCase):
         self.assert_settled(out, img.version, fwu.LAST_OK)
         self.assert_invariants(out.status, changed=self.target_locs())
 
-    @case("fwu.g1.cut_after_end", how="P")
+    @case("fwu.g1.cut_after_end", how="P", needs=("power_cut",))
     def test_cut_after_end(self):
         """Battery pulled within 2 s of End: old or new image, never neither; never adopted without its trial."""
         b = self.bench
         img = self.newer()
         self.send_no_end(img)
-        b.prompt("Hold the USB-C cable and battery connector. Press Enter, and at NOW unplug USB-C AND pull the battery.")
+        b.prompt(f"Press Enter, and at NOW {b.cut_words}.")
         self.end_usb()
         print("\n>>> NOW <<<\n", flush=True)
         b.ev.log("cut", step="within 2 s of End")
-        b.prompt("Refit the battery, then plug USB-C back in.")
+        b.prompt(b.restore_words)
         self.assertTrue(b.wait_usb(True), "the unit did not come back")
         out = b.wait_settled(img.version)
         self.assertTrue(out.confirmed, out.status.text())
@@ -629,23 +628,23 @@ class G1BootStage(BenchCase):
         if out.status.version == img.version:
             self.assertIn(fb.TRIAL, self.records_of(after, img.crc), "the new image runs with no trial on record")
 
-    @case("fwu.g1.cut_switch", how="P")
+    @case("fwu.g1.cut_switch", how="P", needs=("power_cut",))
     def test_cut_switch(self):
         """Battery pulled during the copy (copy-install) or the switch (A/B): the install repeats."""
         b = self.bench
         img = self.newer()
         self.send_no_end(img)
-        b.prompt("Press Enter, then about 3 s after NOW (when the unit resets) unplug USB-C AND pull the battery.")
+        b.prompt(f"Press Enter, then about 3 s after NOW (when the unit resets) {b.cut_words}.")
         self.end_usb()
         print("\n>>> NOW <<<\n", flush=True)
         b.ev.log("cut", step="during the copy or switch, about 3 s after End")
-        b.prompt("Refit the battery, then plug USB-C back in.")
+        b.prompt(b.restore_words)
         self.assertTrue(b.wait_usb(True), "the unit did not come back")
         out = b.wait_settled(img.version)
         self.assert_settled(out, img.version)
         self.assert_invariants(out.status, changed=self.target_locs())
 
-    @case("fwu.g1.cut_trial", how="P")
+    @case("fwu.g1.cut_trial", how="P", needs=("power_cut",))
     def test_cut_trial(self):
         """Battery pulled during the trial: counts as a start; confirms or rolls back (I5)."""
         b = self.bench
@@ -654,8 +653,8 @@ class G1BootStage(BenchCase):
         self.end_usb()
         b.ev.log("note", text="waiting for the trial")
         self.wait_on_trial()
-        print("\n>>> NOW: unplug USB-C AND pull the battery <<<\n", flush=True)
-        b.prompt("Unplugged and pulled? Refit the battery, then plug USB-C back in.")
+        print(f"\n>>> NOW: {b.cut_words} <<<\n", flush=True)
+        b.prompt(f"Done? {b.restore_words}")
         self.assertTrue(b.wait_usb(True), "the unit did not come back")
         out = b.wait_settled(img.version)
         self.assertTrue(out.confirmed, out.status.text())
@@ -1481,7 +1480,7 @@ class G4Bluetooth(BenchCase):
         out = fwu.wait_outcome_bt(self.reopen, t_end, img.version, b.timeouts["settle"])
         self.assert_settled(out, img.version, fwu.LAST_OK)
 
-    @case("fwu.g4.battery", how="P")
+    @case("fwu.g4.battery", how="P", needs=("battery",))
     def test_battery(self):
         """Below 40 % on battery: result 6; the same with USB plugged in: accepted."""
         b = self.bench
@@ -1660,7 +1659,7 @@ class G5Recovery(BenchCase):
         b.say(f"hand-off: {h.text()}")
         self.assertGreaterEqual(h.failed_starts, fb.BOOT_LOOP_LIMIT)
 
-    @case("fwu.g5.battery_no_dfu", how="P")
+    @case("fwu.g5.battery_no_dfu", how="P", needs=("battery",))
     def test_battery_no_dfu(self):
         """0x09 then USB unplugged; the button held on battery; and no valid image on battery:
         ST's bootloader never entered. From a69a34b1 the first two are ignored, with no reset."""

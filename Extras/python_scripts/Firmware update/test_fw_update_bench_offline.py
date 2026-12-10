@@ -435,6 +435,16 @@ class BenchFile(unittest.TestCase):
         path, rest = fb.bench_argv(["--bench=y.json", "--run", "all"])
         self.assertEqual((str(path), rest), ("y.json", ["--run", "all"]))
 
+    def test_battery_kinds(self):
+        """none: USB-C out cuts the power, no battery cases; wired: no power cut."""
+        want = {"none": (False, True, "unplug USB-C"),
+                "wired": (True, False, "unplug USB-C AND pull the battery"),
+                "removable": (True, True, "unplug USB-C AND pull the battery")}
+        for kind, (battery, cut, words) in want.items():
+            b = fb.Bench(fb.BenchConfig(battery=kind), quiet=True)
+            self.assertEqual((b.has("battery"), b.has("power_cut"), b.cut_words), (battery, cut, words), kind)
+        self.assertEqual(fb.BenchConfig().battery, "removable")
+
     def test_prompt_refused_unattended(self):
         with self.assertRaises(RuntimeError):
             fb.Bench(fb.BenchConfig(), quiet=True).prompt("unplug")

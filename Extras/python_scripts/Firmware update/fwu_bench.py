@@ -661,6 +661,7 @@ class BenchConfig:
     ble_mac: str | None = None            # the unit's MAC, for BLE through bleak
     dock_port: str | None = None          # the dock's COM port (dock cases)
     attended: bool = False                # an operator is present: run the P cases
+    battery: str = "removable"            # none (USB-C out cuts the power) | wired | removable
     test_builds: dict = field(default_factory=dict)   # hang_after_start, never_confirms, crash_loop -> hex
     timeouts: dict = field(default_factory=dict)      # overrides of Bench.TIMEOUTS
 
@@ -820,6 +821,8 @@ class Bench:
             "baseline": bool(c.baseline_hex), "debug_build": bool(c.debug_hex),
             "classic": bool(c.bt_classic_port), "ble": bool(c.ble_mac), "dock": bool(c.dock_port),
             "infomem_master": bool(c.infomem_master), "attended": c.attended,
+            "battery": c.battery != "none",                      # the unit runs with USB-C out
+            "power_cut": c.battery in ("none", "removable"),     # the operator can cut all power
         }.get(need, need.startswith("test_build:") and bool(c.test_builds.get(need.split(":", 1)[1])))
 
     def say(self, text: str) -> None:
@@ -839,6 +842,15 @@ class Bench:
         if self.ev:
             self.ev.log("prompt_done", text=text, answer=answer)
         return answer
+
+    @property
+    def cut_words(self) -> str:
+        """What the operator does to cut all power."""
+        return "unplug USB-C" if self.cfg.battery == "none" else "unplug USB-C AND pull the battery"
+
+    @property
+    def restore_words(self) -> str:
+        return "Plug USB-C back in." if self.cfg.battery == "none" else "Refit the battery, then plug USB-C back in."
 
     def ask_yes(self, question: str) -> bool:
         return self.prompt(question, "y/n").lower().startswith("y")
