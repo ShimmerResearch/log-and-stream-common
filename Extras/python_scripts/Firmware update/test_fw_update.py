@@ -257,6 +257,49 @@ class BenchCase(unittest.TestCase):
     def records_of(self, snap: fb.Snapshot, crc: int) -> list[int]:
         return [r.type for r in snap.records.records if r.crc == crc]
 
+    def expects_a69a34b1(self) -> bool:
+        """Behaviour option 1 has from fw a69a34b1 / common 06762ba: Start erases the
+        destination's first page; End and Status keep a session; 0x09 and the button hold
+        are ignored on battery; the boot stage resets first when jumped to. Asserted on
+        layout 1; on layout 2 the cases only record what they see."""
+        return self.bench.cfg.layout == fwu.LAYOUT_AB
+
+    def check(self, ok: bool, msg: str) -> None:
+        """An a69a34b1 check: a failure on layout 1, a note on layout 2."""
+        if self.expects_a69a34b1():
+            self.assertTrue(ok, msg)
+        elif not ok:
+            self.bench.say(f"layout 2, noted only: {msg}")
+
+    def assert_reset_after_jump(self, dev1316_before: int) -> None:
+        """Left ST's bootloader by its Go (DFU leave): the boot stage was jumped to, so it
+        resets first and records a software reset, not 'none' (a69a34b1)."""
+        b = self.bench
+        h = b.handoff()
+        b.say(f"hand-off after leaving ST's bootloader: {h.text()}")
+        b.ev.log("jump_reset", cause=h.reset_cause, causes=h.causes)
+        if len(b.dev1316) > dev1316_before:
+            b.say("ST's bootloader was left by an ST-Link reset (DEV-1316): no jump to check")
+            return
+        self.check(h.valid and bool(h.reset_cause & fb.SOFTWARE_FLAG),
+                   f"after ST's Go the boot stage did not reset first: {h.text()}")
+
+    def pin_reset_settled(self) -> None:
+        """An ST-Link reset and a settled unit, so the hand-off reset cause reads 'pin'
+        until the next reset: a later software reset shows."""
+        b = self.bench
+        t = time.monotonic()
+        b.hard_reset()
+        b.wait_settled(self.st0.version if self.st0 else None, t)
+        h = b.handoff()
+        self.assertTrue(h.valid and h.reset_cause & fb.PIN_FLAG, f"no pin reset recorded: {h.text()}")
+
+    def assert_no_reset_since_pin(self, what: str) -> None:
+        h = self.bench.handoff()
+        self.bench.say(f"hand-off: {h.text()}")
+        self.check(h.valid and bool(h.reset_cause & fb.PIN_FLAG) and not h.reset_cause & fb.SOFTWARE_FLAG,
+                   f"{what}: the unit reset (it must carry on): {h.text()}")
+
     def wait_on_trial(self, timeout_s: float = 60.0) -> fwu.Status:
         """After End: the port gone, back, and the status saying on trial."""
         b = self.bench
@@ -664,10 +707,12 @@ class G1BootStage(BenchCase):
         path = img.to_hex(b.ev.case_dir / "outside.hex")
         b.enter_st_bootloader(1)
         self.assertTrue(b.wait_dfu(True), "ST's DFU did not appear after 0x09")
+        n1316 = len(b.dev1316)
         b.dfu_flash(path)
         self.assertTrue(b.wait_usb(True), "not back after the DFU flash")
         out = b.wait_settled(img.version)
         self.assert_settled(out, img.version)
+        self.assert_reset_after_jump(n1316)
         after = self.assert_invariants(out.status, changed={1, 2, 3})
         self.assertEqual(after.replay.confirmed_crc, img.crc, "the outside image is not the confirmed one")
         self.assertIn(fb.ADOPT, self.records_of(after, img.crc), "no ADOPT record for the outside image")
@@ -834,7 +879,8 @@ class G3UsbUpdate(BenchCase):
 
     @case("fwu.g3.abort_timeout")
     def test_abort_timeout(self):
-        """Abort; and 60 s with no command: the session idle both times."""
+        """Abort; and 60 s with no command: the session idle both times. Start with no block,
+        then a reset, Abort or the timeout: the confirmed slot runs, nothing adopted."""
         b = self.bench
         img = self.newer()
         with b.usb() as d:
@@ -849,6 +895,43 @@ class G3UsbUpdate(BenchCase):
             fl = fwu.FwuLink(d)
             self.assertEqual(fl.status().session, fwu.SESSION_IDLE, "the session outlived 60 s with no command")
             self.assert_result(fl.data(fb.BLOCK_USB, img.data[fb.BLOCK_USB:2 * fb.BLOCK_USB]), fwu.NO_SESSION, "data after the timeout")
+        for how in ("reset", "abort", "timeout"):
+            with self.subTest(f"Start, no block, then {how}"):
+                self._start_then(img, how)
+
+    def _start_then(self, img: fwu.Image, how: str) -> None:
+        """a69a34b1: Start erases the destination's first page, so the old image there is
+        gone before the records rename the slot. Then a reset (after the Abort or timeout
+        too) must start the confirmed slot, and adopt nothing."""
+        b = self.bench
+        cap = b.capability()
+        dest = self.target_locs(cap).pop()
+        old = b.read_image(dest)
+        before = b.snapshot(f"before_start_{how}", full=False)
+        b.say(f"destination before Start: {old.text()}")
+        with b.usb() as d:
+            fl = fwu.FwuLink(d)
+            self.assert_result(fwu.start_session(fl, img), fwu.OK, "Start")
+            if how == "abort":
+                self.assertEqual(fl.abort().session, fwu.SESSION_IDLE, "Abort after Start")
+        after_start = b.read_image(dest)
+        if cap.layout == fwu.LAYOUT_AB:
+            self.check(not after_start.valid,
+                       f"the destination still holds a valid image after Start: {after_start.text()}")
+        if how == "timeout":
+            time.sleep(b.timeouts["session_idle"] + 5)
+            self.assertEqual(b.status().session, fwu.SESSION_IDLE, "the session outlived 60 s with no block")
+        t = time.monotonic()
+        b.hard_reset()
+        out = b.wait_settled(self.st0.version, t)
+        self.assert_settled(out, self.st0.version)
+        self.assertEqual(b.capability().running_slot, cap.running_slot, f"Start then {how}: another slot runs")
+        snap = b.snapshot(f"start_then_{how}", full=False)
+        if old.valid:
+            adopts = (self.records_of(before, old.crc).count(fb.ADOPT), self.records_of(snap, old.crc).count(fb.ADOPT))
+            self.check(adopts[1] == adopts[0], f"Start then {how}: the destination's old image was adopted")
+        else:
+            b.say("the destination held no valid image before Start: the adopt check is weaker")
 
     @case("fwu.g3.busy_backup", layouts=(2,))
     def test_busy_backup(self):
@@ -905,13 +988,25 @@ class G3UsbUpdate(BenchCase):
                     st = fwu.FwuLink(d).data(st.next_offset, img.data[st.next_offset:st.next_offset + fb.BLOCK_USB])
                 self.assert_result(st, fwu.REFUSED_SENSING, "data while logging")
                 b.say("USB stayed up while logging: data refused with result 2, session kept")
+                # a69a34b1: Status polled through the log keeps the session past 60 s
+                kept = b.status().next_offset
+                end = time.monotonic() + b.timeouts["session_idle"] + 15
+                while time.monotonic() < end:
+                    time.sleep(10.0)
+                    st = b.status()
+                    self.check((st.session, st.next_offset) == (fwu.SESSION_RECEIVING, kept),
+                               f"Status polled during a log did not keep the session: {st.text()}")
             else:
-                b.say("USB dropped when logging started")
+                kept = None
+                b.say("USB dropped when logging started: the session-kept check needs USB")
             bt.write(bytes([STOP_LOGGING]))
             bt.read(1)
             self.assertTrue(b.wait_usb(True), "USB not back after the log stopped")
             st = b.status()
             self.assertEqual(st.version, self.st0.version, "the old image must still run")
+            if kept is not None:
+                self.check((st.session, st.next_offset) == (fwu.SESSION_RECEIVING, kept),
+                           f"after the log the session was not where it stopped: {st.text()}")
             with b.usb() as d:
                 fwu.FwuLink(d).abort()
             # after End
@@ -1515,10 +1610,12 @@ class G5Recovery(BenchCase):
         b.enter_st_bootloader(1)
         self.assertTrue(b.wait_dfu(True), "ST's DFU did not appear after 0x09")
         self.assertFalse(b.handoff().st_requested, "the boot stage did not clear the request")
+        n1316 = len(b.dev1316)
         b.dfu_flash(b.cfg.release_hex)
         self.assertTrue(b.wait_usb(True), "not back on USB after the DFU flash")
         out = b.wait_settled()
         self.assert_settled(out, b.release_version)
+        self.assert_reset_after_jump(n1316)
         self.assert_invariants(out.status, changed={1, 2, 3})
 
     @case("fwu.g5.button", how="P")
@@ -1565,15 +1662,31 @@ class G5Recovery(BenchCase):
 
     @case("fwu.g5.battery_no_dfu", how="P")
     def test_battery_no_dfu(self):
-        """0x09 then USB unplugged; and no valid image on battery: ST's bootloader never entered."""
+        """0x09 then USB unplugged; the button held on battery; and no valid image on battery:
+        ST's bootloader never entered. From a69a34b1 the first two are ignored, with no reset."""
         b = self.bench
         with self.subTest("0x09, then USB unplugged"):
+            self.pin_reset_settled()
             b.prompt("Hold the USB-C cable. Press Enter, and at NOW unplug it.")
             b.enter_st_bootloader(3)
             print("\n>>> NOW <<<\n", flush=True)
             b.prompt("Unplugged? Press Enter.")
             time.sleep(10.0)
             self.assertFalse(b.in_st_rom(), "ST's bootloader entered on battery (I10)")
+            self.assert_no_reset_since_pin("0x09 acted on after USB was unplugged")
+            b.prompt("Plug the USB-C cable back in.")
+            self.assertTrue(b.wait_usb(True), "the firmware did not come back")
+            self.assertFalse(b.dfu_present(), "ST's DFU instead of the firmware")
+            b.wait_settled()
+        with self.subTest("button held on battery"):
+            b.prompt("Unplug the USB-C cable.")
+            b.prompt("Press and HOLD the button, then press Enter (keep holding).")
+            b.hard_reset()
+            time.sleep(5.0)
+            b.prompt("Release the button.")
+            time.sleep(5.0)
+            self.assertFalse(b.in_st_rom(), "ST's bootloader entered on battery (I10)")
+            self.assert_no_reset_since_pin("the button hold acted on, on battery")
             b.prompt("Plug the USB-C cable back in.")
             self.assertTrue(b.wait_usb(True), "the firmware did not come back")
             self.assertFalse(b.dfu_present(), "ST's DFU instead of the firmware")
