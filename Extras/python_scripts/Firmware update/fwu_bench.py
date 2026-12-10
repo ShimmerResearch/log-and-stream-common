@@ -87,11 +87,12 @@ REJECT = INVALIDATE = 0x08  # layout 1 calls it REJECT, layout 2 INVALIDATE
 BACKUP_START, BACKUP_DONE = 0x09, 0x0A   # layout 2 only
 RESULT = 0x0B
 KNOWN = 0x0C                # layout 1 only
+ROUTE = 0x0D                # layout 1 from fw e2a8eac9: compaction keeps the last route. count = route
 
 TYPE_NAMES = {
     fwu.LAYOUT_AB: {DL_START: "DL_START", INSTALL: "INSTALL", TRIAL: "TRIAL", ATTEMPT: "ATTEMPT",
                     CONFIRM: "CONFIRM", TRIAL_FAILED: "TRIAL_FAILED", ADOPT: "ADOPT", REJECT: "REJECT",
-                    RESULT: "RESULT", KNOWN: "KNOWN"},
+                    RESULT: "RESULT", KNOWN: "KNOWN", ROUTE: "ROUTE"},
     fwu.LAYOUT_COPY_INSTALL: {DL_START: "DL_START", INSTALL: "INSTALL", TRIAL: "TRIAL", ATTEMPT: "ATTEMPT",
                               CONFIRM: "CONFIRM", TRIAL_FAILED: "TRIAL_FAILED", ADOPT: "ADOPT",
                               INVALIDATE: "INVALIDATE", BACKUP_START: "BACKUP_START",
@@ -232,6 +233,8 @@ class Replay:
     install_crc: int | None = None
     last_result: int = fwu.LAST_NONE
     named_crcs: set = field(default_factory=set)      # layout 2: every CRC a record names and no confirm took
+    pending_route: int = fwu.ROUTE_NONE               # layout 1: the route of the image installed or on trial
+    last_route: int = fwu.ROUTE_NONE                  # layout 1: how the last successful update came
 
     def named(self, loc: int, crc: int) -> bool:
         if self.layout == fwu.LAYOUT_COPY_INSTALL:
@@ -270,6 +273,9 @@ def replay(layout: int, records: list[Record]) -> Replay:
         if r.type == RESULT:
             rp.last_result = r.count
             continue
+        if r.type == ROUTE and layout == fwu.LAYOUT_AB:
+            rp.last_route = r.count
+            continue
         if layout == fwu.LAYOUT_AB:
             if lo is None:
                 continue
@@ -278,10 +284,12 @@ def replay(layout: int, records: list[Record]) -> Replay:
             elif r.type == INSTALL:
                 lo.state, lo.crc, lo.length = "ready", r.crc, r.length
                 rp.install_loc, rp.install_crc = r.loc, r.crc
+                rp.pending_route = r.count                # 1 USB, 2 Bluetooth (0 on builds before e2a8eac9)
             elif r.type == TRIAL:
                 lo.state, lo.crc = "trial", r.crc
                 rp.trial_loc, rp.trial_crc, rp.attempts = r.loc, r.crc, 0
                 rp.install_loc = rp.install_crc = None
+                rp.pending_route = r.count
             elif r.type == ATTEMPT:
                 rp.attempts = r.count
             elif r.type in (CONFIRM, ADOPT):
@@ -295,6 +303,11 @@ def replay(layout: int, records: list[Record]) -> Replay:
                     rp.attempts = 0
                 if r.type == CONFIRM:
                     rp.last_result = fwu.LAST_OK          # as the firmware reads it: no RESULT record follows
+                    if rp.pending_route:
+                        rp.last_route = rp.pending_route
+                elif r.count:                             # ADOPT of a new image from outside: 3 ST's DFU, 4 dock
+                    rp.last_result = fwu.LAST_OK
+                    rp.last_route = r.count
             elif r.type in (TRIAL_FAILED, REJECT):
                 lo.state, lo.crc = "rejected", r.crc
                 if r.type == TRIAL_FAILED:
@@ -459,6 +472,7 @@ class Handoff:
     reset_cause: int = 0
     request: int = 0
     failed_starts: int = 0
+    entered_st: int = 0     # word 5 (option 1 from fw e2a8eac9): ENTERED_ST_BOOTLOADER, outside the check
 
     @property
     def causes(self) -> list[str]:
@@ -468,19 +482,27 @@ class Handoff:
     def st_requested(self) -> bool:
         return self.valid and self.request == REQUEST_ST_BOOTLOADER
 
+    @property
+    def st_entered_marker(self) -> bool:
+        return self.entered_st == ENTERED_ST_BOOTLOADER
+
     def text(self) -> str:
         if not self.valid:
             return "hand-off block not valid (defaults: no request, count 0)"
         return (f"reset cause {', '.join(self.causes) or 'none'} ({self.reset_cause:#010x}); "
                 f"ST's bootloader {'requested' if self.st_requested else 'not requested'}; "
-                f"{self.failed_starts} start(s) not yet healthy")
+                f"{self.failed_starts} start(s) not yet healthy"
+                + ("; entered-ST's-bootloader marker set" if self.st_entered_marker else ""))
+
+
+ENTERED_ST_BOOTLOADER = 0x57B1E7E5
 
 
 def decode_handoff(raw: bytes) -> Handoff:
-    magic, cause, req, failed, check = struct.unpack_from("<5I", raw)
+    magic, cause, req, failed, check, entered = struct.unpack_from("<6I", raw)
     if magic != HANDOFF_MAGIC or check != (~(magic ^ cause ^ req ^ failed)) & 0xFFFFFFFF:
         return Handoff(False)
-    return Handoff(True, cause, req, failed)
+    return Handoff(True, cause, req, failed, entered)
 
 
 # --- snapshots and invariants (test architecture section 5) -----------------------
@@ -595,6 +617,9 @@ def check_invariants(before: Snapshot, after: Snapshot, status: fwu.Status | Non
         if status.last_update != rp.last_result:
             bad.append(f"I8: status says last update {fwu.LAST_NAMES.get(status.last_update)}, "
                        f"records say {fwu.LAST_NAMES.get(rp.last_result)}")
+        if status.route is not None and lay == fwu.LAYOUT_AB and status.route != rp.last_route:
+            bad.append(f"I8: status says the last route was {fwu.ROUTE_NAMES.get(status.route)}, "
+                       f"records say {fwu.ROUTE_NAMES.get(rp.last_route)}")
         if status.running == fwu.RUNNING_CONFIRMED and rp.confirmed_crc is not None:
             running = [im for im in after.images.values() if im.valid and im.crc == rp.confirmed_crc]
             if not running:

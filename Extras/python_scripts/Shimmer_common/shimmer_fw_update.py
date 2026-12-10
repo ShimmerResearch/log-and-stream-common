@@ -75,6 +75,9 @@ SESSION_IDLE, SESSION_BACKUP, SESSION_RECEIVING, SESSION_VERIFIED = 0, 1, 2, 3
 LAST_NAMES = {0: "none", 1: "succeeded", 2: "failed and rolled back", 3: "refused or abandoned"}
 LAST_NONE, LAST_OK, LAST_ROLLED_BACK, LAST_ABANDONED = 0, 1, 2, 3
 RUNNING_NAMES = {0: "confirmed", 1: "on trial", 2: "unknown"}
+# How the last successful update came (status byte 12; record counts). Option 1, §4.2.
+ROUTE_NAMES = {0: "none known", 1: "USB", 2: "Bluetooth", 3: "ST's bootloader", 4: "the dock"}
+ROUTE_NONE, ROUTE_USB, ROUTE_BT, ROUTE_ST_BOOTLOADER, ROUTE_DOCK = range(5)
 RUNNING_CONFIRMED, RUNNING_TRIAL, RUNNING_UNKNOWN = 0, 1, 2
 
 # The floor, as shimmer_fwu_session.h has it today (a placeholder until the first
@@ -168,23 +171,26 @@ class Status:
     last_update: int
     running: int
     version: tuple[int, int, int]
+    route: int | None = None    # byte 12, from option 1 at fw e2a8eac9: how the last successful update came
 
     @classmethod
     def parse(cls, b: bytes) -> "Status":
-        if len(b) != 12:
-            raise FwuError(f"status reply is {len(b)} bytes, expected 12: {b.hex()}")
-        session, result, offset, last, running, major, minor, patch = struct.unpack("<BBIBBHBB", b)
-        return cls(session, result, offset, last, running, (major, minor, patch))
+        """12 bytes, or 13 with the route (option 1 from fw e2a8eac9 / common cc5da6c)."""
+        if len(b) not in (12, 13):
+            raise FwuError(f"status reply is {len(b)} bytes, expected 12 or 13: {b.hex()}")
+        session, result, offset, last, running, major, minor, patch = struct.unpack_from("<BBIBBHBB", b)
+        return cls(session, result, offset, last, running, (major, minor, patch), b[12] if len(b) == 13 else None)
 
     @property
     def ok(self) -> bool:
         return self.result == OK
 
     def text(self) -> str:
+        route = "" if self.route is None else f", last route {ROUTE_NAMES.get(self.route, self.route)}"
         return (f"session {SESSION_NAMES.get(self.session, self.session)}, "
                 f"last command {RESULTS.get(self.result, self.result)}, next offset {self.next_offset}, "
                 f"last update {LAST_NAMES.get(self.last_update, self.last_update)}, "
-                f"running {RUNNING_NAMES.get(self.running, self.running)} v{version_text(self.version)}")
+                f"running {RUNNING_NAMES.get(self.running, self.running)} v{version_text(self.version)}{route}")
 
 
 def version_text(v: tuple[int, int, int]) -> str:

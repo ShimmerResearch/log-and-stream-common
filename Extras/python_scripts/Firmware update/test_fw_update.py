@@ -299,6 +299,11 @@ class G1BootStage(BenchCase):
         self.assertEqual(cap.layout, b.cfg.layout)
         self.assert_settled(out, b.release_version)
         self.assert_invariants(out.status, changed={"boot", 1, 2, 3})
+        if out.status.route is not None:
+            # The old firmware entered ST's bootloader itself, so the boot stage left no marker:
+            # the route reads as the dock (option 1 §4.2: no marker = dock).
+            b.say(f"after migration: last update {fwu.LAST_NAMES.get(out.status.last_update)}, "
+                  f"route {fwu.ROUTE_NAMES.get(out.status.route)}")
 
     @case("fwu.g1.startup_time")
     def test_startup_time(self):
@@ -473,6 +478,8 @@ class G1BootStage(BenchCase):
         types = self.records_of(after, img.crc)
         for t in (fb.TRIAL, fb.ATTEMPT, fb.CONFIRM):
             self.assertIn(t, types, f"no {fb.TYPE_NAMES[b.cfg.layout][t]} record for the new image")
+        if out.status.route is not None:
+            self.assertEqual(out.status.route, fwu.ROUTE_USB, "the last route after an update over USB")
 
     def _rollback(self, img: fwu.Image, cause: str):
         b = self.bench
@@ -645,6 +652,9 @@ class G1BootStage(BenchCase):
         after = self.assert_invariants(out.status, changed={1, 2, 3})
         self.assertEqual(after.replay.confirmed_crc, img.crc, "the outside image is not the confirmed one")
         self.assertIn(fb.ADOPT, self.records_of(after, img.crc), "no ADOPT record for the outside image")
+        if out.status.route is not None:     # builds that report the route (option 1 from fw e2a8eac9)
+            self.assertEqual((out.status.last_update, out.status.route), (fwu.LAST_OK, fwu.ROUTE_ST_BOOTLOADER),
+                             "an image flashed through ST's bootloader: last update succeeded, route 3")
 
 
 # =====================================================================================
@@ -781,7 +791,9 @@ class G3UsbUpdate(BenchCase):
 
     @case("fwu.g3.repeat_block")
     def test_repeat_block(self):
-        """A block sent twice: the same is OK; a changed one is refused and the session ends."""
+        """A block sent twice: the same is OK; a changed one is refused (10) and changes nothing."""
+        # The session stays open after result 10 (shimmer_fwu_session.c; the doc does not say it
+        # ends): first bench run, 10 Dec 2026. End's CRC check stops a mixed image.
         b = self.bench
         img = self.newer()
         blk = fb.BLOCK_USB
@@ -797,7 +809,9 @@ class G3UsbUpdate(BenchCase):
             changed[100] ^= 0xFF
             self.assert_result(fl.data(0, bytes(changed)), fwu.MISMATCH, "a changed repeat")
             st = fl.status()
-        self.assertEqual(st.session, fwu.SESSION_IDLE, "the session did not end on a changed repeat")
+            self.assertEqual((st.session, st.next_offset), (fwu.SESSION_RECEIVING, 3 * blk),
+                             "a changed repeat moved the session")
+            fl.abort()
 
     @case("fwu.g3.abort_timeout")
     def test_abort_timeout(self):
@@ -1212,7 +1226,9 @@ class G4Bluetooth(BenchCase):
         changed[40] ^= 0xFF
         st = self.data_reply(fl, fwu.bt_data(0, bytes(changed)))
         self.assert_result(st, fwu.MISMATCH, "repeated, changed")
-        self.assertEqual(fl.status().session, fwu.SESSION_IDLE, "the session did not end on a changed repeat")
+        st = fl.status()
+        self.assertEqual((st.session, st.next_offset), (fwu.SESSION_RECEIVING, 48), "a changed repeat moved the session")
+        fl.abort()
 
     @case("fwu.g4.parser_stall")
     def test_parser_stall(self):

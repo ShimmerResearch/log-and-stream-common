@@ -152,6 +152,22 @@ class ReplayAB(unittest.TestCase):
         rp = fb.replay(AB, recs(AB, E(fb.ADOPT, 1, 0, OLD)))
         self.assertEqual(rp.last_result, fwu.LAST_NONE, "an outside flash is not an update")
 
+    def test_routes_from_option1_e2a8eac9(self):
+        # SHIMMER3R_FIRMWARE_UPDATE.md §4.2 at common cc5da6c: INSTALL/TRIAL carry the route,
+        # CONFIRM takes it, ADOPT count 3/4 is a new image from outside (succeeded), ROUTE in compaction.
+        usb = [E(fb.ADOPT, 1, 0, OLD), E(fb.DL_START, 2, 0, NEW), E(fb.INSTALL, 2, fwu.ROUTE_USB, NEW),
+               E(fb.TRIAL, 2, fwu.ROUTE_USB, NEW), E(fb.ATTEMPT, 2, 1, NEW), E(fb.CONFIRM, 2, 0, NEW)]
+        rp = fb.replay(AB, recs(AB, *usb))
+        self.assertEqual((rp.last_result, rp.last_route), (fwu.LAST_OK, fwu.ROUTE_USB))
+        rp = fb.replay(AB, recs(AB, *usb, E(fb.ADOPT, 1, fwu.ROUTE_ST_BOOTLOADER, OTHER)))
+        self.assertEqual((rp.last_result, rp.last_route, rp.confirmed_crc), (fwu.LAST_OK, fwu.ROUTE_ST_BOOTLOADER, OTHER))
+        rp = fb.replay(AB, recs(AB, *usb[:5], E(fb.ATTEMPT, 2, 2, NEW), E(fb.TRIAL_FAILED, 2, 0, NEW)))
+        self.assertEqual((rp.last_result, rp.last_route), (fwu.LAST_ROLLED_BACK, fwu.ROUTE_NONE),
+                         "a failed trial does not change the route")
+        rp = fb.replay(AB, recs(AB, E(fb.KNOWN, 2, 0, NEW), E(fb.ADOPT, 1, 0, OLD), E(fb.ROUTE, 0, fwu.ROUTE_DOCK, 0)))
+        self.assertEqual((rp.last_result, rp.last_route), (fwu.LAST_NONE, fwu.ROUTE_DOCK), "ROUTE from compaction")
+        self.assertIn("ROUTE", fb.decode_records(fb.make_page(1, [E(fb.ROUTE, 0, 4, 0)]), fb.make_page(None)).text(AB))
+
     def test_pending_install_and_trial(self):
         rp = fb.replay(AB, recs(AB, *AB_UPDATE[:3]))
         self.assertEqual((rp.install_loc, rp.install_crc), (2, NEW))
@@ -286,6 +302,31 @@ class Handoff(unittest.TestCase):
         self.assertEqual(h.failed_starts, 3)
         self.assertEqual(set(h.causes), {"independent watchdog", "pin"})
         self.assertIn("requested", h.text())
+
+    def test_entered_st_marker_is_word_5_outside_the_check(self):
+        raw = bytearray(self.block(0, 0, 0)[:20]) + struct.pack("<3I", fb.ENTERED_ST_BOOTLOADER, 0, 0)
+        h = fb.decode_handoff(bytes(raw))
+        self.assertTrue(h.valid and h.st_entered_marker)
+        self.assertIn("marker", h.text())
+        self.assertFalse(fb.decode_handoff(self.block(0, 0, 0)).st_entered_marker)
+
+    def test_status_reply_12_or_13_bytes(self):
+        twelve = bytes.fromhex("00000000000000000100011e")
+        self.assertIsNone(fwu.Status.parse(twelve).route)
+        st = fwu.Status.parse(twelve + bytes([3]))
+        self.assertEqual((st.route, st.version), (fwu.ROUTE_ST_BOOTLOADER, (1, 1, 30)))
+        self.assertIn("ST's bootloader", st.text())
+        with self.assertRaises(fwu.FwuError):
+            fwu.Status.parse(twelve + b"\x00\x00")
+
+    def test_route_disagreement_is_an_i8_failure(self):
+        before = snap([E(fb.ADOPT, 1, 0, OLD)], {1: img(1, OLD), 2: img(2, 0, valid=False)})
+        after = snap([E(fb.ADOPT, 1, 0, OLD), E(fb.ADOPT, 1, fwu.ROUTE_ST_BOOTLOADER, OTHER)],
+                     {1: img(1, OTHER), 2: img(2, 0, valid=False)})
+        ok = fwu.Status(0, 0, 0, fwu.LAST_OK, 0, (1, 1, 30), fwu.ROUTE_ST_BOOTLOADER)
+        self.assertEqual(fb.check_invariants(before, after, ok, {1}), [])
+        bad = fwu.Status(0, 0, 0, fwu.LAST_OK, 0, (1, 1, 30), fwu.ROUTE_DOCK)
+        self.assertTrue(any("route" in x for x in fb.check_invariants(before, after, bad, {1})))
 
     def test_bad_check_reads_as_defaults(self):
         h = fb.decode_handoff(self.block(0, fb.REQUEST_ST_BOOTLOADER, 1, check=0))
