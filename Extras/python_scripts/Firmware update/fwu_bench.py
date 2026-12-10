@@ -1105,15 +1105,19 @@ class Bench:
                 saved = master
         if self.ev:
             self.ev.save("infomem_saved.bin", saved)
-        self.mass_erase()
-        self.flash_file(hex_path)
+        # One CLI session for erase, image, infomem and reset. As separate calls, the image
+        # just flashed ran between them, its watchdog fired while the next call held the core,
+        # and infomem read back wrong (unit C, fw e2a8eac9, 10 Dec 2026). The CLI verifies each
+        # write (-v); infomem is not read back afterwards, because the firmware may rewrite it
+        # from the SD card's sdlog.cfg at its first start.
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "infomem.bin"
             p.write_bytes(saved)
-            self.flash_file(p, fwu.INFOMEM_ADDR)
-        if self.read(fwu.INFOMEM_ADDR, INFOMEM_SIZE) != saved:
-            raise fwu.FwuError("infomem did not read back as written")
-        self.hard_reset()
+            self._cli([*self._swd(), "-e", "all", "-w", str(hex_path), "-v",
+                       "-w", str(p), f"{fwu.INFOMEM_ADDR:#010x}", "-v", "-hardRst"], timeout_s=900)
+        self.erases["mass"] = self.erases.get("mass", 0) + 1
+        if self.ev:
+            self.ev.log("reset", how="ST-Link hardware reset, end of the clean flash")
 
     def switch_to(self, hex_path: str | Path, layout: int) -> list[str]:
         """The switch procedure. Returns what its checks found wrong (empty: good)."""
@@ -1130,8 +1134,13 @@ class Bench:
         cap = self.capability()
         if cap is None or cap.layout != layout:
             bad.append(f"capability names layout {cap.layout if cap else 'none'}, expected {layout}")
-        if out.status.last_update != fwu.LAST_NONE:
-            bad.append(f"last update {fwu.LAST_NAMES.get(out.status.last_update)}, expected none")
+        # A clean flash is a new image from outside. Builds that report the route record it
+        # as succeeded by route 4 (no ST's-bootloader marker: SWD and the dock look alike);
+        # older builds and option 2 leave the last update at none.
+        fresh = (fwu.LAST_NONE, None) if out.status.route is None else (fwu.LAST_OK, fwu.ROUTE_DOCK)
+        if (out.status.last_update, out.status.route) != fresh:
+            bad.append(f"after a clean flash: {out.status.text()}; expected last update "
+                       f"{fwu.LAST_NAMES[fresh[0]]}" + ("" if fresh[1] is None else ", route the dock"))
         if self.read(fwu.INFOMEM_ADDR, INFOMEM_SIZE) != saved:
             bad.append("infomem not as saved")
         if self.read(fwu.BOOT_MARKER_ADDR, 4) != struct.pack("<I", fwu.BOOT_MARKER):
