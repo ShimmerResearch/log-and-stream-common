@@ -380,6 +380,16 @@ unit is then left with no fallback; flash the combined image to have both
 slots. A combined image of a build the unit already knows starts the slot the
 unit last ran.
 
+**Program over SWD in one session.** As soon as a valid image is in flash, any
+moment the core runs starts the boot stage, which starts the watchdog (about
+65 s, then the firmware's 10 s); once started it runs until the next reset.
+A sequence done as separate tool calls - erase, then the image, then infomem -
+lets the new image run between them, and the watchdog can then reset the unit
+while a later call holds the core. Do the steps in one `STM32_Programmer_CLI`
+session, or keep the core halted between calls. The debugger launches are not
+affected: a connected debugger freezes the boot stage's watchdog while the core
+is halted, and Debug builds freeze the firmware's.
+
 #### Flashing a docked Shimmer3R over the UART bootloader
 
 A Shimmer3R in a dock can be flashed with no USB-C cable, no ST-Link and no
