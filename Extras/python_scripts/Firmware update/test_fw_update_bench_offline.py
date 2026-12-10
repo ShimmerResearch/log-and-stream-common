@@ -481,6 +481,9 @@ class SuiteShape(unittest.TestCase):
         unattended = {cls.item_name(fn) for cls, fn in self.items() if suite.selected("option1-unattended", cls, fn)}
         self.assertEqual(len(unattended), 24)
         self.assertTrue(all("P" not in fn.how for cls, fn in self.items() if cls.item_name(fn) in unattended))
+        attended = {cls.item_name(fn) for cls, fn in self.items() if suite.selected("option1-attended", cls, fn)}
+        self.assertEqual(len(attended), 13)
+        self.assertEqual(attended | unattended, suite.OPTION1)
 
     def test_without_a_bench_every_case_skips(self):
         suite.BenchCase.bench = None

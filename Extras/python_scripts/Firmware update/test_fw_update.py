@@ -1649,6 +1649,8 @@ def selected(run: str, cls, fn) -> bool:
         return item in OPTION1
     if run == "option1-unattended":
         return item in OPTION1 and "P" not in how
+    if run == "option1-attended":
+        return item in OPTION1 and "P" in how
     if run == "automated":
         return "P" not in how and "V" not in how and not item.startswith("fwu.g4.")
     if run == "attended":
@@ -1752,7 +1754,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="DEV-1667 firmware update bench suite")
     ap.add_argument("--run", default="first-pass",
                     choices=["first-pass", "automated", "attended", "verdicts", "bluetooth", "all",
-                             "option1", "option1-unattended"])
+                             "option1", "option1-unattended", "option1-attended"])
     ap.add_argument("-k", dest="patterns", action="append", default=[], help="keep items containing this")
     ap.add_argument("--list", action="store_true", help="list the cases and exit")
     ap.add_argument("-v", dest="verbose", action="store_true")
