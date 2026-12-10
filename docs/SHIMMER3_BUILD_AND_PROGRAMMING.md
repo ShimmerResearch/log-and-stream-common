@@ -337,6 +337,7 @@ because it also drops field widths, which `%02X` and `%03d` depend on.
 |---|---|
 | SWD | Debugger, from the IDE or `STM32_Programmer_CLI` |
 | USB DFU | Via the STM32 system bootloader |
+| UART bootloader from a dock | The STM32 system bootloader on `PA2`/`PA3`, reset into by the dock's FTDI lines. No working firmware needed (below) |
 | Firmware update from the application | `UART_PROP_ENTER_BOOTLOADER` over the dock protocol, or `TASK_JUMP_TO_BOOT_LOADER` |
 
 `TASK_JUMP_TO_BOOT_LOADER` exists only on Shimmer3R
@@ -378,6 +379,46 @@ the unit goes to ST's bootloader (change the build, or erase the chip;
 unit is then left with no fallback; flash the combined image to have both
 slots. A combined image of a build the unit already knows starts the slot the
 unit last ran.
+
+#### Flashing a docked Shimmer3R over the UART bootloader
+
+A Shimmer3R in a dock can be flashed with no USB-C cable, no ST-Link and no
+working firmware. The dock's FTDI bootloader channel (single dock: FT2232
+channel A; Base6: FT4232 channel C) drives the unit's BOOT0 and NRST lines and
+carries its `PA2`/`PA3` UART. The host resets the unit into ST's ROM bootloader
+and speaks ST's AN3155 USART protocol to it. This is what Consensys does for a
+docked Shimmer3R (`BootSerialPort`, `BootStm32`). Because it is the ROM
+bootloader, it reaches a unit whose image is broken: one left half-written by an
+interrupted update no longer boots, so it cannot be sent to DFU.
+
+| Line | Level | Effect |
+|---|---|---|
+| RTS | False | BOOT0 high: the reset starts ST's bootloader |
+| RTS | True | BOOT0 low: the reset starts the application |
+| DTR | True, then False | NRST pulsed: the unit resets |
+
+- **Board revisions.** These levels are for production boards, whose option
+  bytes hold `nBOOT0 = 0`. The prototypes SR48-6-0, SR48-7-2 and SR47-7-2
+  hold `nBOOT0 = 1` and need RTS inverted.
+- **Serial settings.** 8 data bits, even parity. The bootloader measures the
+  baud rate from the `0x7F` sync byte and answers `0x79`.
+  - 115200 has been checked on the bench, through a single dock and a Base6
+    slot. A 340 KB image takes about 3 minutes. Consensys uses 460800.
+  - The STM32U5A5 reports bootloader protocol 3.1 and product ID `0x481`.
+- **Erasing.** A mass erase loses no settings: a Shimmer3R keeps its
+  configuration and calibration in the external EEPROM, and internal flash
+  holds only code.
+
+The HIL rig does this in `Test/hil/rig/s3r_uart_bsl.py`, the steps being:
+
+1. mass erase;
+2. write in 256-byte blocks, padded to the STM32U5's 16-byte quad-word;
+3. read every block back;
+4. reset through the pins;
+5. confirm the version over the dock UART.
+
+STM32CubeProgrammer can do the same after the entry pulse:
+`-c port=COMn br=115200 P=EVEN noinit=1`.
 
 #### Sometimes the new image doesn't start after a USB DFU write (DEV-1316)
 

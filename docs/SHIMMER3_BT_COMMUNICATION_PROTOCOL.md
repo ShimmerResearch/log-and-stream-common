@@ -1281,7 +1281,7 @@ the only per-command refusals in the protocol:
 | `SET_CALIB_DUMP_COMMAND` 0x98 | The chunk is out of range; a start is at offset 1, is shorter than the 2-byte length header, or declares a dump larger than the calibration RAM or shorter than its 8-byte version header; or a chunk at offset ≥ 2 arrives with no transfer in progress ([§7.6](#76-calibration-dump-and-per-sensor-calibration)) |
 | `RESET_BT_ERROR_COUNTS` 0xB6 | Shimmer3R always; Shimmer3 without an EEPROM |
 | `SET_FEATURE` 0xB7 | Unrecognised feature id |
-| `START_SDBT_COMMAND` 0x70, `START_LOGGING_COMMAND` 0x92 | Only in a build with `LOG_START_REFUSAL_NACK` set, which no release has: no log is running and none can start ([§6.1](#61-the-six-startstop-commands)); nothing starts. Releases ACK it |
+| `START_SDBT_COMMAND` 0x70, `START_LOGGING_COMMAND` 0x92 | Only for a host that opted in with `SET_FEATURE` / `FEATURE_LOG_START_NACK`: no log is running and none can start ([§6.1](#61-the-six-startstop-commands)); nothing starts. A host that has not opted in is ACKed |
 | `SET_SD_SYNC_COMMAND` 0xE0 | Not actually in a running sync session |
 | `ACK_COMMAND_PROCESSED` 0xFF | Received outside a running sync session |
 | `GET_BMP180_CALIBRATION_COEFFICIENTS_COMMAND` 0x59 | Shimmer3R (no such sensor) |
@@ -1479,15 +1479,17 @@ answer with a bare ACK.
 >   docked or on USB), `START_LOGGING_COMMAND` is ACKed and nothing starts, and
 >   `START_SDBT_COMMAND` is ACKed and streams alone. A host cannot take the ACK
 >   as a log.
-> - **A build switch NACKs it instead, and no release has it on.** With
->   `LOG_START_REFUSAL_NACK` set (`log_and_stream_definitions.h`), both are
->   NACKed and nothing starts, not even the stream for `START_SDBT_COMMAND`
->   (`ShimSens_isLogStartRefused`, `Sensing/shimmer_sensing.c`). A start sent
->   while a log is already running is ACKed either way, so `START_SDBT_COMMAND`
->   can add a stream to a log the button started. The switch is off because
->   host APIs without the NACK handling mishandle it: an Android API without it
->   drops the connection on a refused `START_SDBT_COMMAND`, and a C# API without
->   it gets no stream and takes the unit for logging.
+> - **A host can opt in to a NACK instead.** After `SET_FEATURE` with
+>   `FEATURE_LOG_START_NACK` and a non-zero value ([§7.12](#712-control-and-test)),
+>   both are NACKed and nothing starts, not even the stream for
+>   `START_SDBT_COMMAND` (`ShimSens_isLogStartRefused`,
+>   `Sensing/shimmer_sensing.c`). The opt-in lasts for the connection
+>   ([§8.1](#81-what-a-connect-and-a-disconnect-reset)). A start sent while a
+>   log is already running is ACKed either way, so `START_SDBT_COMMAND` can add
+>   a stream to a log the button started. It is opt-in because host APIs without
+>   the NACK handling mishandle it: an Android API without it drops the
+>   connection on a refused `START_SDBT_COMMAND`, and a C# API without it gets
+>   no stream and takes the unit for logging (DEV-1701).
 > - **Otherwise the ACK still does not mean "started".** A stream start that
 >   cannot proceed (not connected for streaming, already streaming) is ACKed and
 >   does nothing. **Confirm with the status bits**: bit 4 for streaming, bit 3
@@ -1622,8 +1624,9 @@ because they carry the time at which they were stamped and must not go out late
 
 **On some Shimmer3 radios a reply could cost one data packet.** With an
 RN4678, the firmware holds data packets back and hands them to the module in
-groups. Over classic a group is two packets at 256 Hz and below and one above
-that; over BLE it is up to `BLE_MTU_SIZE` (157) bytes. A command reply is
+groups. Over classic, at about 683 Hz and below, a group covers at least 20 ms of
+sampling (see [How large a classic group is](#how-large-a-classic-group-is)
+below); over BLE it is up to `BLE_MTU_SIZE` (157) bytes. A command reply is
 handed over at once. This path serves every RN4678 on BLE, and on classic the
 module firmware without 1 Mbps support (v1.00.5, v1.11.0 and v1.13.5). The
 RN42, the RN4678 from v1.22.0 on classic and the Shimmer3R hand each packet
@@ -1652,6 +1655,85 @@ calibration dump for example, can still cost one.
 > for the classic group, and `updateBtWriteFunctionPtr()` for which module takes
 > which path. Read at the revisions listed for it under "Verified against"
 > above.
+
+#### How large a classic group is
+
+At about 683 Hz and below (a divider of 48 ticks or more,
+`RN4678_CLASSIC_GROUP_MAX_RATE_TICKS`), a classic group holds enough packets to
+cover at least 20 ms of sampling: 655 ticks of the 32768 Hz clock,
+`RN4678_CLASSIC_GROUP_MIN_TICKS`. At 256 Hz and below it holds at least two.
+The group stops growing when it, one more packet and a short reply
+(`BT_TX_REPLY_RESERVE`) would no longer fit in the 256-byte transmit ring. A
+packet's length includes its CRC bytes. Faster than that, each packet goes out
+on its own.
+
+| Packets of 12 bytes (LN accel, 2-byte CRC) | 256 Hz | 512 Hz | 683 Hz | 1024 Hz |
+|---|---|---|---|---|
+| Packets per group | 6 | 11 | 14 | 1 |
+| Hand-overs per second | 43 | 47 | 49 | 1024 |
+
+At about 100 Hz and below a group is two packets, and faster than 683 Hz one,
+as before.
+
+**Why the groups are this large.** RN4678 v1.00.5 sends each hand-over as its
+own RFCOMM frame. A PC carries one frame per packet without trouble. An Android
+phone (Android 10, MediaTek radio) carried only about 70 to 100 frames a second
+from one unit, and beyond that the module held RTS, so the firmware dropped
+whatever it could not queue ([§7.12](#712-control-and-test) counts those
+refusals). Firmware up to and including v1.01.014 grouped two packets at 256 Hz
+and below and one above. With those groups, that phone lost:
+
+- about 60 % of a 256 Hz stream;
+- 64 to 65 % of a 512 Hz stream, and 25 to 29 % at 585 Hz;
+- under 0.1 % from 618 Hz to 910 Hz, and 0.3 to 0.7 % at 993 and 1024 Hz.
+
+With the groups above it lost nothing at 256, 512, 585 or 683 Hz, nor at
+607 Hz with CRC off, and 0.3 to 0.6 % at 1024 Hz (0.4 to 0.7 % on v1.01.014
+in the same sessions).
+
+**Where single packets stop costing.** Sent one at a time, packets share a
+v1.00.5 frame only while the UART is quiet for at most about 1.36 ms between
+them: the sampling interval less the packet's own time at 460800 baud, 21.7 µs
+a byte. Above that the loss grows with the quiet time, whatever the packet
+size:
+
+| Divider | Packet | Quiet | Lost on the phone |
+|---|---|---|---|
+| 53 ticks (618 Hz) | 12 bytes | 1.36 ms | 0 % (two runs) |
+| 52 ticks (630 Hz) | 10 bytes (no CRC) | 1.37 ms | 2.5 % |
+| 54 ticks (607 Hz) | 12 bytes | 1.39 ms | 4 to 9 % |
+| 54 ticks (607 Hz) | 10 bytes (no CRC) | 1.43 ms | 28 % |
+| 56 ticks (585 Hz) | 12 bytes | 1.45 ms | 25 to 29 % |
+
+At 47 ticks, the fastest rate still sent a packet at a time, any packet of 6
+bytes or more leaves at most 1.31 ms.
+
+**Why not faster.** Grouping at 1024 Hz too (18 packets, 216 bytes) took
+that phone's loss there to 0.1 to 0.3 %, but cost more on a PC. In interleaved
+one-minute PC streams at 1024 Hz on an otherwise quiet link, the module held
+RTS in 8 of 24 streams with 18-packet groups, against 4 of 24 with single
+packets from this firmware and 0 of 24 on v1.01.014. During one of the module's
+stall episodes, when it holds RTS for 0.1 to 1 s several times a minute
+([§7.12](#712-control-and-test)), all three lost about the same (0.6 %).
+
+At 683 Hz, the fastest grouped rate, the 14-packet (168-byte) groups made no
+difference on a PC. In 16 interleaved one-minute streams per build, the groups
+caused no RTS hold shorter than 256 ms (v1.01.014 had one). The module's long
+holds, 0.4 to 1.8 s, came in 2 streams with groups and 3 without.
+
+From a PC at 256 and 512 Hz the groups made no clear difference: those stall
+episodes cost up to about a thousand samples a minute with or without them.
+RN4678 v1.23 packs hundreds of bytes into each frame by itself; the RN4678 from
+v1.22.0 keeps the packet-at-a-time path described above.
+
+These figures were measured with the host keeping the link out of sniff mode
+(see `DUMMY_COMMAND` in [§7.12](#712-control-and-test)).
+
+> `shimmer3-firmware` `Shimmer_Driver/RN4X/RN4X.c`
+> (`calculateClassicBtTxSampleSetBufferSize()`) and `Shimmer_Driver/RN4X/RN4X.h`
+> (`RN4678_CLASSIC_GROUP_MIN_TICKS`, `RN4678_CLASSIC_GROUP_MAX_RATE_TICKS`).
+> **Not in the pinned `shimmer3-firmware`
+> revision**: see [Still unverified](#still-unverified--not-found-in-code).
 
 A disconnect stops streaming unconditionally, whether or not the host asked
 (`ShimBt_handleBtRfCommStateChange`, `:2608-2609`), and on Shimmer3 records a
@@ -2894,6 +2976,25 @@ lines together and the bit is required for correct clocking.
 > (`Configuration/shimmer_config.c:541-547`), keyed on
 > `ShimBrd_areADS1292RClockLinesTied()`.
 
+**The 2.42 V reference.** On either chip, bit 4 (`VREF_4V`) of `CONFIG2` is
+cleared after the host's bytes are applied, so the reference stays at 2.42 V:
+4.033 V needs a 5 V analog supply, which no Shimmer board has (DEV-1692; the
+configuration document's §5 has the datasheet sections). Firmware before
+DEV-1692 keeps bit 4 as written.
+
+**One correction pass for every route.** From DEV-1692 the handler runs
+`ShimConfig_checkAndCorrectConfig` after the host's bytes are applied, the same
+pass as the SD configuration file, the dock's and `SET_INFOMEM`'s InfoMem
+writes and each setting command, so both `CONFIG2` corrections follow one rule
+(`ShimExgRegs_correctConfig2`, `Configuration/shimmer_exg_regs.h`). A
+`CONFIG2` the pass changed outside the written range is committed on its own.
+Bit 3 is then forced where `ShimBrd_areADS1292RClockLinesTied()` says the clock
+lines are tied: a Shimmer3 with an EXG-unified board of major revision 4 or
+greater, as above, and a Shimmer3R with any EXG-unified board. Firmware before
+DEV-1692 applied the handler's own copy of the rule, keyed on the revision
+alone; the two agree on every ExG board made, since a Shimmer3R's is SR47-7 or
+later ([SHIMMER3_BOARD_REVISIONS.md](SHIMMER3_BOARD_REVISIONS.md)).
+
 > **Caution — earlier firmware does not persist the forced bit.** The main flush
 > writes only the host's requested range (`InfoMem_write(exgConfigOffset +
 > exgStartAddr, …, exgLength)`, `Comms/shimmer_bt_uart.c:1305-1306`), so current
@@ -3119,6 +3220,7 @@ Send `[0xA4][0x00]` to stop. A disconnect also stops it
 | `1` | `FEATURE_RN4678_ERROR_LEDS` | Shimmer3 only | Enables/disables the RN4678 error LEDs per `value`; silently ignored if the fitted module is not an RN4678 |
 | `2` | `FEATURE_REBOOT_ON_DISCONNECT` | both | Arms (`value` non-zero) or disarms a one-shot soft reboot that fires when the host disconnects |
 | `3` | `FEATURE_EVENT_STREAM` | both | Starts (`value` non-zero) or stops sending event channel records to this host ([§7.15](#715-event-channel)). Firmware without the event channel NACKs it |
+| `4` | `FEATURE_LOG_START_NACK` | both | With `value` non-zero, a `START_LOGGING_COMMAND` or `START_SDBT_COMMAND` that cannot start a log is NACKed and starts nothing; with zero, or never set, it is ACKed ([§6.1](#61-the-six-startstop-commands)). For this connection only. Firmware without it NACKs it |
 
 > `Comms/shimmer_bt_uart.c:1587-1624`; the enum at
 > `Comms/shimmer_bt_uart.h:288-298`. On Shimmer3R, `feature = 1` reaches the
@@ -3221,6 +3323,40 @@ Its purpose is to give a host a byte that is guaranteed to be swallowed without
 side effects — useful for flushing a transport's write buffer or for padding.
 Use `TEST_CONNECTION_COMMAND` ([§7.3](#73-device-status)) when you want an
 answer.
+
+Earlier firmware ran 0xB5 through the command path and ACKed it, as it did any
+other command: Shimmer3 LogAndStream before v1.00.013 and Shimmer3R before
+v1.00.046. Sent there while streaming, it produces a bare ACK, which a host can
+take for the reply to a command of its own.
+
+**Keeping an Android classic link out of sniff mode.** Android puts a classic
+link into sniff mode, at an interval of about 0.5 s, once the phone has written
+nothing to it for 5 s. Data arriving from the unit does not count. An RN4678
+accepts sniff, holds the unit's data for 0.1 to 0.9 s each time, and the unit
+drops samples meanwhile ([§7.12](#712-control-and-test) counts them as refused
+while the radio held RTS). A host streaming over classic on Android should
+write to the link more often than that:
+
+- **0xB5** where the firmware swallows it silently;
+- on earlier firmware, a command whose reply cannot be taken for an ACK, such
+  as `GET_STATUS_COMMAND`. While streaming, its reply arrives as an in-stream
+  response.
+
+Two radios refuse sniff themselves and need no keep-alive:
+
+- the RN42;
+- a Shimmer3R whose IF820 module honours `SBTP` F=1
+  ([§2.1](#21-classic-bluetooth-spp)). Infineon's test build 251 does, and the
+  next public release is expected to.
+
+The RN4678's own sniff setting is not a way round it. `SW,<H16>` (Microchip's
+RN4678 command reference, DS50002506: §2.3.24 in revision B, §2.3.26 in
+revision C) only lets the module put itself into sniff. Its default, 0000
+("Disable Sniff mode"), is what the firmware leaves set, and RN4678 v1.00.5 and
+v1.23 both accepted Android's sniff request at that setting.
+
+A Windows PC with an Intel AX201 controller was not seen to put a streaming
+link into sniff mode.
 
 ⚠️ **No Java constant exists for 0xB5** (`FW_ONLY`, [§4.1](#41-core)).
 
@@ -3751,6 +3887,7 @@ re-establish them every time the link comes up.
 | — | SD file transfer | Dropped silently (`:2614`) |
 | — | Transmit ring | Cleared (`:2616`) |
 | Event stream opt-in | Event stream opt-in | Off, and its queue dropped (`ShimEvt_setBtStream(0)`; [§7.15](#715-event-channel)). Reset on connect too, so a link the firmware never saw drop does not carry it over |
+| Log-start NACK opt-in | Log-start NACK opt-in | Off (`ShimBt_setLogStartNack(0)`; [§6.1](#61-the-six-startstop-commands)). Reset on connect too, for the same reason: a host that has not opted in must never get the NACK |
 
 The two columns are the two branches of `ShimBt_handleBtRfCommStateChange`
 (`Comms/shimmer_bt_uart.c:2547-2653`), which each platform calls when its
@@ -3782,6 +3919,7 @@ connect
   +-- GET_DEVICE_VERSION_COMMAND      0x3F   generation: fixes inquiry + channel vocabulary
   +-- GET_FW_VERSION_COMMAND          0x2E   feature gates (Appendix A)
   +-- SET_CRC_COMMAND mode 1 or 2     0x8B   optional, and only after the version is known
+  +-- SET_FEATURE 4, 1                0xB7   optional: NACK a refused log start (§6.1)
   |
   +-- GET_INFOMEM_COMMAND × 3         0x8E   offsets 0, 128, 256 - the whole configuration
   +-- GET_CALIB_DUMP_COMMAND × n      0x9A   from offset 0; length comes from the first 2 bytes
@@ -3892,9 +4030,10 @@ reach its SD card while docked. Shimmer3R can, so the read proceeds there.
   commands but sends no replies ([§2.1](#21-classic-bluetooth-spp)). It
   happens up to v1.01.011, mostly while the device is logging. Before
   repeating a command that changes state, such as `START_LOGGING_COMMAND` or
-  `STOP_LOGGING_COMMAND`, reconnect and read `GET_STATUS_COMMAND`. A build with
-  `LOG_START_REFUSAL_NACK` set, which no release has, NACKs a repeated start
-  that has already run.
+  `STOP_LOGGING_COMMAND`, reconnect and read `GET_STATUS_COMMAND`. Opting in
+  with `FEATURE_LOG_START_NACK` doesn't flag a repeat: a start that ran left a
+  log running, and a start sent while a log runs is ACKed
+  ([§6.1](#61-the-six-startstop-commands)).
 - **Correlate replies by response opcode, not by counting ACKs.** Unsolicited
   status pushes carry a leading `0xFF` by default
   ([§5.4](#54-in-stream-responses)), and 0x5D on unsupported hardware emits a
@@ -4098,6 +4237,7 @@ exist nowhere else, which are exactly the ones added after the extraction.
 | Calibration | GET_PRESSURE_CALIBRATION_COEFFICIENTS_COMMAND (sensor-agnostic pressure coefficients) | — | `GET_PRESSURE_CALIBRATION_COEFFICIENTS_COMMAND` | Shimmer3: `LogAndStream_Shimmer3_BLE_v0.16.006`, `LogAndStream_Shimmer3_v1.00.003` (introducing commit a5151db, 2024-07-08)<br>Shimmer3R: ≤ `LogAndStream_Shimmer3R_v0.00.002` (introducing commit 707d1387, 2024-07-01) |
 | Calibration | alternative accel / alternative mag calibration commands | — | `SET_ALT_ACCEL_CALIBRATION_COMMAND` | Shimmer3: `LogAndStream_Shimmer3_BLE_v0.16.013`, `LogAndStream_Shimmer3_v1.00.003` (introducing commit 6459f66, 2024-12-12)<br>Shimmer3R: `LogAndStream_Shimmer3R_v1.00.005` (introducing commit 15947690, 2024-11-28) |
 | SD transfer | SD file transfer over Bluetooth (Shimmer3R) | — | `SD_FILE_READ_COMMAND` | shared module: `LogAndStream_Shimmer3R_v1.01.009` (introducing commit 71d283f, 2026-08-18) |
+| Commands | `FEATURE_LOG_START_NACK` (opt-in NACK for a refused log start) | — | `FEATURE_LOG_START_NACK` | shared module: _not yet released_ (DEV-1701). Older firmware with `SET_FEATURE` NACKs feature 4 |
 | Event channel | `FEATURE_EVENT_STREAM`, `GET_EVENT_CHANNEL_STATUS_COMMAND` and the event record frame | — | `GET_EVENT_CHANNEL_STATUS_COMMAND` | shared module: `LogAndStream_Shimmer3R_v1.01.026` (introducing commit 692bbab, 2026-10-30)<br>Shimmer3: _not yet released_ |
 | Audio | `GET_AUDIO_STATUS_COMMAND` and configuration byte 233 bits 0-3 (audio recording) | _no Java predicate_; web SDK `shimmer3RRecordsAudio`<br>LogAndStream 1.1.26 (Shimmer3R); a build reporting 1.1.25 is asked with `GET_AUDIO_STATUS_COMMAND` | `GET_AUDIO_STATUS_COMMAND` | shared module: `LogAndStream_Shimmer3R_v1.01.026` (introducing commit e3cedf1, 2026-11-02) |
 | Audio | the `SOUND_LEVEL` channel (0x38), configuration byte 233 bit 4 | _no version gate_: write bit 4 and read it back ([SHIMMER3R_AUDIO.md](SHIMMER3R_AUDIO.md) §8) | `AUDIO_SOUND_LEVEL` | shared module: `LogAndStream_Shimmer3R_v1.01.026` (introducing commit f49ccc8, 2026-11-11) |
@@ -4178,9 +4318,11 @@ genuinely usable commands a Java-based host has to send as raw bytes:
 
 ## Still unverified / not found in code
 
-Everything above is derived from source, with two exceptions, both listed below:
+Everything above is derived from source, with three exceptions, all listed below:
 the Shimmer3R 300-byte transmit hand-off in [§2.2](#22-ble), which is
-bench-measured and listed first; and the `SET_FEATURE` warning not to arm
+bench-measured and listed first; the Shimmer3 classic group figures and the
+Android sniff behaviour ([§6.3](#63-interleaving), `DUMMY_COMMAND` in
+[§7.12](#712-control-and-test)), which are bench-measured; and the `SET_FEATURE` warning not to arm
 reboot-on-disconnect for a Bluetooth module update
 ([§7.12](#712-control-and-test)), which rests on a bench reproduction and
 describes Shimmer3R handling read at a revision later than the pin (listed
@@ -4204,6 +4346,17 @@ them.
   it. **To do:** once the changes are on
   `shimmer3r-firmware`'s main branch, move the **Verified against** pin to that
   commit, add line ranges to the §2.1 citations, and remove this entry.
+- **The Shimmer3 classic group size ([§6.3](#63-interleaving)) is not yet in a
+  pinned revision, and its figures and the Android sniff behaviour
+  (`DUMMY_COMMAND`, [§7.12](#712-control-and-test)) are bench measurements.**
+  The group rule (`calculateClassicBtTxSampleSetBufferSize()`,
+  `RN4678_CLASSIC_GROUP_MIN_TICKS`, `RN4678_CLASSIC_GROUP_MAX_RATE_TICKS`) is a
+  `shimmer3-firmware` change that was in review when written. The frame rates, losses and sniff intervals come from one
+  phone (Android 10, MediaTek radio) and one Windows 11 PC (Intel AX201), with
+  RN4678 v1.00.5 and v1.23 units. Other phones may carry more or fewer frames a
+  second. **To do:** once the change is on `shimmer3-firmware`'s main branch,
+  move the **Verified against** pin and remove the group-size part of this
+  entry.
 - **The Shimmer3R 300-byte transmit hand-off is a measured module limit.**
   Source only records the chosen value. It was measured on IF820 module
   firmware v1.4.18.18 in October 2026, sweeping the `SPP_SEND` payload from 255

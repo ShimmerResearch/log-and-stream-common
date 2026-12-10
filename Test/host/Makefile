@@ -66,7 +66,7 @@ STANDALONE_SUITES := test_swcrc test_packet_ring test_util test_sd_pressure_id \
                      test_leds_phase test_sd_card_id test_autostop test_cat24c16 \
                      test_event_record test_button_gesture test_button_log_mode \
                      test_audio_mode test_audio_file test_audio_level test_fwu \
-                     test_fwu_session test_bt_stale_str
+                     test_fwu_session test_bt_stale_str test_exg_regs
 
 # Suites built once per SD write-buffer count. That count is a compile-time
 # constant because the buffers are a fixed array, so covering more than one
@@ -129,6 +129,7 @@ SRC_test_leds        := test_leds.c $(REPO)/LEDs/shimmer_leds.c \
 # its own ShimLeds_* stand-ins. Per-suite defines go in DEFS_<suite>.
 DEFS_test_leds       := -DHOST_TEST_LINKS_LEDS
 SRC_test_autostop    := test_autostop.c $(REPO)/Sensing/shimmer_autostop.c
+SRC_test_exg_regs   := test_exg_regs.c
 SRC_test_audio_mode := test_audio_mode.c \
                         $(REPO)/Configuration/shimmer_audio_mode.c
 SRC_test_audio_file := test_audio_file.c \
@@ -188,6 +189,7 @@ INC_test_button_gesture := -I . -I $(REPO)
 INC_test_button_log_mode := -I . -I $(REPO)
 INC_test_autostop    := -I . -I $(REPO)
 INC_test_audio_mode := -I . -I $(REPO)
+INC_test_exg_regs   := -I . -I $(REPO)
 INC_test_audio_file := -I . -I $(REPO)
 INC_test_audio_level := -I . -I $(REPO)
 INC_test_cat24c16    := -I . -I $(REPO)
@@ -326,6 +328,8 @@ test: build
 	  failed="$$failed test_hil_s3_long_log.py"; fi; \
 	if ! $(PYTHON) $(REPO)/Test/hil/test_hil_s3_slots.py; then \
 	  failed="$$failed test_hil_s3_slots.py"; fi; \
+	if ! $(PYTHON) $(REPO)/Test/hil/test_hil_s3r_uart_bsl.py; then \
+	  failed="$$failed test_hil_s3r_uart_bsl.py"; fi; \
 	if ! $(PYTHON) $(REPO)/Test/hil/test_rig_offline.py; then \
 	  failed="$$failed test_rig_offline.py"; fi; \
 	if ! $(PYTHON) $(REPO)/Test/hil/test_hil_bench_lock.py; then \

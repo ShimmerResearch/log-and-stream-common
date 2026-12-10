@@ -30,15 +30,6 @@
 #error "TEST_LOG_WITH_USB is Shimmer3R-only"
 #endif
 
-/* 1: a host's START_LOGGING_COMMAND or START_SDBT_COMMAND that cannot start a
- * log (ShimSens_isLogStartRefused) is NACKed and starts nothing (DEV-1431).
- * 0: it is ACKed, START_LOGGING then does nothing and START_SDBT streams
- * alone, as before DEV-1431. Off until the host APIs that read the NACK have
- * shipped: older Android and C# APIs mishandle it. */
-#ifndef LOG_START_REFUSAL_NACK
-#define LOG_START_REFUSAL_NACK 0
-#endif
-
 #define IS_SUPPORTED_SINGLE_TOUCH 0
 /* 1: the LED blink phase follows the real-world clock (on an SD-sync node, the
  * centre's clock), so sensors flash in step. 0: free-running blink timer. */
