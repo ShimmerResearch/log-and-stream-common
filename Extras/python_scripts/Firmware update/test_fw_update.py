@@ -70,6 +70,7 @@ USB_REGRESSION = {"fwu.g3.capability", "fwu.g3.update_both_ways", "fwu.g3.refusa
 # Bluetooth commands outside the update (BT_COMMUNICATION_PROTOCOL)
 GET_FW_VERSION, FW_VERSION_RESPONSE = 0x2E, 0x2F
 START_LOGGING, STOP_LOGGING = 0x92, 0x93
+START_STREAMING, STOP_STREAMING = 0x07, 0x20
 SD_SYNC_BYTE, SD_SYNC_BIT = 217, 0x04       # infomem: syncEnable (SHIMMER3_CONFIGURATION_INFOMEM.md)
 DOCK_INFOMEM, DOCK_VER, DOCK_TEST = 0x06, 0x03, 0x0B   # dock properties / component (SHIMMER3_DOCK_PROTOCOL.md)
 
@@ -927,6 +928,44 @@ class G3UsbUpdate(BenchCase):
         b.prompt("Unplug USB-C, put the SD card back, then plug USB-C back in.")
         self.assertTrue(b.wait_usb(True))
         b.wait_settled()
+
+    @case("fwu.g3.no_sd_stream", how="P", needs=("classic",))
+    def test_no_sd_stream(self):
+        """No SD card, USB-C in, a Bluetooth stream started and stopped: the USB CDC port comes back (DEV-1650)."""
+        # Starting a stream with USB-C in tears USB down (ShimSens_startSensing); stopping it
+        # brings it back in LogAndStream_restoreOwnerComms(), with or without an SD card since
+        # DEV-1650 (option 1 at fw dd6fbed1). No host test reaches that code. Needs working
+        # Bluetooth: run on a unit whose radio works.
+        import serial
+        b = self.bench
+        b.prompt("Unplug USB-C, take the SD card out, then plug USB-C back in.")
+        try:
+            self.assertTrue(b.wait_usb(True), "no CDC port without the SD card")
+            b.wait_settled()
+            bt = serial.Serial(b.cfg.bt_classic_port, 1000000, timeout=2.0)
+            try:
+                bt.reset_input_buffer()
+                bt.write(bytes([START_STREAMING]))
+                self.assertEqual(bt.read(1), bytes([fwu.BT_ACK]), "the stream did not start")
+                gone = b.wait_usb(False, 10.0)
+                b.ev.log("note", text=f"CDC port {'went away' if gone else 'stayed'} while streaming")
+                time.sleep(5.0)
+                bt.write(bytes([STOP_STREAMING]))
+                time.sleep(1.0)
+                bt.reset_input_buffer()
+                time.sleep(1.0)
+                self.assertEqual(bt.in_waiting, 0, "data still arriving: the stream did not stop")
+            finally:
+                bt.close()
+            t_stop = time.monotonic()
+            self.assertTrue(b.wait_usb(True, 30.0), "the USB CDC port did not come back after the stream stopped")
+            out = b.wait_settled()
+            b.say(f"CDC port back {time.monotonic() - t_stop:.1f} s after the stop; {out.status.text()}")
+            self.assertTrue(out.confirmed, out.status.text())
+        finally:
+            b.prompt("Unplug USB-C, put the SD card back, then plug USB-C back in.")
+            b.wait_usb(True)
+            b.wait_settled()
 
     @case("fwu.g3.dock_and_usb", how="P", needs=("dock",))
     def test_dock_and_usb(self):

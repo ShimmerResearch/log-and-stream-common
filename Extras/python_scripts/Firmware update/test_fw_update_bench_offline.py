@@ -449,7 +449,7 @@ class SuiteShape(unittest.TestCase):
         names = [fn.item for cls, fn in self.items() if cls is not suite.G4BluetoothBle]
         self.assertEqual(len(names), len(set(names)), "an item twice")
         per = {g: sum(1 for n in names if n.startswith(f"fwu.{g}.")) for g in ("g1", "g3", "g4", "g5")}
-        self.assertEqual(per, {"g1": 19, "g3": 14, "g4": 24, "g5": 8})
+        self.assertEqual(per, {"g1": 19, "g3": 15, "g4": 24, "g5": 8})
         ble = [fn.item for cls, fn in self.items() if cls is suite.G4BluetoothBle]
         self.assertEqual(sorted(ble), sorted(n for n in names if n.startswith("fwu.g4.")))
 
@@ -468,7 +468,7 @@ class SuiteShape(unittest.TestCase):
         self.assertEqual(run("verdicts"), {"fwu.g1.vos", "fwu.g1.torn_record"})
         self.assertFalse(run("automated") & run("attended"))
         self.assertTrue(all(i.startswith(("fwu.g1.", "fwu.g3.", "fwu.g5.")) for i in run("automated") | run("attended")))
-        self.assertEqual(len(run("all")), 65 + 24)
+        self.assertEqual(len(run("all")), 66 + 24)
 
     def test_without_a_bench_every_case_skips(self):
         suite.BenchCase.bench = None
@@ -485,7 +485,7 @@ class SuiteShape(unittest.TestCase):
     def test_list(self):
         text = suite.list_cases()
         self.assertIn("fwu.g4.padding@ble", text)
-        self.assertEqual(len(text.splitlines()), 1 + 65 + 24)
+        self.assertEqual(len(text.splitlines()), 1 + 66 + 24)
 
 
 if __name__ == "__main__":
