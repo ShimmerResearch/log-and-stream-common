@@ -156,6 +156,10 @@ current. An entry is written once between erases.
 The route changes only when an update succeeds. A failed trial, a refused or
 abandoned download, or a tool flash that leaves no valid image changes it not.
 
+A migration from a release without the boot stage reads as the dock (4), even
+when it went through ST's DFU: the old firmware enters ST's bootloader itself,
+so no marker is left. Every later update reports its real route.
+
 ### 4.3 What the records say a slot holds
 
 Replayed in order, the records say for each slot: nothing known, a download in
@@ -360,6 +364,9 @@ by this layout.
   block that completes it arrives, about 1 KB in, and answers 16 to the build
   for the running slot; End checks it again. A refused image ends the session
   and is rejected, so it is never started.
+- **A repeated block that differs** from what was written at that offset is
+  refused with 10, and the session stays open at the same offset: nothing is
+  written, and End's CRC check would stop a mixed image anyway.
 - **Battery:** start and end are refused below **40 %** charge, unless the unit
   is on USB power or docked. The percentage uses the same curve as the Java
   driver (`ShimmerBattStatusDetails.battPercentageToBattVoltage`): 40 % is
