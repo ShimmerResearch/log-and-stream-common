@@ -470,6 +470,18 @@ class SuiteShape(unittest.TestCase):
         self.assertTrue(all(i.startswith(("fwu.g1.", "fwu.g3.", "fwu.g5.")) for i in run("automated") | run("attended")))
         self.assertEqual(len(run("all")), 66 + 24)
 
+    def test_option1_run_is_the_agreed_37(self):
+        names = {fn.item for _cls, fn in self.items()}
+        self.assertEqual(len(suite.OPTION1), 37)
+        self.assertLessEqual(suite.OPTION1, names, "an OPTION1 item that is not a case")
+        per = {g: sum(1 for n in suite.OPTION1 if n.startswith(f"fwu.{g}.")) for g in ("g1", "g3", "g4", "g5")}
+        self.assertEqual(per, {"g1": 17, "g3": 13, "g4": 0, "g5": 7})
+        sel = {cls.item_name(fn) for cls, fn in self.items() if suite.selected("option1", cls, fn)}
+        self.assertEqual(sel, suite.OPTION1)
+        unattended = {cls.item_name(fn) for cls, fn in self.items() if suite.selected("option1-unattended", cls, fn)}
+        self.assertEqual(len(unattended), 24)
+        self.assertTrue(all("P" not in fn.how for cls, fn in self.items() if cls.item_name(fn) in unattended))
+
     def test_without_a_bench_every_case_skips(self):
         suite.BenchCase.bench = None
         s = suite.build_suite("all", [])

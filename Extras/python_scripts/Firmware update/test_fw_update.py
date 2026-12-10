@@ -66,6 +66,24 @@ FIRST_PASS = {"fwu.g1.migrate", "fwu.g3.capability", "fwu.g3.update_both_ways", 
               "fwu.g5.cmd_0x09", "fwu.g1.outside_flash"}
 USB_REGRESSION = {"fwu.g3.capability", "fwu.g3.update_both_ways", "fwu.g3.refusals",
                   "fwu.g3.bad_images", "fwu.g3.resume"}
+# The cases that verify option 1's own code (boot stage, A/B slots, USB update, recovery):
+# 37, agreed with the user on 10 Dec 2026 as the only ones to run until option 1 is
+# settled. Left out: Bluetooth OTA (G4, parked), and what does not test option 1's code
+# (start-up time, factory test, timings, DEV-1316, option 2's busy backup).
+OPTION1 = {
+    # G1 boot stage and A/B slots (17)
+    "fwu.g1.trial_ok", "fwu.g1.rollback_hang", "fwu.g1.rollback_reset", "fwu.g1.trial_reset_once",
+    "fwu.g1.trial_reset_twice", "fwu.g1.outside_flash", "fwu.g1.compaction", "fwu.g1.migrate",
+    "fwu.g1.cut_download", "fwu.g1.cut_after_end", "fwu.g1.cut_switch", "fwu.g1.cut_trial",
+    "fwu.g1.torn_record", "fwu.g1.vos", "fwu.g1.wdg_hang", "fwu.g1.wdg_debug", "fwu.g1.wdg_idle",
+    # G3 USB update (13)
+    "fwu.g3.capability", "fwu.g3.update_both_ways", "fwu.g3.same_version", "fwu.g3.refusals",
+    "fwu.g3.bad_images", "fwu.g3.resume", "fwu.g3.repeat_block", "fwu.g3.abort_timeout", "fwu.g3.on_trial",
+    "fwu.g3.logging", "fwu.g3.no_sd", "fwu.g3.dock_and_usb", "fwu.g3.no_sd_stream",
+    # G5 recovery (7)
+    "fwu.g5.cmd_0x09", "fwu.g5.no_image", "fwu.g5.button", "fwu.g5.battery_no_dfu", "fwu.g5.boot_loop",
+    "fwu.g5.consensys", "fwu.g5.dock_regression",
+}
 
 # Bluetooth commands outside the update (BT_COMMUNICATION_PROTOCOL)
 GET_FW_VERSION, FW_VERSION_RESPONSE = 0x2E, 0x2F
@@ -1627,6 +1645,10 @@ def selected(run: str, cls, fn) -> bool:
         return True
     if run == "first-pass":
         return item in FIRST_PASS
+    if run == "option1":
+        return item in OPTION1
+    if run == "option1-unattended":
+        return item in OPTION1 and "P" not in how
     if run == "automated":
         return "P" not in how and "V" not in how and not item.startswith("fwu.g4.")
     if run == "attended":
@@ -1729,7 +1751,8 @@ def main(argv=None) -> int:
     port = argv.pop(0) if argv and not argv[0].startswith("-") else None
     ap = argparse.ArgumentParser(description="DEV-1667 firmware update bench suite")
     ap.add_argument("--run", default="first-pass",
-                    choices=["first-pass", "automated", "attended", "verdicts", "bluetooth", "all"])
+                    choices=["first-pass", "automated", "attended", "verdicts", "bluetooth", "all",
+                             "option1", "option1-unattended"])
     ap.add_argument("-k", dest="patterns", action="append", default=[], help="keep items containing this")
     ap.add_argument("--list", action="store_true", help="list the cases and exit")
     ap.add_argument("-v", dest="verbose", action="store_true")
