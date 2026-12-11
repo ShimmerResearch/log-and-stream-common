@@ -662,6 +662,7 @@ class BenchConfig:
     dock_port: str | None = None          # the dock's COM port (dock cases)
     attended: bool = False                # an operator is present: run the P cases
     battery: str = "removable"            # none (USB-C out cuts the power) | wired | removable
+    answer_file: str | None = None        # prompts also take their answer from this file
     test_builds: dict = field(default_factory=dict)   # hang_after_start, never_confirms, crash_loop -> hex
     timeouts: dict = field(default_factory=dict)      # overrides of Bench.TIMEOUTS
 
@@ -838,10 +839,42 @@ class Bench:
         if self.ev:
             self.ev.log("prompt", text=text)
         print("\n" + "=" * 72 + f"\nOPERATOR [{_dt.datetime.now():%H:%M:%S}]: {text}\n" + "=" * 72, flush=True)
-        answer = input(f"  ({ask}) > ").strip()
+        answer = self._answer(ask).strip()
         if self.ev:
             self.ev.log("prompt_done", text=text, answer=answer)
         return answer
+
+    def _answer(self, ask: str) -> str:
+        """The operator's answer: a line typed here, or, with answer_file set, the text of
+        that file (written by whoever relays the operator, e.g. from a chat). A stale file
+        from an earlier prompt is removed first."""
+        if not self.cfg.answer_file:
+            return input(f"  ({ask}) > ")
+        path = Path(self.cfg.answer_file)
+        path.unlink(missing_ok=True)
+        print(f"  ({ask}; or write the answer to {path}) > ", end="", flush=True)
+        try:
+            import msvcrt
+        except ImportError:
+            msvcrt = None
+        typed = ""
+        while True:
+            if path.exists():
+                time.sleep(0.2)              # let the writer finish
+                text = path.read_text(encoding="utf-8-sig").strip()
+                path.unlink(missing_ok=True)
+                print(f"{text}  [from {path.name}]", flush=True)
+                return text
+            while msvcrt is not None and msvcrt.kbhit():
+                ch = msvcrt.getwch()
+                if ch in "\r\n":
+                    print(flush=True)
+                    return typed
+                if ch == "\x03":
+                    raise KeyboardInterrupt
+                typed = typed[:-1] if ch == "\b" else typed + ch
+                print(ch if ch != "\b" else "\b \b", end="", flush=True)
+            time.sleep(0.1)
 
     @property
     def cut_words(self) -> str:

@@ -16,6 +16,7 @@ What is checked here, without a unit:
     case skips rather than fails.
 """
 
+import contextlib
 import io
 import json
 import struct
@@ -444,6 +445,18 @@ class BenchFile(unittest.TestCase):
             b = fb.Bench(fb.BenchConfig(battery=kind), quiet=True)
             self.assertEqual((b.has("battery"), b.has("power_cut"), b.cut_words), (battery, cut, words), kind)
         self.assertEqual(fb.BenchConfig().battery, "removable")
+
+    def test_prompt_answer_file(self):
+        """A stale answer is removed; the answer written after the prompt is returned."""
+        import threading
+        with tempfile.TemporaryDirectory() as td:
+            ans = Path(td) / "answer.txt"
+            ans.write_text("stale", encoding="utf-8")
+            b = fb.Bench(fb.BenchConfig(attended=True, answer_file=str(ans)), quiet=True)
+            threading.Timer(0.4, lambda: ans.write_text("y\n", encoding="utf-8")).start()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(b.ask_yes("drive empty?"))
+            self.assertFalse(ans.exists())
 
     def test_prompt_refused_unattended(self):
         with self.assertRaises(RuntimeError):
