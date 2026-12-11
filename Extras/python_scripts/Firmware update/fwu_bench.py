@@ -1133,6 +1133,7 @@ class Bench:
         raw = self.read(HANDOFF_ADDR, HANDOFF_SIZE)
         armed = struct.unpack_from("<8I", raw)
         ok = armed[1] == 0 and armed[5] == 0 and armed[7] == HANDOFF_ARMED
+        self._armed_raw = raw.hex()
         text = f"hand-off armed before the Go: {raw.hex()} ({'ok' if ok else 'NOT as written'})"
         self.say(text)
         if self.ev:
@@ -1143,10 +1144,16 @@ class Bench:
         """Read an armed hand-off block (RTC APB clock on) and say who ran after the Go."""
         raw, h = self.handoff_clocked()
         w = struct.unpack_from("<8I", bytes.fromhex(raw))
+        armed = getattr(self, "_armed_raw", None)
         if w[7] != HANDOFF_ARMED:
             who = "the backup registers were cleared (word 7 no longer armed)"
+        elif armed is not None and raw == armed:
+            who = "the boot stage did NOT run after the Go (the block is exactly as armed)"
         elif w[1] == 0 and w[5] != ENTERED_ST_BOOTLOADER:
-            who = "the boot stage did NOT run after the Go (cause 0, no marker)"
+            # a boot stage without the reset-first runs after the Go with no reset flag set,
+            # so it writes cause 0; the start count or the check word still changes
+            who = ("the boot stage ran after the Go without a reset first (cause 0) and started "
+                   f"a slot (failedStarts {w[3]})")
         elif w[1] != 0 and w[5] == ENTERED_ST_BOOTLOADER:
             who = "the boot stage ran after the Go and entered ST's bootloader again"
         elif w[1] != 0:
