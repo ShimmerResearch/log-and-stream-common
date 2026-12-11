@@ -1085,7 +1085,7 @@ class G3UsbUpdate(BenchCase):
         """Dock UART and USB together (a build with DEV-1650): update commands only on USB."""
         b = self.bench
         b.prompt("Put the unit in its dock (dock USB to the PC) AND keep the USB-C cable plugged into the unit.")
-        with fwu.DockSerial(b.cfg.dock_port) as d:
+        with fwu.DockSerial(b.cfg.dock_port, dock=True) as d:
             self.assertIsNone(fwu.FwuLink(d).capability(), "the dock UART answered the update capability")
             r = d.request(fwu.CMD_GET, 0x01, DOCK_VER)
             self.assertEqual(r.code, fwu.CMD_RSP, "the dock did not answer as before")
