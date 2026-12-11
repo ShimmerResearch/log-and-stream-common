@@ -281,6 +281,15 @@ jumped to, by ST's bootloader leaving through Go or DFU leave, and it resets
 the chip first. Checked on a unit on 11 December 2026: after a Go, the reset is
 taken and the boot stage then starts from it as from any reset.
 
+The test can miss one case: ST's bootloader entered by a pin reset (the dock,
+with BOOT0 high) and left by Go, if the pin-reset flag is still set and the
+clock is back on MSIS. The boot stage then carries on without the reset, as it
+did before this test, which also starts the firmware (checked on the bench with
+an earlier build). The dock route does not leave by Go: it ends with a reset
+through the pins. `SCB->VTOR` is not tested as well, on purpose: a reset taken
+while the dock still holds BOOT0 high would send the unit back into ST's
+bootloader.
+
 ## 6. The boot stage and the images
 
 The boot stage's source is in the firmware repository, in
@@ -443,7 +452,12 @@ by this layout.
    `0x08200000` (slot B) when slot A runs, or from `0x08008000` (slot A) when
    slot B runs, up to the image length in that build's header (at `+0x400`,
    offset 12). The header's CRC (offset 16) goes in start.
-3. Send start.
+3. Send start. If it answers 11 (flash error), a record would not write: the
+   unit has asked its boot stage to compact the records at the next reset
+   (section 4.4), and nothing on USB resets it. Ask the user to switch the
+   unit off and on, wait until it answers capability again, and send start
+   again. A second 11 means the record pages need clearing: a flash through
+   the dock (it mass-erases) or through ST's bootloader with a mass erase.
 4. Send the blocks, each at the offset the last reply gave. After a dropped
    link, read status and carry on from its offset.
 5. Send end. The unit resets about 2 s later.
