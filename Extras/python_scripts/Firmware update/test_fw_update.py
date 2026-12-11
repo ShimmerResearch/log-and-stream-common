@@ -286,14 +286,27 @@ class BenchCase(unittest.TestCase):
                    f"after ST's Go the boot stage did not reset first: {h.text()}")
 
     def assert_back_after_dfu(self, tag: str) -> None:
-        """Back on USB after ST's DFU left by Go; if not, capture where the unit is first."""
+        """Back on USB after ST's DFU left by Go. If not: capture where the unit is first. With
+        no USB presence at all (no CDC, no DFU) that is DEV-1316's lost jump (ST's ROM, before
+        the boot stage runs): counted as DEV-1316, recovered by an ST-Link reset, and the case
+        carries on. Any other way of not coming back fails the case."""
         b = self.bench
-        if not b.wait_usb(True):
-            b.capture_stuck(f"not_back_{tag}")
-            verdict = b.handoff_verdict()
-            self.fail(f"{tag}: not back on USB after the DFU flash; {verdict} "
+        if b.wait_usb(True):
+            b.handoff_verdict()
+            return
+        b.capture_stuck(f"not_back_{tag}")
+        verdict = b.handoff_verdict()
+        if b.dfu_present():
+            self.fail(f"{tag}: not back on USB after the DFU flash, ST's DFU still listed; {verdict} "
                       f"(see capture_not_back_{tag}.txt)")
-        b.handoff_verdict()
+        event = {"case": tag, "form": "no USB presence after Go", "verdict": verdict, "t": time.time()}
+        b.say(f"DEV-1316 (no USB presence after Go) in {tag}: ST-Link reset")
+        b.hard_reset()
+        event["recovered"] = b.wait_usb(True)
+        b.dev1316.append(event)
+        b.ev.log("dev1316", **event)
+        self.assertTrue(event["recovered"], f"{tag}: not back on USB after the DFU flash, nor after an "
+                                            f"ST-Link reset; {verdict}")
 
     def pin_reset_settled(self) -> None:
         """An ST-Link reset and a settled unit, so the hand-off reset cause reads 'pin'

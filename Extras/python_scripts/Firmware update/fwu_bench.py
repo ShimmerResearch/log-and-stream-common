@@ -465,6 +465,7 @@ RCC_AHB3ENR_ADDR = 0x46020C94   # PWREN bit 2
 RCC_APB3ENR_ADDR = 0x46020CA8   # RTCAPBEN bit 21 (TAMP backup registers readable)
 PWR_DBPR_ADDR = 0x46020828      # DBP bit 0 (backup domain writable)
 HANDOFF_ARMED = 0xA5A5A5A5      # word 7 of the hand-off block, set by the suite before a DFU Go
+OTG_BASE = 0x42040000           # USB_OTG_HS (non-secure alias)
 FLASH_OPTR_ADDR = 0x40022040    # option bytes: nSWBOOT0 bit 26, nBOOT0 bit 27
 GPIOH_IDR_ADDR = 0x42021C10     # PH3 = BOOT0 (the dock's RTS)
 GPIOA_IDR_ADDR = 0x42020010     # PA9 = USB VBUS, PA1 = dock detect
@@ -1179,7 +1180,8 @@ class Bench:
             # 0x0800xxxx below slot A = the boot stage, 0x08008000+ = slot A
             out = self._cli([*self._swd(), "-halt", "-coreReg"])
             self.run()
-            return " ".join(ln.strip() for ln in out.splitlines() if ln.strip().startswith(("PC", "SP", "LR", "xPSR")))
+            return " ".join(ln.strip() for ln in out.splitlines()
+                            if ln.strip().startswith(("PC", "SP", "LR", "xPSR", "R0 ", "R1 ", "R2 ", "R3 ")))
 
         def set_bit(addr: int, bit: int) -> str:
             """Turn a clock on over SWD (the ROM may leave it off), so the next read is real."""
@@ -1203,6 +1205,15 @@ class Bench:
                          ("GPIOA_IDR (bit 9 VBUS, bit 1 dock detect)", lambda: word(GPIOA_IDR_ADDR)),
                          ("GPIOH_IDR as found (bit 3 = BOOT0)", lambda: word(GPIOH_IDR_ADDR)),
                          ("hand-off raw as found", lambda: self.read(HANDOFF_ADDR, HANDOFF_SIZE).hex()),
+                         # DEV-1316: ST's ROM that lost the Go has stopped its USB (DCTL.SDIS
+                         # set, GAHBCFG 0); a fresh ROM entry enumerates. Compare with a
+                         # designed ROM landing (the boot-loop limit) before reading anything in
+                         ("OTG_GAHBCFG", lambda: word(OTG_BASE + 0x008)),
+                         ("OTG_GUSBCFG", lambda: word(OTG_BASE + 0x00C)),
+                         ("OTG_GINTSTS", lambda: word(OTG_BASE + 0x014)),
+                         ("OTG_DCFG", lambda: word(OTG_BASE + 0x800)),
+                         ("OTG_DCTL (SDIS bit 1)", lambda: word(OTG_BASE + 0x804)),
+                         ("OTG_DSTS", lambda: word(OTG_BASE + 0x808)),
                          ("core (halted briefly)", pc),
                          # then the clocks on, and the two reads again
                          ("RCC_APB3ENR after RTCAPBEN on", lambda: set_bit(RCC_APB3ENR_ADDR, 21)),
