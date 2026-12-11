@@ -1343,6 +1343,7 @@ build-release-firmware.yml ──► pre-release (candidate)
                                    │  build-info.json: commit, version, submodule commit
                                    │
          testers / the rig ──────► │  hil-report*.json attached
+           whoever triages ──────► │  hil-disposition*.json attached, if any (§10.2)
                                    │
 promote-release.yml ──► hil_gate.py ──► public release, Jira version released,
                                         test summary appended to the notes
@@ -1402,7 +1403,8 @@ reports from different benches told apart:
 
 The gate does not read `run`.
 
-- **An unwaived `fail` blocks** wherever it appears (rule 3).
+- **An unwaived `fail` blocks** wherever it appears, unless a disposition clears
+  it (rule 3).
 - **An unwaived `not_covered` is a gap, not a failure.** It covers nothing, so a
   required item still blocks unless another report passes it (rule 4). A gap in
   an item that is not required is listed, and does not block. A bench that cannot
@@ -1417,10 +1419,61 @@ The gate does not read `run`.
    they did not.
 3. **A failure blocks, wherever it is.** That includes items that are not
    required. A pass on one bench does not cancel a failure on another; a waiver
-   does.
+   does. So does a disposition, for a failure the firmware did not cause that a
+   later run on the same bench passed (below).
 4. **Every required item is covered** — passed in some report, or waived.
    Coverage can be split across reports, so different people or benches can each
    take a share of the list.
+
+**Dispositions.** A first run can fail for reasons that are not the
+firmware's: the PC's Bluetooth state, a slow first write after a flash, a
+serial timeout on the dock. The run that follows on the same bench passes. A
+waiver is the wrong tool for that, because it accepts a failure, and leaving
+the failing report out drops the evidence. A disposition keeps the report and
+says why the failure does not count. It goes in a file named
+`hil-disposition*.json`, attached to the pre-release beside the reports:
+
+```json
+{
+  "schema": "shimmer-hil-disposition/1",
+  "platform": "shimmer3r",
+  "commit": "<the full 40-character SHA the tag points at>",
+  "firmware_version": "1.01.022",
+  "operator": "<who triaged it>",
+  "created": "2026-10-12T12:00:00Z",
+  "dispositions": [
+    {"report": "hil-report-bench-1.json", "id": "smoke.ble_throughput",
+     "class": "host", "reason": "host LE connection state; A/B showed both builds alike",
+     "issue": "ABC-123"}
+  ]
+}
+```
+
+Each entry names one failed result, by the report's file name and the item id,
+its cause class (`bench`, `host`, `harness` or `firmware`), and a reason.
+`issue` is optional. The failure is cleared only when all of these hold:
+
+- the class is `bench`, `host` or `harness`. A `firmware` failure can be
+  recorded, but it still blocks, because accepting one is a waiver's job;
+- a report from the same bench, `created` later, passes what failed. If the
+  result lists its `units`, each unit that did not pass must be seen passing
+  in a later report, so a re-run of one unit does not clear another. If the
+  result names no units, the item itself must pass later. A failure in that
+  later report blocks in its own right, and needs its own disposition;
+- the item is still covered as rule 4 asks. A disposition clears a failure,
+  and covers nothing.
+
+A cleared failure does not block, and it is not hidden. The summary, and so the
+release notes, list it under **Failed, then passed** with its class, reason and
+who wrote the disposition, and the required item's row says
+`failed, then passed: <class> (<reason>)`. A disposition the gate cannot match
+rejects the set, as a stale report does: an unknown report, an item that did not
+fail there or is already waived, an unknown class or field, a missing reason, a
+second disposition for the same failure, or another platform, commit or version.
+A disposition that is well formed but cannot clear its failure (no later pass,
+or class `firmware`) is shown beside that failure in the reasons it is blocked.
+
+The gate takes disposition files with `--disposition FILE`, repeated for each.
 
 ### 10.3 Changing what is required
 

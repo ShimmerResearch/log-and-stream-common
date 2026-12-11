@@ -63,6 +63,13 @@ It follows the same rules. It keeps the original beside the report as
 when, under `run.waived_after_run`. A per-unit waiver needs the `units`
 statuses, so on a report written before they existed only `ITEM=ISSUE` applies.
 
+A failure the bench, the host or the harness caused, which a later run on the
+same bench passed, needs no waiver. Attach a `hil-disposition*.json` beside the
+reports instead, naming the failing report, the item, the cause class and a
+reason. The gate then lists the failure as failed, then passed, and doesn't
+block on it. The format and the rules are in `docs/SHIMMER3_TEST_PROCEDURE.md`
+§10.2. Leave the failing report attached: the disposition points at it.
+
 Output goes to `Test/hil/out/<tag>/<time>/`: the image, `build-info.json`, the
 pytest log and `hil-report-<bench>.json`.
 
