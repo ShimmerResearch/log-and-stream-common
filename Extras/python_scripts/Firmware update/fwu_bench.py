@@ -460,7 +460,10 @@ HANDOFF_MAGIC = 0x46484453      # "SDHF"
 REQUEST_ST_BOOTLOADER = 0xB0071D0F
 VTOR_ADDR = 0xE000ED08
 RCC_CSR_ADDR = 0x46020CF4       # reset flags (RM0456)
-RCC_AHB2ENR1_ADDR = 0x46020C8C  # OTG_HS and USB PHY clock enables, bits 14-15
+RCC_AHB2ENR1_ADDR = 0x46020C8C  # GPIOH clock bit 7; OTG_HS and USB PHY clocks bits 14-15
+RCC_AHB3ENR_ADDR = 0x46020C94   # PWREN bit 2
+RCC_APB3ENR_ADDR = 0x46020CA8   # RTCAPBEN bit 21 (TAMP backup registers readable)
+PWR_DBPR_ADDR = 0x46020828      # DBP bit 0 (backup domain writable)
 FLASH_OPTR_ADDR = 0x40022040    # option bytes: nSWBOOT0 bit 26, nBOOT0 bit 27
 GPIOH_IDR_ADDR = 0x42021C10     # PH3 = BOOT0 (the dock's RTS)
 GPIOA_IDR_ADDR = 0x42020010     # PA9 = USB VBUS, PA1 = dock detect
@@ -1087,6 +1090,18 @@ class Bench:
             return False
         return ST_ROM[0] <= v < ST_ROM[1]
 
+    def handoff_clocked(self) -> tuple[str, Handoff]:
+        """The hand-off block with the RTC APB clock on (firmware without the boot stage, or
+        ST's ROM, may leave it off: a read then gives 0x40000003 in every word)."""
+        v = struct.unpack("<I", self.read(RCC_APB3ENR_ADDR, 4))[0]
+        if not v & (1 << 21):
+            try:
+                self._cli([*self._swd(), "-w32", f"{RCC_APB3ENR_ADDR:#010x}", f"{v | (1 << 21):#010x}"])
+            except fwu.FwuError:
+                pass                         # the CLI reports an error on -w32 to RCC, but writes
+        raw = self.read(HANDOFF_ADDR, HANDOFF_SIZE)
+        return raw.hex(), decode_handoff(raw)
+
     def capture_stuck(self, tag: str) -> str:
         """Where a unit is when it does not come back: VTOR, RCC_CSR, the hand-off block,
         USB and ST's DFU, and the flash. Read without stopping the core, before any recovery."""
@@ -1102,15 +1117,35 @@ class Bench:
             self.run()
             return " ".join(ln.strip() for ln in out.splitlines() if ln.strip().startswith(("PC", "SP", "LR", "xPSR")))
 
+        def set_bit(addr: int, bit: int) -> str:
+            """Turn a clock on over SWD (the ROM may leave it off), so the next read is real."""
+            v = struct.unpack("<I", self.read(addr, 4))[0]
+            if not v & (1 << bit):
+                try:
+                    self._cli([*self._swd(), "-w32", f"{addr:#010x}", f"{v | (1 << bit):#010x}"])
+                except fwu.FwuError:
+                    pass                     # the CLI reports an error on -w32 to RCC, but writes
+            return word(addr)
+
         for name, fn in (("VTOR", lambda: f"{self.vtor():#010x}"),
                          ("RCC_CSR", lambda: word(RCC_CSR_ADDR)),
                          ("FLASH_OPTR (nBOOT0 bit 27, nSWBOOT0 bit 26)", lambda: word(FLASH_OPTR_ADDR)),
-                         ("GPIOH_IDR (bit 3 = BOOT0)", lambda: word(GPIOH_IDR_ADDR)),
+                         ("RCC_AHB2ENR1 (GPIOH bit 7, OTG bits 14-15)", lambda: word(RCC_AHB2ENR1_ADDR)),
+                         # left on by the boot stage before it enters the ROM (BootHw_init), off after
+                         # a hardware boot into the ROM: read before anything is changed
+                         ("RCC_AHB3ENR (PWREN bit 2)", lambda: word(RCC_AHB3ENR_ADDR)),
+                         ("RCC_APB3ENR (RTCAPBEN bit 21)", lambda: word(RCC_APB3ENR_ADDR)),
+                         ("PWR_DBPR (DBP bit 0)", lambda: word(PWR_DBPR_ADDR)),
                          ("GPIOA_IDR (bit 9 VBUS, bit 1 dock detect)", lambda: word(GPIOA_IDR_ADDR)),
-                         ("RCC_AHB2ENR1 (OTG bits 14-15)", lambda: word(RCC_AHB2ENR1_ADDR)),
-                         ("hand-off", lambda: self.handoff().text()),
-                         ("hand-off raw", lambda: self.read(HANDOFF_ADDR, HANDOFF_SIZE).hex()),
+                         ("GPIOH_IDR as found (bit 3 = BOOT0)", lambda: word(GPIOH_IDR_ADDR)),
+                         ("hand-off raw as found", lambda: self.read(HANDOFF_ADDR, HANDOFF_SIZE).hex()),
                          ("core (halted briefly)", pc),
+                         # then the clocks on, and the two reads again
+                         ("RCC_APB3ENR after RTCAPBEN on", lambda: set_bit(RCC_APB3ENR_ADDR, 21)),
+                         ("hand-off with RTCAPB on", lambda: self.handoff().text()),
+                         ("hand-off raw with RTCAPB on", lambda: self.read(HANDOFF_ADDR, HANDOFF_SIZE).hex()),
+                         ("RCC_AHB2ENR1 after GPIOH on", lambda: set_bit(RCC_AHB2ENR1_ADDR, 7)),
+                         ("GPIOH_IDR with its clock on (bit 3 = BOOT0)", lambda: word(GPIOH_IDR_ADDR)),
                          ("dock port", lambda: f"{self.cfg.dock_port or 'none in the bench file'}; "
                                                "the suite opens it only in the dock cases"),
                          ("Consensys running", lambda: str(any(
