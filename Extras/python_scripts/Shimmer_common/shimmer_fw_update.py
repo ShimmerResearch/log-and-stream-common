@@ -278,7 +278,14 @@ class DockSerial:
 
     def __init__(self, port: str, timeout_s: float = 2.0):
         import serial
-        self.ser = serial.Serial(port, 115200, timeout=timeout_s)
+        # Opened with DTR and RTS low: on a dock's FTDI port DTR drives the unit's NRST and
+        # RTS its BOOT0, and pyserial raises both on open by default (a reset into ST's
+        # bootloader). The USB-C CDC port ignores them.
+        self.ser = serial.Serial()
+        self.ser.port, self.ser.baudrate, self.ser.timeout = port, 115200, timeout_s
+        self.ser.dtr = False
+        self.ser.rts = False
+        self.ser.open()
         self.ser.reset_input_buffer()
 
     def close(self):

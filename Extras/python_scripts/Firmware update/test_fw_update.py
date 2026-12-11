@@ -89,6 +89,7 @@ OPTION1 = {
 GET_FW_VERSION, FW_VERSION_RESPONSE = 0x2E, 0x2F
 START_LOGGING, STOP_LOGGING = 0x92, 0x93
 START_STREAMING, STOP_STREAMING = 0x07, 0x20
+BSL_DELAY_S = 30    # 0x09's delay in battery_no_dfu: time for an operator relayed through a chat
 SD_SYNC_BYTE, SD_SYNC_BIT = 217, 0x04       # infomem: syncEnable (SHIMMER3_CONFIGURATION_INFOMEM.md)
 DOCK_INFOMEM, DOCK_VER, DOCK_TEST = 0x06, 0x03, 0x0B   # dock properties / component (SHIMMER3_DOCK_PROTOCOL.md)
 
@@ -1666,11 +1667,14 @@ class G5Recovery(BenchCase):
         b = self.bench
         with self.subTest("0x09, then USB unplugged"):
             self.pin_reset_settled()
-            b.prompt("Hold the USB-C cable. Press Enter, and at NOW unplug it.")
-            b.enter_st_bootloader(3)
-            print("\n>>> NOW <<<\n", flush=True)
+            delay = BSL_DELAY_S
+            b.prompt(f"Hold the USB-C cable. Press Enter, and within {delay - 10} s of NOW unplug it.")
+            b.enter_st_bootloader(delay)
+            t_sent = time.monotonic()
+            print(f"\n>>> NOW: unplug USB-C within {delay - 10} s <<<\n", flush=True)
             b.prompt("Unplugged? Press Enter.")
-            time.sleep(10.0)
+            self.assertLess(time.monotonic() - t_sent, delay, "USB-C was unplugged after 0x09 acted: no battery check")
+            time.sleep(max(0.0, t_sent + delay + 10.0 - time.monotonic()))   # past the moment 0x09 acts
             self.assertFalse(b.in_st_rom(), "ST's bootloader entered on battery (I10)")
             self.assert_no_reset_since_pin("0x09 acted on after USB was unplugged")
             b.prompt("Plug the USB-C cable back in.")
