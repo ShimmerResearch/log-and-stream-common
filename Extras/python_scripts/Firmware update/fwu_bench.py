@@ -1111,6 +1111,25 @@ class Bench:
         raw = self.read(HANDOFF_ADDR, HANDOFF_SIZE)
         return raw.hex(), decode_handoff(raw)
 
+    def wait_healthy(self, timeout_s: float = 120.0) -> bool:
+        """Until the hand-off says no start is pending (failedStarts 0: the firmware has been
+        healthy for 10 s, about 42 s after a reset on unit C). Resets faster than that count
+        towards the boot-loop limit (10), which then sends the unit to ST's bootloader in the
+        middle of a later case."""
+        end = time.monotonic() + timeout_s
+        h = None
+        while True:
+            try:
+                _, h = self.handoff_clocked()
+                if h.valid and h.failed_starts == 0:
+                    return True
+            except fwu.FwuError:
+                pass
+            if time.monotonic() > end:
+                self.say(f"not healthy within {timeout_s:.0f} s (hand-off: {h.text() if h else 'unread'})")
+                return False
+            time.sleep(3.0)
+
     def _set_bits(self, addr: int, mask: int) -> None:
         v = struct.unpack("<I", self.read(addr, 4))[0]
         if v & mask != mask:
@@ -1297,19 +1316,12 @@ class Bench:
         return False
 
     def dfu_flash(self, hex_path: str | Path) -> None:
-        """Flash a file through ST's DFU and leave it. When the bootloader misses
-        the jump (DEV-1316), record it and recover with an ST-Link reset."""
+        """Flash a file through ST's DFU and leave it (Go). Whether the unit came back is the
+        caller's to judge. DEV-1316's lost jump leaves NO USB presence (ST's ROM stops its USB
+        for the leave), so ST's DFU still listed afterwards is not DEV-1316, and is no longer
+        reset away here: the case sees it (BenchCase.assert_back_after_dfu)."""
         self._cli(["-c", f"port={self.cfg.dfu_port}", "-w", str(hex_path), "-v", "-s"], timeout_s=600)
-        if self.wait_usb(True, 20.0):
-            return
-        if self.dfu_present():
-            event = {"file": str(hex_path), "t": time.time()}
-            self.say("DEV-1316: ST's bootloader stayed after DFU; ST-Link reset")
-            self.hard_reset()
-            event["recovered"] = self.wait_usb(True)
-            self.dev1316.append(event)
-            if self.ev:
-                self.ev.log("dev1316", **event)
+        self.wait_usb(True, 20.0)
 
     # --- known states, switch and recovery (test architecture 2.2 and 10) -------------
     def flash_clean(self, hex_path: str | Path, infomem: bytes | None = None) -> None:

@@ -143,6 +143,7 @@ class BenchCase(unittest.TestCase):
                 b.say("the unit is not back on the build under test: putting it back")
                 if not self.go_back():
                     b.recover()
+            b.wait_healthy()     # the next case starts with no start pending (boot-loop limit)
         except fb.UnitOutOfService as e:
             b.say(f"UNIT OUT OF SERVICE: {e}")
         except Exception as e:   # noqa: BLE001 - recovery must not hide the case's own result
@@ -286,20 +287,30 @@ class BenchCase(unittest.TestCase):
                    f"after ST's Go the boot stage did not reset first: {h.text()}")
 
     def assert_back_after_dfu(self, tag: str) -> None:
-        """Back on USB after ST's DFU left by Go. If not: capture where the unit is first. With
-        no USB presence at all (no CDC, no DFU) that is DEV-1316's lost jump (ST's ROM, before
-        the boot stage runs): counted as DEV-1316, recovered by an ST-Link reset, and the case
-        carries on. Any other way of not coming back fails the case."""
+        """Back on USB after ST's DFU left by Go. If not, capture where the unit is first, then:
+
+        - DEV-1316, ST's ROM lost the jump before any of our code ran: no USB presence, OTG
+          GAHBCFG 0 with DCTL.SDIS set (the ROM stopped its USB for the leave), and the armed
+          hand-off untouched. Counted as DEV-1316, recovered by an ST-Link reset, and the case
+          carries on: its own checks then assert the written image was adopted.
+        - Anything else (ST's DFU listed again, USB left on, or the boot stage ran) is an
+          option 1 failure, and the case fails."""
         b = self.bench
         if b.wait_usb(True):
             b.handoff_verdict()
             return
         b.capture_stuck(f"not_back_{tag}")
         verdict = b.handoff_verdict()
-        if b.dfu_present():
-            self.fail(f"{tag}: not back on USB after the DFU flash, ST's DFU still listed; {verdict} "
-                      f"(see capture_not_back_{tag}.txt)")
-        event = {"case": tag, "form": "no USB presence after Go", "verdict": verdict, "t": time.time()}
+        gahbcfg = struct.unpack("<I", b.read(fb.OTG_BASE + 0x008, 4))[0]
+        dctl = struct.unpack("<I", b.read(fb.OTG_BASE + 0x804, 4))[0]
+        otg = f"OTG GAHBCFG {gahbcfg:#010x}, DCTL {dctl:#010x}"
+        dev1316 = (not b.dfu_present() and gahbcfg == 0 and dctl & 0x2
+                   and "did NOT run" in verdict)
+        if not dev1316:
+            self.fail(f"{tag}: not back on USB after the DFU Go, and not DEV-1316's signature "
+                      f"(an option 1 failure); {otg}; {verdict} (see capture_not_back_{tag}.txt)")
+        event = {"case": tag, "form": "lost jump: no USB, GAHBCFG 0, SDIS set, boot stage not run",
+                 "otg": otg, "verdict": verdict, "t": time.time()}
         b.say(f"DEV-1316 (no USB presence after Go) in {tag}: ST-Link reset")
         b.hard_reset()
         event["recovered"] = b.wait_usb(True)
@@ -1665,8 +1676,9 @@ class G5Recovery(BenchCase):
         time.sleep(4.0)
         b.prompt("Release the button.")
         self.assertTrue(b.wait_dfu(True), "ST's DFU did not appear after the button hold")
+        b.arm_handoff()
         b.dfu_flash(b.cfg.release_hex)
-        self.assertTrue(b.wait_usb(True))
+        self.assert_back_after_dfu("button")
 
     def _erase_all_images(self):
         b = self.bench
@@ -1682,8 +1694,9 @@ class G5Recovery(BenchCase):
         self.assertEqual(d.action, "st_bootloader", "model")
         b.hard_reset()
         self.assertTrue(b.wait_dfu(True), "ST's DFU did not appear with no valid image")
+        b.arm_handoff()
         b.dfu_flash(b.cfg.release_hex)
-        self.assertTrue(b.wait_usb(True), "not back after the DFU flash")
+        self.assert_back_after_dfu("no_image")
         out = b.wait_settled()
         self.assert_settled(out, b.release_version)
 
@@ -1740,8 +1753,9 @@ class G5Recovery(BenchCase):
             self.assertFalse(b.in_st_rom(), "ST's bootloader entered on battery (I10)")
             b.prompt("Plug the USB-C cable back in (that must wake the unit).")
             self.assertTrue(b.wait_dfu(True), "no ST's DFU after plugging USB into a unit with no image")
+            b.arm_handoff()
             b.dfu_flash(b.cfg.release_hex)
-            self.assertTrue(b.wait_usb(True))
+            self.assert_back_after_dfu("battery_no_dfu")
 
     @case("fwu.g5.consensys", how="P")
     def test_consensys(self):
