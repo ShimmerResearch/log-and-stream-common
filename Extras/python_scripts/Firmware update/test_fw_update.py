@@ -285,6 +285,13 @@ class BenchCase(unittest.TestCase):
         self.check(h.valid and bool(h.reset_cause & fb.SOFTWARE_FLAG),
                    f"after ST's Go the boot stage did not reset first: {h.text()}")
 
+    def assert_back_after_dfu(self, tag: str) -> None:
+        """Back on USB after ST's DFU left by Go; if not, capture where the unit is first."""
+        b = self.bench
+        if not b.wait_usb(True):
+            b.capture_stuck(f"not_back_{tag}")
+            self.fail(f"{tag}: not back on USB after the DFU flash (see capture_not_back_{tag}.txt)")
+
     def pin_reset_settled(self) -> None:
         """An ST-Link reset and a settled unit, so the hand-off reset cause reads 'pin'
         until the next reset: a later software reset shows."""
@@ -355,7 +362,7 @@ class G1BootStage(BenchCase):
         b.enter_st_bootloader(1)
         self.assertTrue(b.wait_dfu(True), "ST's DFU did not appear after 0x09")
         b.dfu_flash(b.cfg.release_hex)
-        self.assertTrue(b.wait_usb(True), "not back on USB after the DFU flash")
+        self.assert_back_after_dfu("migrate")
         out = b.wait_settled()
         cap = b.capability()
         self.assertIsNotNone(cap, "no capability after migrating")
@@ -709,7 +716,7 @@ class G1BootStage(BenchCase):
         self.assertTrue(b.wait_dfu(True), "ST's DFU did not appear after 0x09")
         n1316 = len(b.dev1316)
         b.dfu_flash(path)
-        self.assertTrue(b.wait_usb(True), "not back after the DFU flash")
+        self.assert_back_after_dfu("outside_flash")
         out = b.wait_settled(img.version)
         self.assert_settled(out, img.version)
         self.assert_reset_after_jump(n1316)
@@ -1612,7 +1619,7 @@ class G5Recovery(BenchCase):
         self.assertFalse(b.handoff().st_requested, "the boot stage did not clear the request")
         n1316 = len(b.dev1316)
         b.dfu_flash(b.cfg.release_hex)
-        self.assertTrue(b.wait_usb(True), "not back on USB after the DFU flash")
+        self.assert_back_after_dfu("cmd_0x09")
         out = b.wait_settled()
         self.assert_settled(out, b.release_version)
         self.assert_reset_after_jump(n1316)

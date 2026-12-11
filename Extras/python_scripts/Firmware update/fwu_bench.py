@@ -458,6 +458,7 @@ HANDOFF_SIZE = 32
 HANDOFF_MAGIC = 0x46484453      # "SDHF"
 REQUEST_ST_BOOTLOADER = 0xB0071D0F
 VTOR_ADDR = 0xE000ED08
+RCC_CSR_ADDR = 0x46020CF4       # reset flags (RM0456)
 ST_ROM = (0x0BF90000, 0x0BFA0000)   # STM32U5 system memory: ST's bootloader
 
 # RCC_CSR reset flags the boot stage copies (RM0456, RCC_CSR bits 25-31)
@@ -1080,6 +1081,30 @@ class Bench:
         except fwu.FwuError:
             return False
         return ST_ROM[0] <= v < ST_ROM[1]
+
+    def capture_stuck(self, tag: str) -> str:
+        """Where a unit is when it does not come back: VTOR, RCC_CSR, the hand-off block,
+        USB and ST's DFU, and the flash. Read without stopping the core, before any recovery."""
+        lines = [f"capture {tag}"]
+        for name, fn in (("VTOR", lambda: f"{self.vtor():#010x}"),
+                         ("RCC_CSR", lambda: f"{struct.unpack('<I', self.read(RCC_CSR_ADDR, 4))[0]:#010x}"),
+                         ("hand-off", lambda: self.handoff().text()),
+                         ("USB CDC port", lambda: str(self.usb_present())),
+                         ("ST's DFU", lambda: str(self.dfu_present()))):
+            try:
+                lines.append(f"  {name}: {fn()}")
+            except Exception as e:   # noqa: BLE001 - capture what can be read
+                lines.append(f"  {name}: unreadable ({e})")
+        try:
+            snap = self.snapshot(tag, full=False)
+            lines.append("  " + snap.text().replace("\n", "\n  "))
+        except Exception as e:   # noqa: BLE001
+            lines.append(f"  snapshot: unreadable ({e})")
+        text = "\n".join(lines)
+        self.say(text)
+        if self.ev:
+            self.ev.save(f"capture_{tag}.txt", text + "\n")
+        return text
 
     def handoff(self) -> Handoff:
         return decode_handoff(self.read(HANDOFF_ADDR, HANDOFF_SIZE))
