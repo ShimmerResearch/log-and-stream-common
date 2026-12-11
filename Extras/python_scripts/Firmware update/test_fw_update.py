@@ -720,7 +720,12 @@ class G1BootStage(BenchCase):
         """Another image flashed through ST's DFU over a unit with records: adopted as confirmed."""
         b = self.bench
         addr = fwu.SLOT_A_ADDR if b.cfg.layout == fwu.LAYOUT_AB else fwu.APP_ADDR
-        img = fwu.bumped(fwu.image_at(b.release_mem, addr), 2)
+        # An image the records name is never adopted (SHIMMER3R_FIRMWARE_UPDATE.md 4.2), and the
+        # records keep the images of earlier runs of this case: take the first version up whose
+        # CRC no record names
+        base = fwu.image_at(b.release_mem, addr)
+        named = {r.crc for r in b.read_records().records}
+        img = next(i for i in (fwu.bumped(base, n) for n in range(2, 250)) if i.crc not in named)
         path = img.to_hex(b.ev.case_dir / "outside.hex")
         b.enter_st_bootloader(1)
         self.assertTrue(b.wait_dfu(True), "ST's DFU did not appear after 0x09")
