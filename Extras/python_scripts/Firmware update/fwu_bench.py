@@ -464,6 +464,7 @@ RCC_AHB2ENR1_ADDR = 0x46020C8C  # GPIOH clock bit 7; OTG_HS and USB PHY clocks b
 RCC_AHB3ENR_ADDR = 0x46020C94   # PWREN bit 2
 RCC_APB3ENR_ADDR = 0x46020CA8   # RTCAPBEN bit 21 (TAMP backup registers readable)
 PWR_DBPR_ADDR = 0x46020828      # DBP bit 0 (backup domain writable)
+HANDOFF_ARMED = 0xA5A5A5A5      # word 7 of the hand-off block, set by the suite before a DFU Go
 FLASH_OPTR_ADDR = 0x40022040    # option bytes: nSWBOOT0 bit 26, nBOOT0 bit 27
 GPIOH_IDR_ADDR = 0x42021C10     # PH3 = BOOT0 (the dock's RTS)
 GPIOA_IDR_ADDR = 0x42020010     # PA9 = USB VBUS, PA1 = dock detect
@@ -1101,6 +1102,62 @@ class Bench:
                 pass                         # the CLI reports an error on -w32 to RCC, but writes
         raw = self.read(HANDOFF_ADDR, HANDOFF_SIZE)
         return raw.hex(), decode_handoff(raw)
+
+    def _set_bits(self, addr: int, mask: int) -> None:
+        v = struct.unpack("<I", self.read(addr, 4))[0]
+        if v & mask != mask:
+            try:
+                self._cli([*self._swd(), "-w32", f"{addr:#010x}", f"{v | mask:#010x}"])
+            except fwu.FwuError:
+                pass                         # the CLI reports an error on -w32 to RCC/PWR, but writes
+
+    def arm_handoff(self) -> str:
+        """In ST's DFU, before the write and Go: mark the hand-off block so the next read
+        tells who ran after the Go. resetCause = 0 (re-sealed), marker (word 5) = 0, word 7 =
+        ARMED. Afterwards: word 7 not ARMED = the backup registers were cleared; cause 0 and
+        marker 0 = the boot stage never ran; cause set and marker set = it ran and entered ST's
+        bootloader again; cause set and marker 0 = it ran and started a slot."""
+        self._set_bits(RCC_AHB3ENR_ADDR, 1 << 2)       # PWREN
+        self._set_bits(RCC_APB3ENR_ADDR, 1 << 21)      # RTCAPBEN
+        self._set_bits(PWR_DBPR_ADDR, 1 << 0)          # DBP: backup registers writable
+        magic, _cause, req, failed = struct.unpack("<4I", self.read(HANDOFF_ADDR, 16))
+        writes = {HANDOFF_ADDR + 4: 0,
+                  HANDOFF_ADDR + 16: (~(magic ^ 0 ^ req ^ failed)) & 0xFFFFFFFF,
+                  HANDOFF_ADDR + 20: 0,
+                  HANDOFF_ADDR + 28: HANDOFF_ARMED}
+        for addr, val in writes.items():
+            try:
+                self._cli([*self._swd(), "-w32", f"{addr:#010x}", f"{val:#010x}"])
+            except fwu.FwuError:
+                pass
+        raw = self.read(HANDOFF_ADDR, HANDOFF_SIZE)
+        armed = struct.unpack_from("<8I", raw)
+        ok = armed[1] == 0 and armed[5] == 0 and armed[7] == HANDOFF_ARMED
+        text = f"hand-off armed before the Go: {raw.hex()} ({'ok' if ok else 'NOT as written'})"
+        self.say(text)
+        if self.ev:
+            self.ev.log("handoff_armed", raw=raw.hex(), ok=ok)
+        return text
+
+    def handoff_verdict(self) -> str:
+        """Read an armed hand-off block (RTC APB clock on) and say who ran after the Go."""
+        raw, h = self.handoff_clocked()
+        w = struct.unpack_from("<8I", bytes.fromhex(raw))
+        if w[7] != HANDOFF_ARMED:
+            who = "the backup registers were cleared (word 7 no longer armed)"
+        elif w[1] == 0 and w[5] != ENTERED_ST_BOOTLOADER:
+            who = "the boot stage did NOT run after the Go (cause 0, no marker)"
+        elif w[1] != 0 and w[5] == ENTERED_ST_BOOTLOADER:
+            who = "the boot stage ran after the Go and entered ST's bootloader again"
+        elif w[1] != 0:
+            who = "the boot stage ran after the Go and started a slot"
+        else:
+            who = "unexpected: cause 0 with the marker set"
+        text = f"hand-off after the Go: {raw} -> {who}; {h.text()}"
+        self.say(text)
+        if self.ev:
+            self.ev.log("handoff_verdict", raw=raw, verdict=who)
+        return text
 
     def capture_stuck(self, tag: str) -> str:
         """Where a unit is when it does not come back: VTOR, RCC_CSR, the hand-off block,

@@ -290,7 +290,10 @@ class BenchCase(unittest.TestCase):
         b = self.bench
         if not b.wait_usb(True):
             b.capture_stuck(f"not_back_{tag}")
-            self.fail(f"{tag}: not back on USB after the DFU flash (see capture_not_back_{tag}.txt)")
+            verdict = b.handoff_verdict()
+            self.fail(f"{tag}: not back on USB after the DFU flash; {verdict} "
+                      f"(see capture_not_back_{tag}.txt)")
+        b.handoff_verdict()
 
     def pin_reset_settled(self) -> None:
         """An ST-Link reset and a settled unit, so the hand-off reset cause reads 'pin'
@@ -367,6 +370,7 @@ class G1BootStage(BenchCase):
         b.ev.log("handoff_before_0x09", raw=raw, text=h.text())
         b.enter_st_bootloader(1)
         self.assertTrue(b.wait_dfu(True), "ST's DFU did not appear after 0x09")
+        b.arm_handoff()
         b.dfu_flash(b.cfg.release_hex)
         self.assert_back_after_dfu("migrate")
         out = b.wait_settled()
@@ -721,6 +725,7 @@ class G1BootStage(BenchCase):
         b.enter_st_bootloader(1)
         self.assertTrue(b.wait_dfu(True), "ST's DFU did not appear after 0x09")
         n1316 = len(b.dev1316)
+        b.arm_handoff()
         b.dfu_flash(path)
         self.assert_back_after_dfu("outside_flash")
         out = b.wait_settled(img.version)
@@ -1624,6 +1629,7 @@ class G5Recovery(BenchCase):
         self.assertTrue(b.wait_dfu(True), "ST's DFU did not appear after 0x09")
         self.assertFalse(b.handoff().st_requested, "the boot stage did not clear the request")
         n1316 = len(b.dev1316)
+        b.arm_handoff()
         b.dfu_flash(b.cfg.release_hex)
         self.assert_back_after_dfu("cmd_0x09")
         out = b.wait_settled()
