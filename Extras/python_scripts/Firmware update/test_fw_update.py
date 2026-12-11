@@ -540,8 +540,9 @@ class G1BootStage(BenchCase):
     def test_wdg_debug(self):
         """Debugger halt in a Debug build: no reset while halted."""
         b = self.bench
-        b.flash_file(b.cfg.debug_hex)
-        b.hard_reset()
+        # one ST-Link session (erase, write, infomem, reset): a plain -w over the running
+        # Release build failed with "failed to download Sector[0]" (a69a34b1, 11 Dec)
+        b.flash_clean(b.cfg.debug_hex)
         self.assertTrue(b.wait_usb(True), "the Debug build did not come up")
         b.wait_settled()
         h0 = b.handoff()
