@@ -556,6 +556,10 @@ class G1BootStage(BenchCase):
         b.flash_clean(b.cfg.debug_hex)
         self.assertTrue(b.wait_usb(True), "the Debug build did not come up")
         b.wait_settled()
+        # healthy first: otherwise failedStarts goes 1 -> 0 during the halt-and-run on its own
+        # (the firmware marks itself healthy about 42 s after a reset on unit C), which reads
+        # as a change across the halt
+        self.assertTrue(b.wait_healthy(), "the Debug build never marked itself healthy")
         h0 = b.handoff()
         b.halt()
         time.sleep(30.0)
