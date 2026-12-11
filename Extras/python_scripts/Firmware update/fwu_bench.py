@@ -36,6 +36,7 @@ import hashlib
 import json
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -459,6 +460,10 @@ HANDOFF_MAGIC = 0x46484453      # "SDHF"
 REQUEST_ST_BOOTLOADER = 0xB0071D0F
 VTOR_ADDR = 0xE000ED08
 RCC_CSR_ADDR = 0x46020CF4       # reset flags (RM0456)
+RCC_AHB2ENR1_ADDR = 0x46020C8C  # OTG_HS and USB PHY clock enables, bits 14-15
+FLASH_OPTR_ADDR = 0x40022040    # option bytes: nSWBOOT0 bit 26, nBOOT0 bit 27
+GPIOH_IDR_ADDR = 0x42021C10     # PH3 = BOOT0 (the dock's RTS)
+GPIOA_IDR_ADDR = 0x42020010     # PA9 = USB VBUS, PA1 = dock detect
 ST_ROM = (0x0BF90000, 0x0BFA0000)   # STM32U5 system memory: ST's bootloader
 
 # RCC_CSR reset flags the boot stage copies (RM0456, RCC_CSR bits 25-31)
@@ -1086,9 +1091,31 @@ class Bench:
         """Where a unit is when it does not come back: VTOR, RCC_CSR, the hand-off block,
         USB and ST's DFU, and the flash. Read without stopping the core, before any recovery."""
         lines = [f"capture {tag}"]
+
+        def word(addr: int) -> str:
+            return f"{struct.unpack('<I', self.read(addr, 4))[0]:#010x}"
+
+        def pc() -> str:
+            # halt, read the core registers, let it run again: PC 0x0BF9xxxx = ST's ROM,
+            # 0x0800xxxx below slot A = the boot stage, 0x08008000+ = slot A
+            out = self._cli([*self._swd(), "-halt", "-coreReg"])
+            self.run()
+            return " ".join(ln.strip() for ln in out.splitlines() if ln.strip().startswith(("PC", "SP", "LR", "xPSR")))
+
         for name, fn in (("VTOR", lambda: f"{self.vtor():#010x}"),
-                         ("RCC_CSR", lambda: f"{struct.unpack('<I', self.read(RCC_CSR_ADDR, 4))[0]:#010x}"),
+                         ("RCC_CSR", lambda: word(RCC_CSR_ADDR)),
+                         ("FLASH_OPTR (nBOOT0 bit 27, nSWBOOT0 bit 26)", lambda: word(FLASH_OPTR_ADDR)),
+                         ("GPIOH_IDR (bit 3 = BOOT0)", lambda: word(GPIOH_IDR_ADDR)),
+                         ("GPIOA_IDR (bit 9 VBUS, bit 1 dock detect)", lambda: word(GPIOA_IDR_ADDR)),
+                         ("RCC_AHB2ENR1 (OTG bits 14-15)", lambda: word(RCC_AHB2ENR1_ADDR)),
                          ("hand-off", lambda: self.handoff().text()),
+                         ("hand-off raw", lambda: self.read(HANDOFF_ADDR, HANDOFF_SIZE).hex()),
+                         ("core (halted briefly)", pc),
+                         ("dock port", lambda: f"{self.cfg.dock_port or 'none in the bench file'}; "
+                                               "the suite opens it only in the dock cases"),
+                         ("Consensys running", lambda: str(any(
+                             n in subprocess.run(["tasklist"], capture_output=True, text=True).stdout
+                             for n in ("javaw.exe", "ShimmerBLEGrpc")))),
                          ("USB CDC port", lambda: str(self.usb_present())),
                          ("ST's DFU", lambda: str(self.dfu_present()))):
             try:
