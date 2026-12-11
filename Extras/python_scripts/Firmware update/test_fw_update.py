@@ -359,6 +359,12 @@ class G1BootStage(BenchCase):
         self.assertTrue(b.wait_usb(True), "the release without a boot stage did not come up on USB")
         time.sleep(3.0)
         self.assertIsNone(b.capability(), "a release from before the boot stage answered capability")
+        # what the boot stage will find after the DFU flash: SWD flashes and the old firmware
+        # leave the backup registers alone (a request or a start count left here would explain
+        # a boot stage that enters ST's bootloader with no record written)
+        raw, h = b.handoff_clocked()
+        b.say(f"hand-off before 0x09: {h.text()} [{raw}]")
+        b.ev.log("handoff_before_0x09", raw=raw, text=h.text())
         b.enter_st_bootloader(1)
         self.assertTrue(b.wait_dfu(True), "ST's DFU did not appear after 0x09")
         b.dfu_flash(b.cfg.release_hex)
