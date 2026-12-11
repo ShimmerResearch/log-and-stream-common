@@ -22,6 +22,11 @@ firmware, and rolling back, is a choice of slot.
 ST's system bootloader is the last resort, used only when no valid firmware is
 left (or when asked for), and only with external power.
 
+An update over USB (section 7) never goes through ST's bootloader: the firmware
+writes the other slot and resets itself. So it is not exposed to DEV-1316, where
+ST's bootloader sometimes loses the start of a new image after a DFU write. The
+routes that do use ST's bootloader still are: see section 9.
+
 ## 2. Flash layout
 
 [`FwUpdate/shimmer_fwu_layout.h`](../FwUpdate/shimmer_fwu_layout.h) is the one
@@ -273,7 +278,8 @@ it. Accepted.
 4 MHz MSIS clock, its own vectors, nothing else running). If it finds no reset
 flag set (it clears them at every start), or a clock other than MSIS, it was
 jumped to, by ST's bootloader leaving through Go or DFU leave, and it resets
-the chip first.
+the chip first. Checked on a unit on 11 December 2026: after a Go, the reset is
+taken and the boot stage then starts from it as from any reset.
 
 ## 6. The boot stage and the images
 
@@ -430,7 +436,8 @@ by this layout.
 ### 7.4 The host's side
 
 1. Send capability. A unit that answers `BAD_CMD` has no boot stage yet: it
-   needs the release hex through ST's DFU or the dock first. Byte 10 says the
+   needs the release hex through ST's DFU or the dock first (through ST's DFU,
+   DEV-1316 can leave it waiting for a reset: section 9). Byte 10 says the
    running slot.
 2. From the release hex, take the build for the other slot: the bytes from
    `0x08200000` (slot B) when slot A runs, or from `0x08008000` (slot A) when
@@ -553,6 +560,28 @@ Decided 1 December 2026 for this layout:
 - **No trial time limit beyond the watchdog**, and **no LED pattern** for a
   rolled-back update (both as in option 2).
 
+Known, not fixed here (11 December 2026):
+
+- **DEV-1316 still applies wherever ST's bootloader starts the new image.**
+  After a DFU write, ST's bootloader sometimes loses the Go or DFU leave: the
+  unit has no USB presence at all and none of our code runs (the race and how
+  to recognise it are in
+  [SHIMMER3_BUILD_AND_PROGRAMMING.md](SHIMMER3_BUILD_AND_PROGRAMMING.md),
+  "Sometimes the new image doesn't start after a USB DFU write"). No firmware
+  can catch it. Option 1 leaves these routes exposed:
+  - the first move to a release with a boot stage, which a unit without one
+    takes through ST's DFU (section 7.4);
+  - an image flashed from outside through ST's DFU;
+  - recovery through ST's DFU after `0x09`, the button hold, or no valid
+    firmware.
+
+  A reset or power cycle recovers the unit, and the boot stage then adopts the
+  written image as any image from outside (section 5). An update over USB is
+  not exposed (section 1). On unit C (11 December 2026) 1 of 3 Go-only starts
+  was lost, with nothing written; the lost start was told from ST's bootloader's
+  normal idle by its USB registers (GAHBCFG 0 and DCTL.SDIS set, against
+  GAHBCFG 1 and SDIS clear).
+
 Pending, to settle while testing:
 
 - **Flash writes in the reset voltage range.** The boot stage moves to range 3
@@ -560,9 +589,6 @@ Pending, to settle while testing:
 - **How a double flash error is raised.** The boot stage and the firmware both
   expect an NMI and skip what they read; if it arrives as a fault instead, the
   boot stage resets on a torn record.
-- **What ST's bootloader leaves behind** when it leaves by Go or DFU leave: the
-  boot stage resets if it finds no reset flag or a clock other than MSIS
-  (section 5), and that is to check on a unit.
 - **A release hex sent whole through ST's DFU rewrites the boot stage.** If the
   cable is pulled while its 32 KB are written, only the dock (BOOT0) recovers
   the unit. The same window existed before the boot stage. A DFU file without
