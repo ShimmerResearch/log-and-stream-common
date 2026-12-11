@@ -1114,17 +1114,19 @@ class Bench:
 
     def arm_handoff(self) -> str:
         """In ST's DFU, before the write and Go: mark the hand-off block so the next read
-        tells who ran after the Go. resetCause = 0 (re-sealed), marker (word 5) = 0, word 7 =
-        ARMED. Afterwards: word 7 not ARMED = the backup registers were cleared; cause 0 and
-        marker 0 = the boot stage never ran; cause set and marker set = it ran and entered ST's
-        bootloader again; cause set and marker 0 = it ran and started a slot."""
+        tells who ran after the Go. resetCause = 0 (re-sealed), word 7 = ARMED; the marker
+        (word 5) is kept for the route. Afterwards: word 7 not ARMED = the backup registers
+        were cleared; the block exactly as armed = the boot stage never ran; cause set and
+        marker set = it ran and entered ST's bootloader again; otherwise it started a slot."""
         self._set_bits(RCC_AHB3ENR_ADDR, 1 << 2)       # PWREN
         self._set_bits(RCC_APB3ENR_ADDR, 1 << 21)      # RTCAPBEN
         self._set_bits(PWR_DBPR_ADDR, 1 << 0)          # DBP: backup registers writable
         magic, _cause, req, failed = struct.unpack("<4I", self.read(HANDOFF_ADDR, 16))
+        # word 5 (the entered-ST's-bootloader marker) is left alone: the boot stage reads it
+        # to report route 3 for an image adopted after ST's bootloader; clearing it made the
+        # route read as the dock (4). "Did not run" is told by the whole block being as armed.
         writes = {HANDOFF_ADDR + 4: 0,
                   HANDOFF_ADDR + 16: (~(magic ^ 0 ^ req ^ failed)) & 0xFFFFFFFF,
-                  HANDOFF_ADDR + 20: 0,
                   HANDOFF_ADDR + 28: HANDOFF_ARMED}
         for addr, val in writes.items():
             try:
@@ -1133,7 +1135,7 @@ class Bench:
                 pass
         raw = self.read(HANDOFF_ADDR, HANDOFF_SIZE)
         armed = struct.unpack_from("<8I", raw)
-        ok = armed[1] == 0 and armed[5] == 0 and armed[7] == HANDOFF_ARMED
+        ok = armed[1] == 0 and armed[7] == HANDOFF_ARMED
         self._armed_raw = raw.hex()
         text = f"hand-off armed before the Go: {raw.hex()} ({'ok' if ok else 'NOT as written'})"
         self.say(text)
