@@ -1037,6 +1037,13 @@ class Bench:
     def _swd(self) -> list[str]:
         return fwu.swd_conn(self.cfg.stlink_serial)
 
+    def _swd_under_reset(self) -> list[str]:
+        """Connect with NRST held, so the core is stopped while the flash is written. A hot-plug
+        write races the running code: after an erase it faults or is reset part-way, and the
+        a69a34b1 Debug combined hex failed every time with 'failed to download Sector[0]'."""
+        sn = [f"sn={self.cfg.stlink_serial}"] if self.cfg.stlink_serial else []
+        return ["-c", "port=SWD", "mode=UR", "reset=HWrst", *sn]
+
     def read(self, addr: int, length: int) -> bytes:
         """Flash or registers through the ST-Link, without stopping the unit."""
         if length <= 256:
@@ -1061,7 +1068,7 @@ class Bench:
         self._cli([*self._swd(), "-run"])
 
     def flash_file(self, path: str | Path, addr: int | None = None) -> None:
-        args = [*self._swd(), "-w", str(path)] + ([f"{addr:#010x}"] if addr is not None else []) + ["-v"]
+        args = [*self._swd_under_reset(), "-w", str(path)] + ([f"{addr:#010x}"] if addr is not None else []) + ["-v"]
         self._cli(args, timeout_s=600)
 
     def erase_pages(self, addrs: list[int], region: str = "") -> None:
@@ -1322,7 +1329,7 @@ class Bench:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "infomem.bin"
             p.write_bytes(saved)
-            self._cli([*self._swd(), "-e", "all", "-w", str(hex_path), "-v",
+            self._cli([*self._swd_under_reset(), "-e", "all", "-w", str(hex_path), "-v",
                        "-w", str(p), f"{fwu.INFOMEM_ADDR:#010x}", "-v", "-hardRst"], timeout_s=900)
         self.erases["mass"] = self.erases.get("mass", 0) + 1
         if self.ev:
