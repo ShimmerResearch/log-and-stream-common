@@ -97,10 +97,14 @@ python test_fw_update.py --list
 
 If none of these brings the unit back, the run stops and reports it out of service.
 
-**Not yet run on a unit.** The suite follows the documents, and assumes the firmware does what they say. To confirm at the first run:
+**What the bench taught (option 1, unit C, 10-11 Dec 2026).** The suite has run on a unit. These are how it behaves now, and why:
 
-- the timings;
-- `STM32_Programmer_CLI`'s output formats (`-r32`, `-u`, `-l usb`) and its page numbering for bank 2;
-- the ST-Link options `-hardRst`, `-halt` and `-run` against a running unit.
+- **ST's bootloader can lose the jump after a DFU Go (DEV-1316).** ST's ROM stops its USB for the leave, an SOF can overwrite its "jump" state, and it then idles with no USB presence at all; none of our code runs. Before each DFU Go the suite arms the hand-off block (resetCause 0, re-sealed; word 7 = `0xA5A5A5A5`; the entered-ST's-bootloader marker kept, since it gives route 3). If the unit does not come back, it captures the state first (VTOR, PC and R0-R3, RCC_CSR, FLASH_OPTR, the clock enables, the OTG_HS registers, the hand-off block and PH3 with their clocks on). It is scored DEV-1316 only with no USB presence, OTG `GAHBCFG` 0 with `DCTL.SDIS` set, and the armed block untouched: then an ST-Link reset, and the case's own checks assert the written image was adopted. Any other miss fails as a firmware fault. A designed entry into ST's bootloader has `GAHBCFG` 1, `SDIS` clear, and ST's DFU listed.
+- **The boot-loop limit.** Ten starts in a row that never reach healthy (about 42 s after a reset on unit C) send the unit to ST's bootloader, as designed. Every case therefore ends by waiting until the hand-off's `failedStarts` is 0.
+- **Flash is written with the core held in reset** (`mode=UR`). A hot-plug write races the running code, and some files (the Debug combined hex) failed every time with "failed to download Sector[0]".
+- **The dock's FTDI port is opened with DTR and RTS low** (`DockSerial(dock=True)`): they drive the unit's NRST and BOOT0. The USB-C CDC port must keep pyserial's default, DTR high, or the firmware does not answer.
+- **An image the records already name is never adopted again** (SHIMMER3R_FIRMWARE_UPDATE.md 4.2), so `outside_flash` takes the first version up whose CRC no record names.
+- **The firmware rewrites some infomem at its first start**: the Bluetooth baud default when it is 0, and the SD card's `sdlog.cfg` settings. The switch notes these rather than failing; the bench file's `infomem_master` should hold what the unit settles to.
+- **`battery`** in the bench file says what cuts the power (`none`, `wired`, `removable`), and **`answer_file`** lets an operator's answers come from a file, so a person relaying through a chat can drive the attended cases.
 
 The Bluetooth cases need an option N + Bluetooth build, which doesn't exist yet.

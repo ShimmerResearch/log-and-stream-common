@@ -336,6 +336,91 @@ class Handoff(unittest.TestCase):
         self.assertFalse(fb.decode_handoff(b"\x00" * 32).valid)
 
 
+class FakeSwdBench(fb.Bench):
+    """A Bench whose ST-Link is a dict of 32-bit words: read() and the CLI's -w32 act on it."""
+
+    def __init__(self, cfg=None):
+        super().__init__(cfg or fb.BenchConfig(), quiet=True)
+        self.mem = {}
+
+    def read(self, addr, length):
+        return b"".join(struct.pack("<I", self.mem.get(addr + i, 0)) for i in range(0, length, 4))
+
+    def _cli(self, args, timeout_s=120):
+        if "-w32" in args:
+            i = args.index("-w32")
+            self.mem[int(args[i + 1], 16)] = int(args[i + 2], 16)
+        return ""
+
+    def put_handoff(self, cause, req, failed, marker=0, w7=0):
+        m = fb.HANDOFF_MAGIC
+        for k, v in enumerate((m, cause, req, failed, (~(m ^ cause ^ req ^ failed)) & 0xFFFFFFFF,
+                               marker, 0, w7)):
+            self.mem[fb.HANDOFF_ADDR + 4 * k] = v
+
+
+class HandoffArming(unittest.TestCase):
+    """The armed hand-off block, and what a read after ST's DFU Go says ran (DEV-1316)."""
+
+    def armed(self, marker=fb.ENTERED_ST_BOOTLOADER):
+        b = FakeSwdBench()
+        # as the boot stage leaves it when it enters ST's bootloader
+        b.put_handoff(fb.PIN_FLAG | fb.SOFTWARE_FLAG, 0, 0, marker)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIn("(ok)", b.arm_handoff())
+        return b
+
+    def verdict(self, b):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return b.handoff_verdict()
+
+    def test_arming_clears_the_cause_keeps_the_marker_and_seals(self):
+        b = self.armed()
+        h = fb.decode_handoff(b.read(fb.HANDOFF_ADDR, fb.HANDOFF_SIZE))
+        self.assertTrue(h.valid)
+        self.assertEqual(h.reset_cause, 0)
+        self.assertTrue(h.st_entered_marker, "the marker gives route 3: it must survive the arming")
+        self.assertEqual(b.mem[fb.HANDOFF_ADDR + 28], fb.HANDOFF_ARMED)
+        self.assertTrue(b.mem[fb.RCC_APB3ENR_ADDR] & (1 << 21) and b.mem[fb.PWR_DBPR_ADDR] & 1)
+
+    def test_untouched_block_is_dev1316_the_boot_stage_never_ran(self):
+        self.assertIn("did NOT run", self.verdict(self.armed()))
+
+    def test_reset_first_then_a_slot(self):
+        b = self.armed()
+        b.put_handoff(fb.PIN_FLAG | fb.SOFTWARE_FLAG, 0, 1, 0, fb.HANDOFF_ARMED)
+        self.assertIn("ran after the Go and started a slot", self.verdict(b))
+
+    def test_no_reset_first_still_counts_as_ran(self):
+        # e2a8eac9: no reset after the Go, so cause 0, but the start count and the check move
+        b = self.armed(marker=0)
+        b.put_handoff(0, 0, 1, 0, fb.HANDOFF_ARMED)
+        self.assertIn("without a reset first", self.verdict(b))
+
+    def test_back_into_st_bootloader(self):
+        b = self.armed()
+        b.put_handoff(fb.SOFTWARE_FLAG, 0, 0, fb.ENTERED_ST_BOOTLOADER, fb.HANDOFF_ARMED)
+        b.mem[fb.HANDOFF_ADDR + 4] = fb.SOFTWARE_FLAG     # a different cause: not as armed
+        self.assertIn("entered ST's bootloader again", self.verdict(b))
+
+    def test_word_7_gone_means_the_backup_registers_were_cleared(self):
+        b = self.armed()
+        b.mem[fb.HANDOFF_ADDR + 28] = 0
+        self.assertIn("cleared", self.verdict(b))
+
+
+class InfomemToWrite(unittest.TestCase):
+
+    def test_blank_unit_gets_the_master_copy(self):
+        with tempfile.TemporaryDirectory() as td:
+            master = Path(td) / "m.bin"
+            master.write_bytes(b"\x11" * fb.INFOMEM_SIZE)
+            b = FakeSwdBench(fb.BenchConfig(infomem_master=str(master)))
+            self.assertEqual(b.infomem_to_write(b"\xff" * fb.INFOMEM_SIZE), b"\x11" * fb.INFOMEM_SIZE)
+            own = b"\x22" * fb.INFOMEM_SIZE
+            self.assertEqual(b.infomem_to_write(own), own, "a unit's own infomem is kept")
+
+
 def snap(entries, images, layout=AB, infomem=b"\x01" * 16, boot="boot"):
     return fb.Snapshot("t", layout, (fb.make_page(1, list(entries)), fb.make_page(None)), images,
                        boot_sha=boot, infomem=infomem)

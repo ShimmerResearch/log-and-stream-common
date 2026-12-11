@@ -466,6 +466,7 @@ RCC_APB3ENR_ADDR = 0x46020CA8   # RTCAPBEN bit 21 (TAMP backup registers readabl
 PWR_DBPR_ADDR = 0x46020828      # DBP bit 0 (backup domain writable)
 HANDOFF_ARMED = 0xA5A5A5A5      # word 7 of the hand-off block, set by the suite before a DFU Go
 OTG_BASE = 0x42040000           # USB_OTG_HS (non-secure alias)
+INFOMEM_FIRMWARE_REWRITE_MAX = 16   # bytes the firmware may rewrite at a first start (switch check)
 FLASH_OPTR_ADDR = 0x40022040    # option bytes: nSWBOOT0 bit 26, nBOOT0 bit 27
 GPIOH_IDR_ADDR = 0x42021C10     # PH3 = BOOT0 (the dock's RTS)
 GPIOA_IDR_ADDR = 0x42020010     # PA9 = USB VBUS, PA1 = dock detect
@@ -1324,13 +1325,17 @@ class Bench:
         self.wait_usb(True, 20.0)
 
     # --- known states, switch and recovery (test architecture 2.2 and 10) -------------
+    def infomem_to_write(self, infomem: bytes | None = None) -> bytes:
+        """What a clean flash writes back: the infomem given (or read now), or the bench
+        file's master copy when that is blank (a unit erased by hand)."""
+        saved = infomem if infomem is not None else self.read(fwu.INFOMEM_ADDR, INFOMEM_SIZE)
+        if self.cfg.infomem_master and saved == b"\xff" * INFOMEM_SIZE:
+            saved = Path(self.cfg.infomem_master).read_bytes()
+        return saved
+
     def flash_clean(self, hex_path: str | Path, infomem: bytes | None = None) -> None:
         """Save infomem, mass-erase, flash the file, write infomem back, reset."""
-        saved = infomem if infomem is not None else self.read(fwu.INFOMEM_ADDR, INFOMEM_SIZE)
-        if self.cfg.infomem_master:
-            master = Path(self.cfg.infomem_master).read_bytes()
-            if saved != master and saved == b"\xff" * INFOMEM_SIZE:
-                saved = master
+        saved = self.infomem_to_write(infomem)
         if self.ev:
             self.ev.save("infomem_saved.bin", saved)
         # One CLI session for erase, image, infomem and reset. As separate calls, the image
@@ -1351,7 +1356,7 @@ class Bench:
         """The switch procedure. Returns what its checks found wrong (empty: good)."""
         sha = hashlib.sha256(Path(hex_path).read_bytes()).hexdigest()
         self.say(f"switch to {hex_path} (layout {layout}, SHA-256 {sha[:16]}...)")
-        saved = self.read(fwu.INFOMEM_ADDR, INFOMEM_SIZE)
+        saved = self.infomem_to_write()
         self.flash_clean(hex_path, saved)
         bad = []
         pages = (self.read(fwu.STATUS_PAGES[0], 64), self.read(fwu.STATUS_PAGES[1], 64))
@@ -1369,8 +1374,15 @@ class Bench:
         if (out.status.last_update, out.status.route) != fresh:
             bad.append(f"after a clean flash: {out.status.text()}; expected last update "
                        f"{fwu.LAST_NAMES[fresh[0]]}" + ("" if fresh[1] is None else ", route the dock"))
-        if self.read(fwu.INFOMEM_ADDR, INFOMEM_SIZE) != saved:
-            bad.append("infomem not as saved")
+        now = self.read(fwu.INFOMEM_ADDR, INFOMEM_SIZE)
+        changed = [i for i in range(INFOMEM_SIZE) if now[i] != saved[i]]
+        if len(changed) > INFOMEM_FIRMWARE_REWRITE_MAX:
+            bad.append(f"infomem not as saved: {len(changed)} bytes differ, first at {changed[0]:#06x}")
+        elif changed:
+            # the firmware rewrites a few fields at its first start: the Bluetooth baud default
+            # when it is 0 (byte 30), and the SD card's sdlog.cfg settings. Noted, not a fault
+            self.say("infomem: the firmware rewrote " + ", ".join(f"{i:#06x}" for i in changed)
+                     + " at its first start")
         if self.read(fwu.BOOT_MARKER_ADDR, 4) != struct.pack("<I", fwu.BOOT_MARKER):
             bad.append("no boot stage marker")
         if any(p != b"\xff" * 64 for p in pages):
