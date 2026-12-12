@@ -1,0 +1,20 @@
+{
+  "comment": "Copy to C:/hil/fwu-bench.json and fill in. Rig files stay out of the repository. See README.md.",
+  "usb_port": "COM7",
+  "release_hex": "C:\\hil\\fwu-images\\option2_copy\\c4f8d59a\\Release\\LogAndStream_Shimmer3R_combined.hex",
+  "layout": 2,
+  "stlink_cli": "C:\\Program Files\\STMicroelectronics\\STM32Cube\\STM32CubeProgrammer\\bin\\STM32_Programmer_CLI.exe",
+  "stlink_serial": null,
+  "dfu_port": "USB1",
+  "evidence_root": "C:\\hil\\fwu-runs",
+  "infomem_master": "C:\\hil\\fwu-images\\unit\\infomem_master.bin",
+  "baseline_hex": null,
+  "debug_hex": null,
+  "bt_classic_port": null,
+  "ble_mac": null,
+  "dock_port": null,
+  "attended": false,
+  "battery": "removable",
+  "test_builds": {},
+  "timeouts": {}
+}

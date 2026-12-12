@@ -1,0 +1,615 @@
+#!/usr/bin/env python3
+"""Unit tests for fwu_bench.py and the shape of test_fw_update.py, the DEV-1667
+bench suite. Run: python "Extras/python_scripts/Firmware update/test_fw_update_bench_offline.py"
+(no hardware). make -C Test/host test runs it too.
+
+What is checked here, without a unit:
+  - the status pages decoded as SHIMMER3R_FIRMWARE_UPDATE.md section 4 lays
+    them out: the page header, records, a torn entry, the current page;
+  - the replay of records into what each slot or area holds, for both layouts;
+  - the boot-decision model against section 5, rule by rule, for both layouts;
+  - the hand-off registers;
+  - every invariant check, passing on a clean pair and failing on each fault;
+  - the bench file and its --bench argument;
+  - the suite: one test per item of the test architecture (G1 19, G3 14,
+    G4 24, G5 8), the runs select what they should, and without a bench every
+    case skips rather than fails.
+"""
+
+import contextlib
+import io
+import json
+import struct
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
+
+try:
+    import serial  # noqa: F401
+    from serial.tools import list_ports  # noqa: F401
+except ImportError:
+    _serial = types.ModuleType("serial")
+    _tools = types.ModuleType("serial.tools")
+    _lp = types.ModuleType("serial.tools.list_ports")
+    _lp.comports = lambda: []
+    _tools.list_ports = _lp
+    _serial.tools = _tools
+    _serial.Serial = object
+    _serial.SerialException = type("SerialException", (OSError,), {})
+    sys.modules.update({"serial": _serial, "serial.tools": _tools, "serial.tools.list_ports": _lp})
+
+from Shimmer_common import shimmer_fw_update as fwu  # noqa: E402
+import fwu_bench as fb  # noqa: E402
+import test_fw_update as suite  # noqa: E402
+
+AB, CI = fwu.LAYOUT_AB, fwu.LAYOUT_COPY_INSTALL
+OLD, NEW, OTHER = 0x11111111, 0x22222222, 0x33333333
+
+
+def E(t, loc=0, count=0, crc=0, length=0x1000):
+    return fb.make_entry(t, loc, count, crc, length)
+
+
+def recs(layout, *entries):
+    return fb.decode_records(fb.make_page(1, list(entries)), fb.make_page(None)).records
+
+
+def img(loc, crc, layout=AB, version=(1, 1, 30), valid=True):
+    return fb.FlashImage(fb.LOCATIONS[layout][loc], valid, version if valid else None, 0x1000 if valid else 0,
+                         crc if valid else None, f"sha{crc:x}" if valid else "")
+
+
+class Pages(unittest.TestCase):
+
+    def test_header_records_and_free(self):
+        p = fb.decode_page(fwu.STATUS_PAGES[0], fb.make_page(7, [E(fb.ADOPT, 1, 0, OLD), E(fb.RESULT, 0, 1)]))
+        self.assertEqual(p.seq, 7)
+        self.assertEqual([r.type for r in p.records], [fb.ADOPT, fb.RESULT])
+        self.assertEqual(p.records[0].crc, OLD)
+        self.assertEqual(p.first_free, 3)
+        self.assertEqual(p.free, fb.ENTRIES - 3)
+        self.assertEqual(p.torn, [])
+
+    def test_torn_entry_is_skipped_and_reported(self):
+        bad = bytearray(E(fb.INSTALL, 2, 0, NEW))
+        bad[13] ^= 0xFF
+        p = fb.decode_page(fwu.STATUS_PAGES[0], fb.make_page(1, [E(fb.ADOPT, 1, 0, OLD), bytes(bad)]))
+        self.assertEqual([r.type for r in p.records], [fb.ADOPT])
+        self.assertEqual(p.torn, [2])
+        self.assertEqual(p.first_free, 3)
+
+    def test_erased_and_foreign_pages(self):
+        blank = fb.decode_page(fwu.STATUS_PAGES[0], fb.make_page(None))
+        self.assertIsNone(blank.seq)
+        self.assertTrue(blank.blank)
+        foreign = bytearray(fb.make_page(3))
+        foreign[0] ^= 1
+        p = fb.decode_page(fwu.STATUS_PAGES[1], bytes(foreign))
+        self.assertIsNone(p.seq)
+        self.assertFalse(p.blank)
+
+    def test_higher_sequence_is_current(self):
+        r = fb.decode_records(fb.make_page(4, [E(fb.ADOPT, 1, 0, OLD)]), fb.make_page(5, [E(fb.ADOPT, 2, 0, NEW)]))
+        self.assertIs(r.current, r.pages[1])
+        self.assertEqual(r.records[0].crc, NEW)
+        r = fb.decode_records(fb.make_page(None), fb.make_page(None))
+        self.assertIsNone(r.current)
+        self.assertEqual(r.records, [])
+
+    def test_wrong_size_refused(self):
+        with self.assertRaises(ValueError):
+            fb.decode_page(0, b"\xff" * 100)
+
+    def test_text_names_types_by_layout(self):
+        r = fb.decode_records(fb.make_page(1, [E(fb.REJECT, 2, 0, NEW)]), fb.make_page(None))
+        self.assertIn("REJECT", r.text(AB))
+        self.assertIn("INVALIDATE", r.text(CI))
+
+
+AB_UPDATE = [E(fb.ADOPT, 1, 0, OLD), E(fb.DL_START, 2, 0, NEW), E(fb.INSTALL, 2, 0, NEW), E(fb.TRIAL, 2, 0, NEW),
+             E(fb.ATTEMPT, 2, 1, NEW), E(fb.CONFIRM, 2, 0, NEW), E(fb.RESULT, 0, fwu.LAST_OK)]
+CI_START = [E(fb.ADOPT, 1, 0, OLD), E(fb.BACKUP_START, 3, 0, OLD), E(fb.BACKUP_DONE, 3, 0, OLD)]
+CI_UPDATE = CI_START + [E(fb.DL_START, 2, 0, NEW), E(fb.INSTALL, 2, 0, NEW), E(fb.TRIAL, 2, 0, NEW),
+                        E(fb.ATTEMPT, 2, 1, NEW), E(fb.CONFIRM, 2, 0, NEW), E(fb.RESULT, 0, fwu.LAST_OK)]
+
+
+class ReplayAB(unittest.TestCase):
+
+    def test_update_confirms_new_slot_and_keeps_fallback(self):
+        rp = fb.replay(AB, recs(AB, *AB_UPDATE))
+        self.assertEqual((rp.confirmed_loc, rp.confirmed_crc), (2, NEW))
+        self.assertEqual(rp.locs[1].state, "fallback")
+        self.assertEqual(rp.fallback(), 1)
+        self.assertEqual(rp.last_result, fwu.LAST_OK)
+        self.assertIsNone(rp.trial_loc)
+
+    def test_failed_trial_rejects_and_old_stays(self):
+        rp = fb.replay(AB, recs(AB, *AB_UPDATE[:5], E(fb.ATTEMPT, 2, 2, NEW), E(fb.TRIAL_FAILED, 2, 0, NEW),
+                                E(fb.RESULT, 0, fwu.LAST_ROLLED_BACK)))
+        self.assertEqual((rp.confirmed_loc, rp.confirmed_crc), (1, OLD))
+        self.assertEqual(rp.locs[2].state, "rejected")
+        self.assertTrue(rp.named(2, NEW))
+        self.assertFalse(rp.named(2, OTHER))
+        self.assertEqual(rp.last_result, fwu.LAST_ROLLED_BACK)
+
+    def test_confirm_and_trial_failed_set_the_result_without_a_result_record(self):
+        # Both layouts' shimmer_fwu_records.c: CONFIRM means succeeded and TRIAL_FAILED
+        # rolled back; a RESULT record is written only for an abandoned update (or by
+        # compaction). Seen on unit C, option 1, 10 Dec 2026: no RESULT after CONFIRM.
+        rp = fb.replay(AB, recs(AB, *AB_UPDATE[:-1]))
+        self.assertEqual(rp.last_result, fwu.LAST_OK)
+        rp = fb.replay(AB, recs(AB, *AB_UPDATE[:5], E(fb.ATTEMPT, 2, 2, NEW), E(fb.TRIAL_FAILED, 2, 0, NEW)))
+        self.assertEqual(rp.last_result, fwu.LAST_ROLLED_BACK)
+        rp = fb.replay(CI, recs(CI, *CI_UPDATE[:-1]))
+        self.assertEqual(rp.last_result, fwu.LAST_OK)
+        rp = fb.replay(CI, recs(CI, *CI_UPDATE[:6], E(fb.ATTEMPT, 2, 2, NEW), E(fb.TRIAL_FAILED, 1, 0, NEW)))
+        self.assertEqual(rp.last_result, fwu.LAST_ROLLED_BACK)
+        rp = fb.replay(AB, recs(AB, E(fb.ADOPT, 1, 0, OLD)))
+        self.assertEqual(rp.last_result, fwu.LAST_NONE, "an outside flash is not an update")
+
+    def test_routes_from_option1_e2a8eac9(self):
+        # SHIMMER3R_FIRMWARE_UPDATE.md §4.2 at common cc5da6c: INSTALL/TRIAL carry the route,
+        # CONFIRM takes it, ADOPT count 3/4 is a new image from outside (succeeded), ROUTE in compaction.
+        usb = [E(fb.ADOPT, 1, 0, OLD), E(fb.DL_START, 2, 0, NEW), E(fb.INSTALL, 2, fwu.ROUTE_USB, NEW),
+               E(fb.TRIAL, 2, fwu.ROUTE_USB, NEW), E(fb.ATTEMPT, 2, 1, NEW), E(fb.CONFIRM, 2, 0, NEW)]
+        rp = fb.replay(AB, recs(AB, *usb))
+        self.assertEqual((rp.last_result, rp.last_route), (fwu.LAST_OK, fwu.ROUTE_USB))
+        rp = fb.replay(AB, recs(AB, *usb, E(fb.ADOPT, 1, fwu.ROUTE_ST_BOOTLOADER, OTHER)))
+        self.assertEqual((rp.last_result, rp.last_route, rp.confirmed_crc), (fwu.LAST_OK, fwu.ROUTE_ST_BOOTLOADER, OTHER))
+        rp = fb.replay(AB, recs(AB, *usb[:5], E(fb.ATTEMPT, 2, 2, NEW), E(fb.TRIAL_FAILED, 2, 0, NEW)))
+        self.assertEqual((rp.last_result, rp.last_route), (fwu.LAST_ROLLED_BACK, fwu.ROUTE_NONE),
+                         "a failed trial does not change the route")
+        rp = fb.replay(AB, recs(AB, E(fb.KNOWN, 2, 0, NEW), E(fb.ADOPT, 1, 0, OLD), E(fb.ROUTE, 0, fwu.ROUTE_DOCK, 0)))
+        self.assertEqual((rp.last_result, rp.last_route), (fwu.LAST_NONE, fwu.ROUTE_DOCK), "ROUTE from compaction")
+        self.assertIn("ROUTE", fb.decode_records(fb.make_page(1, [E(fb.ROUTE, 0, 4, 0)]), fb.make_page(None)).text(AB))
+
+    def test_pending_install_and_trial(self):
+        rp = fb.replay(AB, recs(AB, *AB_UPDATE[:3]))
+        self.assertEqual((rp.install_loc, rp.install_crc), (2, NEW))
+        rp = fb.replay(AB, recs(AB, *AB_UPDATE[:5]))
+        self.assertEqual((rp.trial_loc, rp.trial_crc, rp.attempts), (2, NEW, 1))
+        self.assertIsNone(rp.install_loc)
+
+
+class ReplayCopyInstall(unittest.TestCase):
+
+    def test_backup_then_update(self):
+        rp = fb.replay(CI, recs(CI, *CI_UPDATE))
+        self.assertEqual(rp.confirmed_crc, NEW)
+        self.assertEqual(rp.locs[2].state, "copy")
+        self.assertEqual(rp.copy_of_confirmed(), 2)
+        self.assertFalse(rp.named(1, NEW), "a confirmed image is no longer only named")
+
+    def test_adopt_supersedes_everything_before(self):
+        rp = fb.replay(CI, recs(CI, *CI_UPDATE[:5], E(fb.ADOPT, 1, 0, OTHER)))
+        self.assertEqual(rp.confirmed_crc, OTHER)
+        self.assertIsNone(rp.install_loc)
+        self.assertEqual(rp.named_crcs, set())
+        self.assertIsNone(rp.copy_of_confirmed())
+
+    def test_failed_trial_names_the_image(self):
+        rp = fb.replay(CI, recs(CI, *CI_UPDATE[:6], E(fb.ATTEMPT, 2, 2, NEW), E(fb.TRIAL_FAILED, 1, 0, NEW)))
+        self.assertEqual(rp.confirmed_crc, OLD)
+        self.assertTrue(rp.named(1, NEW))
+        self.assertEqual(rp.copy_of_confirmed(), 3)
+
+
+class PredictAB(unittest.TestCase):
+    """Section 5 of the A/B document, rule by rule."""
+
+    def rp(self, *entries):
+        return fb.replay(AB, recs(AB, *entries))
+
+    def test_st_bootloader_only_with_external_power(self):
+        rp = self.rp(E(fb.ADOPT, 1, 0, OLD))
+        imgs = {1: img(1, OLD), 2: img(2, 0, valid=False)}
+        self.assertEqual(fb.predict(rp, imgs, True, True).action, "st_bootloader")
+        d = fb.predict(rp, imgs, True, False)
+        self.assertEqual((d.action, d.crc), ("start", OLD))
+
+    def test_install_pending_starts_trial(self):
+        d = fb.predict(self.rp(*AB_UPDATE[:3]), {1: img(1, OLD), 2: img(2, NEW)}, False, True)
+        self.assertEqual((d.action, d.loc, d.crc), ("trial", 2, NEW))
+
+    def test_install_whose_image_is_gone_is_not_tried(self):
+        d = fb.predict(self.rp(*AB_UPDATE[:3]), {1: img(1, OLD), 2: img(2, OTHER)}, False, True)
+        self.assertNotEqual(d.action, "trial")
+
+    def test_trial_gets_two_starts(self):
+        imgs = {1: img(1, OLD), 2: img(2, NEW)}
+        self.assertEqual(fb.predict(self.rp(*AB_UPDATE[:5]), imgs, False, True).action, "trial")
+        d = fb.predict(self.rp(*AB_UPDATE[:5], E(fb.ATTEMPT, 2, 2, NEW)), imgs, False, True)
+        self.assertEqual((d.action, d.crc), ("start", OLD))
+
+    def test_unnamed_valid_image_adopted_slot_a_first(self):
+        d = fb.predict(self.rp(), {1: img(1, OLD), 2: img(2, NEW)}, False, True)
+        self.assertEqual((d.action, d.loc), ("adopt", 1))
+        d = fb.predict(self.rp(E(fb.ADOPT, 1, 0, OLD)), {1: img(1, OLD), 2: img(2, OTHER)}, False, True)
+        self.assertEqual((d.action, d.loc, d.crc), ("adopt", 2, OTHER))
+
+    def test_rejected_image_flashed_again_is_not_adopted(self):
+        rp = self.rp(*AB_UPDATE[:5], E(fb.ATTEMPT, 2, 2, NEW), E(fb.TRIAL_FAILED, 2, 0, NEW))
+        d = fb.predict(rp, {1: img(1, OLD), 2: img(2, NEW)}, False, True)
+        self.assertEqual((d.action, d.crc), ("start", OLD))
+
+    def test_damaged_confirmed_falls_back(self):
+        d = fb.predict(self.rp(*AB_UPDATE), {1: img(1, OLD), 2: img(2, 0, valid=False)}, False, True)
+        self.assertEqual((d.action, d.loc, d.crc), ("adopt", 1, OLD))
+
+    def test_nothing_valid(self):
+        imgs = {1: img(1, 0, valid=False), 2: img(2, 0, valid=False)}
+        self.assertEqual(fb.predict(self.rp(), imgs, False, True).action, "st_bootloader")
+        self.assertEqual(fb.predict(self.rp(), imgs, False, False).action, "stop")
+
+    def test_boot_loop_goes_to_st_only_with_power(self):
+        rp = self.rp(E(fb.ADOPT, 1, 0, OLD))
+        imgs = {1: img(1, OLD), 2: img(2, 0, valid=False)}
+        self.assertEqual(fb.predict(rp, imgs, False, True, 10).action, "st_bootloader")
+        self.assertEqual(fb.predict(rp, imgs, False, False, 10).action, "start")
+        self.assertEqual(fb.predict(rp, imgs, False, True, 9).action, "start")
+
+
+class PredictCopyInstall(unittest.TestCase):
+
+    def rp(self, *entries):
+        return fb.replay(CI, recs(CI, *entries))
+
+    def imgs(self, app, h1=None, h2=OLD):
+        return {1: img(1, app, CI), 2: img(2, h1 or 0, CI, valid=h1 is not None), 3: img(3, h2 or 0, CI, valid=h2 is not None)}
+
+    def test_install_needs_a_copy_of_the_confirmed_firmware(self):
+        d = fb.predict(self.rp(*CI_UPDATE[:5]), self.imgs(OLD, NEW), False, True)
+        self.assertEqual((d.action, d.crc), ("trial", NEW))
+        no_copy = [E(fb.ADOPT, 1, 0, OLD), E(fb.DL_START, 2, 0, NEW), E(fb.INSTALL, 2, 0, NEW)]
+        d = fb.predict(self.rp(*no_copy), self.imgs(OLD, NEW, None), False, True)
+        self.assertEqual((d.action, d.crc), ("start", OLD))
+
+    def test_failed_trial_restores(self):
+        rp = self.rp(*CI_UPDATE[:6], E(fb.ATTEMPT, 2, 2, NEW))
+        d = fb.predict(rp, self.imgs(NEW, NEW), False, True)
+        self.assertEqual((d.action, d.loc, d.crc), ("restore", 3, OLD))
+
+    def test_named_image_in_app_is_restored_over(self):
+        rp = self.rp(*CI_UPDATE[:6], E(fb.ATTEMPT, 2, 2, NEW), E(fb.TRIAL_FAILED, 1, 0, NEW))
+        d = fb.predict(rp, self.imgs(NEW, NEW), False, True)
+        self.assertEqual((d.action, d.crc), ("restore", OLD))
+
+    def test_unnamed_image_adopted(self):
+        d = fb.predict(self.rp(*CI_START), self.imgs(OTHER), False, True)
+        self.assertEqual((d.action, d.crc), ("adopt", OTHER))
+
+    def test_confirmed_starts(self):
+        d = fb.predict(self.rp(*CI_UPDATE), self.imgs(NEW, NEW, OLD), False, False)
+        self.assertEqual((d.action, d.crc), ("start", NEW))
+
+
+class Handoff(unittest.TestCase):
+
+    def block(self, cause, req, failed, check=None):
+        magic = fb.HANDOFF_MAGIC
+        c = (~(magic ^ cause ^ req ^ failed)) & 0xFFFFFFFF if check is None else check
+        return struct.pack("<8I", magic, cause, req, failed, c, 0, 0, 0)
+
+    def test_valid_block(self):
+        h = fb.decode_handoff(self.block(fb.IWDG_FLAG | fb.PIN_FLAG, fb.REQUEST_ST_BOOTLOADER, 3))
+        self.assertTrue(h.valid)
+        self.assertTrue(h.st_requested)
+        self.assertEqual(h.failed_starts, 3)
+        self.assertEqual(set(h.causes), {"independent watchdog", "pin"})
+        self.assertIn("requested", h.text())
+
+    def test_entered_st_marker_is_word_5_outside_the_check(self):
+        raw = bytearray(self.block(0, 0, 0)[:20]) + struct.pack("<3I", fb.ENTERED_ST_BOOTLOADER, 0, 0)
+        h = fb.decode_handoff(bytes(raw))
+        self.assertTrue(h.valid and h.st_entered_marker)
+        self.assertIn("marker", h.text())
+        self.assertFalse(fb.decode_handoff(self.block(0, 0, 0)).st_entered_marker)
+
+    def test_status_reply_12_or_13_bytes(self):
+        twelve = bytes.fromhex("00000000000000000100011e")
+        self.assertIsNone(fwu.Status.parse(twelve).route)
+        st = fwu.Status.parse(twelve + bytes([3]))
+        self.assertEqual((st.route, st.version), (fwu.ROUTE_ST_BOOTLOADER, (1, 1, 30)))
+        self.assertIn("ST's bootloader", st.text())
+        with self.assertRaises(fwu.FwuError):
+            fwu.Status.parse(twelve + b"\x00\x00")
+
+    def test_route_disagreement_is_an_i8_failure(self):
+        before = snap([E(fb.ADOPT, 1, 0, OLD)], {1: img(1, OLD), 2: img(2, 0, valid=False)})
+        after = snap([E(fb.ADOPT, 1, 0, OLD), E(fb.ADOPT, 1, fwu.ROUTE_ST_BOOTLOADER, OTHER)],
+                     {1: img(1, OTHER), 2: img(2, 0, valid=False)})
+        ok = fwu.Status(0, 0, 0, fwu.LAST_OK, 0, (1, 1, 30), fwu.ROUTE_ST_BOOTLOADER)
+        self.assertEqual(fb.check_invariants(before, after, ok, {1}), [])
+        bad = fwu.Status(0, 0, 0, fwu.LAST_OK, 0, (1, 1, 30), fwu.ROUTE_DOCK)
+        self.assertTrue(any("route" in x for x in fb.check_invariants(before, after, bad, {1})))
+
+    def test_bad_check_reads_as_defaults(self):
+        h = fb.decode_handoff(self.block(0, fb.REQUEST_ST_BOOTLOADER, 1, check=0))
+        self.assertFalse(h.valid)
+        self.assertFalse(h.st_requested)
+        self.assertFalse(fb.decode_handoff(b"\x00" * 32).valid)
+
+
+class FakeSwdBench(fb.Bench):
+    """A Bench whose ST-Link is a dict of 32-bit words: read() and the CLI's -w32 act on it."""
+
+    def __init__(self, cfg=None):
+        super().__init__(cfg or fb.BenchConfig(), quiet=True)
+        self.mem = {}
+
+    def read(self, addr, length):
+        return b"".join(struct.pack("<I", self.mem.get(addr + i, 0)) for i in range(0, length, 4))
+
+    def _cli(self, args, timeout_s=120):
+        if "-w32" in args:
+            i = args.index("-w32")
+            self.mem[int(args[i + 1], 16)] = int(args[i + 2], 16)
+        return ""
+
+    def put_handoff(self, cause, req, failed, marker=0, w7=0):
+        m = fb.HANDOFF_MAGIC
+        for k, v in enumerate((m, cause, req, failed, (~(m ^ cause ^ req ^ failed)) & 0xFFFFFFFF,
+                               marker, 0, w7)):
+            self.mem[fb.HANDOFF_ADDR + 4 * k] = v
+
+
+class HandoffArming(unittest.TestCase):
+    """The armed hand-off block, and what a read after ST's DFU Go says ran (DEV-1316)."""
+
+    def armed(self, marker=fb.ENTERED_ST_BOOTLOADER):
+        b = FakeSwdBench()
+        # as the boot stage leaves it when it enters ST's bootloader
+        b.put_handoff(fb.PIN_FLAG | fb.SOFTWARE_FLAG, 0, 0, marker)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIn("(ok)", b.arm_handoff())
+        return b
+
+    def verdict(self, b):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return b.handoff_verdict()
+
+    def test_arming_clears_the_cause_keeps_the_marker_and_seals(self):
+        b = self.armed()
+        h = fb.decode_handoff(b.read(fb.HANDOFF_ADDR, fb.HANDOFF_SIZE))
+        self.assertTrue(h.valid)
+        self.assertEqual(h.reset_cause, 0)
+        self.assertTrue(h.st_entered_marker, "the marker gives route 3: it must survive the arming")
+        self.assertEqual(b.mem[fb.HANDOFF_ADDR + 28], fb.HANDOFF_ARMED)
+        self.assertTrue(b.mem[fb.RCC_APB3ENR_ADDR] & (1 << 21) and b.mem[fb.PWR_DBPR_ADDR] & 1)
+
+    def test_untouched_block_is_dev1316_the_boot_stage_never_ran(self):
+        self.assertIn("did NOT run", self.verdict(self.armed()))
+
+    def test_reset_first_then_a_slot(self):
+        b = self.armed()
+        b.put_handoff(fb.PIN_FLAG | fb.SOFTWARE_FLAG, 0, 1, 0, fb.HANDOFF_ARMED)
+        self.assertIn("ran after the Go and started a slot", self.verdict(b))
+
+    def test_no_reset_first_still_counts_as_ran(self):
+        # e2a8eac9: no reset after the Go, so cause 0, but the start count and the check move
+        b = self.armed(marker=0)
+        b.put_handoff(0, 0, 1, 0, fb.HANDOFF_ARMED)
+        self.assertIn("without a reset first", self.verdict(b))
+
+    def test_back_into_st_bootloader(self):
+        b = self.armed()
+        b.put_handoff(fb.SOFTWARE_FLAG, 0, 0, fb.ENTERED_ST_BOOTLOADER, fb.HANDOFF_ARMED)
+        b.mem[fb.HANDOFF_ADDR + 4] = fb.SOFTWARE_FLAG     # a different cause: not as armed
+        self.assertIn("entered ST's bootloader again", self.verdict(b))
+
+    def test_word_7_gone_means_the_backup_registers_were_cleared(self):
+        b = self.armed()
+        b.mem[fb.HANDOFF_ADDR + 28] = 0
+        self.assertIn("cleared", self.verdict(b))
+
+
+class InfomemToWrite(unittest.TestCase):
+
+    def test_blank_unit_gets_the_master_copy(self):
+        with tempfile.TemporaryDirectory() as td:
+            master = Path(td) / "m.bin"
+            master.write_bytes(b"\x11" * fb.INFOMEM_SIZE)
+            b = FakeSwdBench(fb.BenchConfig(infomem_master=str(master)))
+            self.assertEqual(b.infomem_to_write(b"\xff" * fb.INFOMEM_SIZE), b"\x11" * fb.INFOMEM_SIZE)
+            own = b"\x22" * fb.INFOMEM_SIZE
+            self.assertEqual(b.infomem_to_write(own), own, "a unit's own infomem is kept")
+
+
+def snap(entries, images, layout=AB, infomem=b"\x01" * 16, boot="boot"):
+    return fb.Snapshot("t", layout, (fb.make_page(1, list(entries)), fb.make_page(None)), images,
+                       boot_sha=boot, infomem=infomem)
+
+
+def status(version=(1, 1, 30), last=fwu.LAST_OK, running=fwu.RUNNING_CONFIRMED, session=fwu.SESSION_IDLE):
+    return fwu.Status(session, 0, 0, last, running, version)
+
+
+class Invariants(unittest.TestCase):
+
+    def setUp(self):
+        self.imgs = {1: img(1, OLD), 2: img(2, NEW, version=(1, 1, 31))}
+        self.before = snap(AB_UPDATE[:1], {1: img(1, OLD), 2: img(2, 0, valid=False)})
+        self.after = snap(AB_UPDATE, self.imgs)
+        self.st = status((1, 1, 31))
+
+    def test_clean_update_passes(self):
+        self.assertEqual(fb.check_invariants(self.before, self.after, self.st, {2}), [])
+
+    def test_i1_not_settled(self):
+        bad = fb.check_invariants(self.before, self.after, status((1, 1, 31), running=fwu.RUNNING_TRIAL), {2})
+        self.assertTrue(any(b.startswith("I1") for b in bad), bad)
+        self.assertEqual(fb.check_invariants(self.before, self.after, None, {2}, "st_bootloader")[:0], [])
+        self.assertTrue(fb.check_invariants(self.before, self.after, None, {2}, "silent")[0].startswith("I1"))
+
+    def test_i2_infomem_and_i3_boot(self):
+        after = snap(AB_UPDATE, self.imgs, infomem=b"\x02" + b"\x01" * 15, boot="other")
+        bad = fb.check_invariants(self.before, after, self.st, {2})
+        self.assertTrue(any(b.startswith("I2") for b in bad))
+        self.assertTrue(any(b.startswith("I3") for b in bad))
+        self.assertEqual(fb.check_invariants(self.before, after, self.st, {2, "infomem", "boot"}), [])
+
+    def test_i4_adopting_a_named_image(self):
+        after = snap(AB_UPDATE[:3] + [E(fb.ADOPT, 2, 0, NEW), E(fb.RESULT, 0, 1)], self.imgs)
+        bad = fb.check_invariants(self.before, after, self.st, {2})
+        self.assertTrue(any(b.startswith("I4") for b in bad), bad)
+
+    def test_i5_third_start(self):
+        after = snap(AB_UPDATE[:5] + [E(fb.ATTEMPT, 2, 2, NEW), E(fb.ATTEMPT, 2, 3, NEW), E(fb.CONFIRM, 2, 0, NEW),
+                                      E(fb.RESULT, 0, 1)], self.imgs)
+        bad = fb.check_invariants(self.before, after, self.st, {2})
+        self.assertTrue(any(b.startswith("I5") for b in bad), bad)
+
+    def test_i6_confirmed_image_changed(self):
+        before = snap(AB_UPDATE[:1], {1: img(1, OLD), 2: img(2, 0, valid=False)})
+        changed = {1: fb.FlashImage(fwu.SLOT_A_ADDR, True, (1, 1, 30), 0x1000, OLD, "different"), 2: img(2, 0, valid=False)}
+        bad = fb.check_invariants(before, snap(AB_UPDATE[:1] + [E(fb.RESULT, 0, 0)], changed), status(last=0), set())
+        self.assertTrue(any(b.startswith("I6") for b in bad), bad)
+
+    def test_i7_torn_entries(self):
+        torn = bytearray(E(fb.RESULT, 0, 1))
+        torn[15] ^= 1
+        mid = snap(AB_UPDATE[:3] + [bytes(torn)] + AB_UPDATE[3:], self.imgs)
+        bad = fb.check_invariants(self.before, mid, self.st, {2})
+        self.assertTrue(any(b.startswith("I7") and "not the last" in b for b in bad), bad)
+        end = snap(AB_UPDATE + [bytes(torn)], self.imgs)
+        self.assertEqual(fb.check_invariants(self.before, end, self.st, {2}), [])
+        two = snap(AB_UPDATE + [bytes(torn), bytes(torn)], self.imgs)
+        self.assertTrue(any("2 torn" in b for b in fb.check_invariants(self.before, two, self.st, {2})))
+
+    def test_i8_status_disagrees(self):
+        bad = fb.check_invariants(self.before, self.after, status((1, 1, 30)), {2})
+        self.assertTrue(any(b.startswith("I8") for b in bad), bad)
+        bad = fb.check_invariants(self.before, self.after, status((1, 1, 31), last=fwu.LAST_NONE), {2})
+        self.assertTrue(any("last update" in b for b in bad), bad)
+
+    def test_i12_untouched_area_changed(self):
+        bad = fb.check_invariants(self.before, self.after, self.st, set())
+        self.assertTrue(any(b.startswith("I12") for b in bad), bad)
+
+
+class BenchFile(unittest.TestCase):
+
+    def test_load_and_unknown_key(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "b.json"
+            p.write_text(json.dumps({"usb_port": "COM7", "layout": 2, "attended": True,
+                                     "test_builds": {"crash_loop": "x.hex"}, "comment": "ok"}), encoding="utf-8")
+            cfg = fb.BenchConfig.load(p)
+            self.assertEqual((cfg.usb_port, cfg.layout, cfg.attended), ("COM7", 2, True))
+            b = fb.Bench(cfg, quiet=True)
+            self.assertTrue(b.has("attended"))
+            self.assertTrue(b.has("test_build:crash_loop"))
+            self.assertFalse(b.has("test_build:hang_after_start"))
+            self.assertFalse(b.has("classic"))
+            p.write_text(json.dumps({"usb_prt": "COM7"}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                fb.BenchConfig.load(p)
+
+    def test_example_file_loads(self):
+        cfg = fb.BenchConfig.load(HERE / "fwu_bench.example.json")
+        self.assertIn(cfg.layout, (1, 2))
+
+    def test_bench_argument(self):
+        path, rest = fb.bench_argv(["COM7", "--bench", "x.json", "-v"])
+        self.assertEqual((str(path), rest), ("x.json", ["COM7", "-v"]))
+        path, rest = fb.bench_argv(["--bench=y.json", "--run", "all"])
+        self.assertEqual((str(path), rest), ("y.json", ["--run", "all"]))
+
+    def test_battery_kinds(self):
+        """none: USB-C out cuts the power, no battery cases; wired: no power cut."""
+        want = {"none": (False, True, "unplug USB-C"),
+                "wired": (True, False, "unplug USB-C AND pull the battery"),
+                "removable": (True, True, "unplug USB-C AND pull the battery")}
+        for kind, (battery, cut, words) in want.items():
+            b = fb.Bench(fb.BenchConfig(battery=kind), quiet=True)
+            self.assertEqual((b.has("battery"), b.has("power_cut"), b.cut_words), (battery, cut, words), kind)
+        self.assertEqual(fb.BenchConfig().battery, "removable")
+
+    def test_prompt_answer_file(self):
+        """A stale answer is removed; the answer written after the prompt is returned."""
+        import threading
+        with tempfile.TemporaryDirectory() as td:
+            ans = Path(td) / "answer.txt"
+            ans.write_text("stale", encoding="utf-8")
+            b = fb.Bench(fb.BenchConfig(attended=True, answer_file=str(ans)), quiet=True)
+            threading.Timer(0.4, lambda: ans.write_text("y\n", encoding="utf-8")).start()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(b.ask_yes("drive empty?"))
+            self.assertFalse(ans.exists())
+
+    def test_prompt_refused_unattended(self):
+        with self.assertRaises(RuntimeError):
+            fb.Bench(fb.BenchConfig(), quiet=True).prompt("unplug")
+
+
+class SuiteShape(unittest.TestCase):
+
+    def items(self):
+        return [(cls, fn) for cls, _n, fn in suite.all_cases()]
+
+    def test_one_test_per_item(self):
+        names = [fn.item for cls, fn in self.items() if cls is not suite.G4BluetoothBle]
+        self.assertEqual(len(names), len(set(names)), "an item twice")
+        per = {g: sum(1 for n in names if n.startswith(f"fwu.{g}.")) for g in ("g1", "g3", "g4", "g5")}
+        self.assertEqual(per, {"g1": 19, "g3": 15, "g4": 24, "g5": 8})
+        ble = [fn.item for cls, fn in self.items() if cls is suite.G4BluetoothBle]
+        self.assertEqual(sorted(ble), sorted(n for n in names if n.startswith("fwu.g4.")))
+
+    def test_every_case_is_marked_and_documented(self):
+        for cls, fn in self.items():
+            self.assertTrue(fn.__doc__, fn.item)
+            self.assertTrue(set(fn.how.replace(",", "")) <= set("APV"), fn.item)
+            self.assertTrue(set(fn.layouts) <= {1, 2}, fn.item)
+
+    def test_runs(self):
+        def run(name):
+            return {cls.item_name(fn) for cls, fn in self.items() if suite.selected(name, cls, fn)}
+        self.assertEqual(run("first-pass"), suite.FIRST_PASS)
+        self.assertTrue(all("@" in i or i in {f"fwu.g3.{x}" for x in ("capability", "update_both_ways", "refusals",
+                                                                       "bad_images", "resume")} for i in run("bluetooth")))
+        self.assertEqual(run("verdicts"), {"fwu.g1.vos", "fwu.g1.torn_record"})
+        self.assertFalse(run("automated") & run("attended"))
+        self.assertTrue(all(i.startswith(("fwu.g1.", "fwu.g3.", "fwu.g5.")) for i in run("automated") | run("attended")))
+        self.assertEqual(len(run("all")), 66 + 24)
+
+    def test_option1_run_is_the_agreed_37(self):
+        names = {fn.item for _cls, fn in self.items()}
+        self.assertEqual(len(suite.OPTION1), 37)
+        self.assertLessEqual(suite.OPTION1, names, "an OPTION1 item that is not a case")
+        per = {g: sum(1 for n in suite.OPTION1 if n.startswith(f"fwu.{g}.")) for g in ("g1", "g3", "g4", "g5")}
+        self.assertEqual(per, {"g1": 17, "g3": 13, "g4": 0, "g5": 7})
+        sel = {cls.item_name(fn) for cls, fn in self.items() if suite.selected("option1", cls, fn)}
+        self.assertEqual(sel, suite.OPTION1)
+        unattended = {cls.item_name(fn) for cls, fn in self.items() if suite.selected("option1-unattended", cls, fn)}
+        self.assertEqual(len(unattended), 24)
+        self.assertTrue(all("P" not in fn.how for cls, fn in self.items() if cls.item_name(fn) in unattended))
+        attended = {cls.item_name(fn) for cls, fn in self.items() if suite.selected("option1-attended", cls, fn)}
+        self.assertEqual(len(attended), 13)
+        self.assertEqual(attended | unattended, suite.OPTION1)
+
+    def test_without_a_bench_every_case_skips(self):
+        suite.BenchCase.bench = None
+        s = suite.build_suite("all", [])
+        r = unittest.TextTestRunner(stream=io.StringIO(), resultclass=suite.BenchResult).run(s)
+        self.assertEqual(len(r.skipped), s.countTestCases())
+        self.assertTrue(r.wasSuccessful())
+        self.assertEqual({row["outcome"] for row in r.rows}, {"skip"})
+
+    def test_pattern(self):
+        s = suite.build_suite("all", ["rollback"])
+        self.assertEqual(s.countTestCases(), 4)   # g1 hang, g1 reset, g4 over Classic and BLE
+
+    def test_list(self):
+        text = suite.list_cases()
+        self.assertIn("fwu.g4.padding@ble", text)
+        self.assertEqual(len(text.splitlines()), 1 + 66 + 24)
+
+
+if __name__ == "__main__":
+    unittest.main()

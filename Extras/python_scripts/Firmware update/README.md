@@ -1,0 +1,110 @@
+# Firmware update (Shimmer3R, DEV-699 and DEV-1178)
+
+Host-side tools and tests for the Shimmer3R firmware update, over two links:
+
+- **USB-C:** dock component `0x0C`, described in `docs/SHIMMER3R_FIRMWARE_UPDATE.md` §7. That document is in the open DEV-699 pull requests (#296 copy-install, #298 A/B slots), not yet on `main`.
+- **Bluetooth Classic and BLE:** opcodes `0xE2`-`0xE8`, described in `docs/SHIMMER3R_FIRMWARE_UPDATE_BLUETOOTH.md`. That document is in the open DEV-1178 pull request (#303), not yet on `main`.
+
+All the testing for these is tracked in DEV-1667.
+
+| File | What |
+|---|---|
+| `../Shimmer_common/shimmer_fw_update.py` | The update client, shared by every script that needs it. See below. |
+| `test_fw_update.py` | **The bench suite:** one test per case of the DEV-1667 test architecture, run against a unit. See "Running the bench suite". |
+| `fwu_bench.py` | What the bench suite stands on: the status-page decoder, the boot-decision model, the invariant checks, the ST-Link and ST's DFU, operator prompts, evidence and recovery. Also a small command line (`state`, `records`, `switch`, `recover`). |
+| `fwu_bench.example.json` | An example bench file. Copy it to `C:\hil\fwu-bench.json` and fill it in. |
+| `test_fw_update_offline.py` | Unit tests for the image handling, the USB commands and the dock frames. |
+| `test_fw_update_bt_offline.py` | Unit tests for the Bluetooth commands and the host's retry rules, against the document's own bytes and a simulated unit. |
+| `test_fw_update_bench_offline.py` | Unit tests for `fwu_bench.py`, and checks on the suite's shape: one test per item, the runs, every case skipping without a bench. |
+
+The three `*_offline.py` files need no unit, and `make -C Test/host test` runs them, so CI does too.
+
+## The update client
+
+**What it does**
+
+- **USB:** the dock protocol frames on the unit's COM port, and the update commands over them.
+- **Bluetooth:** each command at its fixed length with its CRC-16, and every reply shape in every reply-CRC mode. It follows the host rules:
+  - resend after result 17;
+  - when nothing answers, reconnect and read the status;
+  - after three retries, abort.
+
+  It works over any serial-like link: the paired Classic COM port, or `Test/hil/rig/ble.BleSerial` for BLE.
+- **Choosing the image:** the image a host sends out of a release hex, for either flash layout.
+- **Test images:** images that fail in one chosen way.
+- **Running an update:** sending an image, with resume, and waiting through the reset for the outcome.
+- **ST-Link:** reading or erasing the update records.
+
+**Which image a host sends**
+
+- **A/B slots:** the build for the slot the unit is not running from. The capability reply names the running slot.
+- **Copy-install:** the image at `0x08008000`.
+
+`release_image()` picks the right one from either release file.
+
+**Test images.** These are made from a real build by changing its header or adding 16 bytes of code, then recomputing the CRC:
+
+- another version;
+- a bad CRC;
+- a wrong product, link address or magic;
+- an image that hangs at start-up;
+- an image that resets itself at start-up.
+
+## Running the bench suite
+
+**The bench.** One Shimmer3R with its battery, an ST-Link on its SWD pins, a USB-C cable and, for the Bluetooth cases, the PC's Bluetooth (the unit paired for Classic, and `bleak` for BLE). The unit runs one option at a time. To move it to the other option, run `fwu_bench.py switch`: it saves infomem, mass-erases the chip, flashes the other build and writes infomem back. Never just flash the other hex over it, because the two options keep different records in the same pages.
+
+**The bench file** (`C:\hil\fwu-bench.json`, or `--bench FILE`, or the `FWU_BENCH` variable) names the build under test (`release_hex` and its `layout`), the ST-Link and what else is wired. A case that needs something the file lacks skips and says what is missing:
+
+- `attended: true` when an operator is present, for the cases that ask for the USB cable, the battery, the SD card or the button;
+- `baseline_hex`, a release from before the boot stage;
+- `debug_hex`;
+- `test_builds` (`hang_after_start`, `crash_loop`);
+- `bt_classic_port`, `ble_mac` and `dock_port`.
+
+`battery` says what cuts the unit's power: `none` (no battery: unplugging USB-C cuts it), `wired` (the battery cannot be pulled, so the power-cut cases skip) or `removable` (the default). Cases that run on the battery skip on `none`.
+
+**Running it.** The unit's USB-C COM port comes first, as in the other on-device suites:
+
+```
+python test_fw_update.py COM7 --run first-pass -v
+python test_fw_update.py COM7 --run automated
+python test_fw_update.py COM7 --run attended
+python test_fw_update.py COM7 --run bluetooth
+python test_fw_update.py COM7 -k rollback
+python test_fw_update.py --list
+```
+
+| Run | What it runs |
+|---|---|
+| `first-pass` | The ten items that show an option works at all |
+| `automated` | Every G1, G3 and G5 item that needs no operator |
+| `attended` | Every G1, G3 and G5 item that prompts the operator |
+| `option1` | The 37 items that verify option 1's own code (`option1-unattended`: the 24 with no operator; `option1-attended`: the 13 with one) |
+| `verdicts` | `fwu.g1.vos` and `fwu.g1.torn_record` |
+| `bluetooth` | The G4 items, over Classic and over BLE, and the G3 first-pass items again: on an option N + Bluetooth build |
+| `all` | Everything |
+
+**How a case judges the unit.** It uses what the firmware reports and what the flash holds. The flash is read through the ST-Link without stopping the unit, and decoded on the PC from the documents, not from the C code. The two must agree. After each step the suite checks the invariants, and it compares what the boot stage did with what the model says it must.
+
+**Evidence and summary.** Each run writes a folder under `evidence_root`, with one folder per case. Each case folder holds every command and reply, every operator prompt, and the status pages before and after. The run's own folder holds `summary.txt` and `summary.json` (each item's result and the Jira ticket it ticks), and the timing tables.
+
+**Recovery.** When a case leaves the unit off the build under test, the suite puts it back:
+
+1. An update back over USB.
+2. If that fails, the release through the ST-Link.
+3. If that fails, a clean flash.
+
+If none of these brings the unit back, the run stops and reports it out of service.
+
+**What the bench taught (option 1, unit C, 10-11 Dec 2026).** The suite has run on a unit. These are how it behaves now, and why:
+
+- **ST's bootloader can lose the jump after a DFU Go (DEV-1316).** ST's ROM stops its USB for the leave, an SOF can overwrite its "jump" state, and it then idles with no USB presence at all; none of our code runs. Before each DFU Go the suite arms the hand-off block (resetCause 0, re-sealed; word 7 = `0xA5A5A5A5`; the entered-ST's-bootloader marker kept, since it gives route 3). If the unit does not come back, it captures the state first (VTOR, PC and R0-R3, RCC_CSR, FLASH_OPTR, the clock enables, the OTG_HS registers, the hand-off block and PH3 with their clocks on). It is scored DEV-1316 only with no USB presence, OTG `GAHBCFG` 0 with `DCTL.SDIS` set, and the armed block untouched: then an ST-Link reset, and the case's own checks assert the written image was adopted. Any other miss fails as a firmware fault. A designed entry into ST's bootloader has `GAHBCFG` 1, `SDIS` clear, and ST's DFU listed.
+- **The boot-loop limit.** Ten starts in a row that never reach healthy (about 42 s after a reset on unit C) send the unit to ST's bootloader, as designed. Every case therefore ends by waiting until the hand-off's `failedStarts` is 0.
+- **Flash is written with the core held in reset** (`mode=UR`). A hot-plug write races the running code, and some files (the Debug combined hex) failed every time with "failed to download Sector[0]".
+- **The dock's FTDI port is opened with DTR and RTS low** (`DockSerial(dock=True)`): they drive the unit's NRST and BOOT0. The USB-C CDC port must keep pyserial's default, DTR high, or the firmware does not answer.
+- **An image the records already name is never adopted again** (SHIMMER3R_FIRMWARE_UPDATE.md 4.2), so `outside_flash` takes the first version up whose CRC no record names.
+- **The firmware rewrites some infomem at its first start**: the Bluetooth baud default when it is 0, and the SD card's `sdlog.cfg` settings. The switch notes these rather than failing; the bench file's `infomem_master` should hold what the unit settles to.
+- **`battery`** in the bench file says what cuts the power (`none`, `wired`, `removable`), and **`answer_file`** lets an operator's answers come from a file, so a person relaying through a chat can drive the attended cases.
+
+The Bluetooth cases need an option N + Bluetooth build, which doesn't exist yet.
