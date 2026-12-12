@@ -487,6 +487,23 @@ The card has exactly one owner at a time: the MCU for logging, or the host as
 mass storage. Handing it over requires the current owner to quiesce first,
 which is what `LogAndStream_sdWaitAndAbort` does.
 
+On Shimmer3R the owner (`shimmerStatus.sdOwner`) also decides which host link
+runs, so only one of USB-C and the dock UART is up at a time:
+
+| Rule | Where |
+|---|---|
+| USB-C owns: USB up, dock UART off. The dock owns: dock UART up, USB off. No owner (the MCU): both off | `assignSdToUsb`, `assignSdToDock`, `releaseSdToMcu` |
+| The owner keeps the card while it stays connected; connecting the other changes nothing | `LogAndStream_setupDock` |
+| When the owner is removed, whatever is still connected takes over; with both connected and no owner (power-up), USB-C | `LogAndStream_setupDock` |
+| Removing both sets the owner back to the MCU, card or no card | `releaseSdToMcu` |
+| Sensing turns both links off; a link connected meanwhile is not started | `ShimSens_startSensing`, `LogAndStream_allowDockComms` |
+| When sensing stops, only the owner's link comes back; an owner no longer connected is settled by the dock set-up task | `LogAndStream_restoreOwnerComms` (DEV-1650) |
+
+Both links feed one command parser (`ShimDock_rxCallback`), which does not
+record where a byte came from, and replies go to USB whenever it is up. Two
+links up at once would mix two hosts' commands, so the rules above must hold
+after every transition.
+
 > **A stale card state across a re-dock is a real failure mode on Shimmer3R.**
 > `Board_sd2Mcu()` is what re-establishes MCU ownership, and omitting it after
 > a power cycle of the card leaves the SDMMC peripheral pointing at a card that
@@ -532,6 +549,7 @@ not start and stop logging repeatedly. Dock/USB state changes are debounced at
   | `platform_sleepWhenNoTask` | yes (LPM3) | yes (Sleep / WFI; none while a USB host has the device configured, DEV-192) | no-op (busy loop) |
   | `platform_ledTickElapsedRtcTicks` | yes (`main.c`) | yes (`tim.c`) | 0 |
   | `platform_ledTickShift` | yes (`main.c`) | yes (`tim.c`) | no-op |
+  | `platform_watchdogLongOperationBegin`, `platform_watchdogLongOperationEnd` | **no** (no hardware watchdog) | yes (`main.c`, DEV-699) | no-op |
 
   The last two rows were checked at `shimmer3-firmware` @ `5e31618` and
   `shimmer3r-firmware` @ `58c29980`. Since the weak attribute moved off the
