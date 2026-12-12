@@ -1,0 +1,692 @@
+/*
+ * Host-side test for FwUpdate/shimmer_fwu_session.c: the firmware's side of a
+ * Shimmer3R update (DEV-699, A/B slots). A whole 4 MB flash is simulated, with
+ * the STM32U5's rules (a 16-byte write once between erases, 8 KB pages), and
+ * real images with stamped headers are updated through every command, every
+ * refusal, and the boot stage's trial and confirm.
+ *
+ * WHY THE GUARD BELOW - do not remove it. Both firmware projects compile every
+ * .c file in this repository, and this file defines main(). Only the host-test
+ * build passes -DSHIMMER_HOST_TEST.
+ */
+#if defined(SHIMMER_HOST_TEST)
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "FwUpdate/option1_ab/shimmer_fwu_boot.h"
+#include "FwUpdate/option1_ab/shimmer_fwu_image.h"
+#include "FwUpdate/option1_ab/shimmer_fwu_layout.h"
+#include "FwUpdate/option1_ab/shimmer_fwu_records.h"
+#include "FwUpdate/option1_ab/shimmer_fwu_session.h"
+#include "host_test.h"
+
+/* ---- simulated flash ----------------------------------------------------- */
+
+#define FLASH_BASE_ADDR 0x08000000UL
+#define FLASH_BYTES     0x00400000UL
+
+static uint8_t *mem;
+static uint8_t *written; /* per 16-byte write unit */
+static uint32_t writes;
+
+static bool inFlash(uint32_t addr, uint32_t len)
+{
+  return addr >= FLASH_BASE_ADDR && addr + len <= FLASH_BASE_ADDR + FLASH_BYTES;
+}
+
+static bool simRead(uint32_t addr, void *dst, uint32_t len)
+{
+  if (!inFlash(addr, len))
+  {
+    return false;
+  }
+  memcpy(dst, &mem[addr - FLASH_BASE_ADDR], len);
+  return true;
+}
+
+static bool simWrite16(uint32_t addr, const void *src)
+{
+  uint32_t off = addr - FLASH_BASE_ADDR;
+
+  if (!inFlash(addr, 16U) || (off % 16U) != 0U || written[off / 16U])
+  {
+    return false;
+  }
+  written[off / 16U] = 1U;
+  memcpy(&mem[off], src, 16U);
+  writes++;
+  return true;
+}
+
+static bool simErase(uint32_t addr)
+{
+  uint32_t off = addr - FLASH_BASE_ADDR;
+
+  if (!inFlash(addr, FWU_FLASH_PAGE_SIZE) || (off % FWU_FLASH_PAGE_SIZE) != 0U)
+  {
+    return false;
+  }
+  memset(&mem[off], 0xFF, FWU_FLASH_PAGE_SIZE);
+  memset(&written[off / 16U], 0, FWU_FLASH_PAGE_SIZE / 16U);
+  return true;
+}
+
+static const fwu_flash_ops_t flashOps = { simRead, simWrite16, simErase };
+
+/* ---- simulated platform ----------------------------------------------------- */
+
+static bool sensing;
+static bool externalPower;
+static uint16_t batteryMv = 4000U;
+static int resets;
+static fwu_slot_t here = FWU_SLOT_A;
+
+static bool platIsSensing(void)
+{
+  return sensing;
+}
+
+static bool platExternalPower(void)
+{
+  return externalPower;
+}
+
+static uint16_t platBatteryMv(void)
+{
+  return batteryMv;
+}
+
+static void platReset(void)
+{
+  resets++;
+}
+
+static fwu_slot_t platRunningSlot(void)
+{
+  return here;
+}
+
+static const fwu_session_platform_t platform = {
+  &flashOps,
+  platIsSensing,
+  platExternalPower,
+  platBatteryMv,
+  platReset,
+  platRunningSlot,
+};
+
+/* ---- images ----------------------------------------------------------------- */
+
+#define IMG_LEN 40000U /* a multiple of 16, a few pages */
+
+static uint8_t imgOld[IMG_LEN];  /* v1.01.030, slot A build: on the unit */
+static uint8_t imgNew[IMG_LEN];  /* v1.01.031, slot B build: the update */
+static uint8_t imgNewA[IMG_LEN]; /* v1.01.031, slot A build */
+
+static uint32_t
+makeImage(uint8_t *img, uint16_t maj, uint8_t min, uint8_t pat, uint8_t seed, uint32_t linkAddress)
+{
+  fwu_image_header_t hdr;
+
+  for (uint32_t i = 0U; i < IMG_LEN; i++)
+  {
+    img[i] = (uint8_t) (i * 31U + seed);
+  }
+  memset(&hdr, 0xFF, sizeof(hdr));
+  hdr.magic = FWU_IMAGE_MAGIC;
+  hdr.headerVersion = FWU_IMAGE_HEADER_VER;
+  hdr.productId = FWU_PRODUCT_SHIMMER3R;
+  hdr.verMajor = maj;
+  hdr.verMinor = min;
+  hdr.verPatch = pat;
+  hdr.imageLength = IMG_LEN;
+  hdr.linkAddress = linkAddress;
+  memcpy(&img[FWU_IMAGE_HEADER_OFFSET], &hdr, sizeof(hdr));
+  uint32_t crc = ShimFwu_imageCrc(img, IMG_LEN);
+  memcpy(&img[FWU_IMAGE_HEADER_OFFSET + 16U], &crc, 4U);
+  return crc;
+}
+
+static void putImage(uint32_t addr, const uint8_t *img)
+{
+  for (uint32_t off = 0U; off < IMG_LEN; off += FWU_FLASH_PAGE_SIZE)
+  {
+    simErase(addr + off);
+  }
+  for (uint32_t off = 0U; off < IMG_LEN; off += 16U)
+  {
+    simWrite16(addr + off, &img[off]);
+  }
+}
+
+static uint32_t crcOld;
+static uint32_t crcNew;
+static uint32_t crcNewA;
+
+/* A unit with the old firmware in slot A, adopted by the boot stage, and a
+ * boot stage version marker */
+static void freshUnit(void)
+{
+  fwu_store_t store;
+  fwu_state_t st;
+  uint32_t marker[2] = { FWU_BOOT_VERSION_MAGIC, 7U };
+
+  memset(mem, 0xFF, FLASH_BYTES);
+  memset(written, 0, FLASH_BYTES / 16U);
+  memcpy(&mem[FWU_BOOT_VERSION_ADDR - FLASH_BASE_ADDR], marker, sizeof(marker));
+  crcOld = makeImage(imgOld, 1U, 1U, 30U, 1U, FWU_SLOT_A_ADDR);
+  crcNew = makeImage(imgNew, 1U, 1U, 31U, 2U, FWU_SLOT_B_ADDR);
+  crcNewA = makeImage(imgNewA, 1U, 1U, 31U, 3U, FWU_SLOT_A_ADDR);
+  putImage(FWU_SLOT_A_ADDR, imgOld);
+  ShimFwu_scan(&flashOps, &store, &st);
+  ShimFwu_append(&flashOps, &store, FWU_REC_ADOPT, FWU_SLOT_A, 0U, crcOld, IMG_LEN);
+
+  here = FWU_SLOT_A;
+  sensing = false;
+  externalPower = false;
+  batteryMv = 4000U;
+  resets = 0;
+  ShimFwu_sessionInit(&platform);
+}
+
+static void
+startArgs(uint8_t *a, uint32_t len, uint16_t maj, uint8_t min, uint8_t pat, uint32_t crc, uint8_t flags)
+{
+  memcpy(&a[0], &len, 4U);
+  a[4] = (uint8_t) maj;
+  a[5] = (uint8_t) (maj >> 8);
+  a[6] = min;
+  a[7] = pat;
+  memcpy(&a[8], &crc, 4U);
+  a[12] = flags;
+}
+
+static fwu_result_code_t startWith(fwu_link_t link, uint32_t crc)
+{
+  uint8_t a[FWU_START_ARGS_LEN];
+  startArgs(a, IMG_LEN, 1U, 1U, 31U, crc, 0U);
+  return ShimFwu_sessionStart(link, a);
+}
+
+static fwu_result_code_t startNew(fwu_link_t link)
+{
+  return startWith(link, crcNew);
+}
+
+static fwu_result_code_t
+sendBlock(fwu_link_t link, const uint8_t *img, uint32_t offset, uint32_t n)
+{
+  uint8_t args[FWU_DATA_HEADER_LEN + 112U];
+  memcpy(args, &offset, 4U);
+  memcpy(&args[4], &img[offset], n);
+  return ShimFwu_sessionData(link, args, (uint16_t) (4U + n));
+}
+
+static fwu_result_code_t sendBlocks(fwu_link_t link, const uint8_t *img)
+{
+  fwu_result_code_t r = FWU_OK;
+
+  for (uint32_t off = 0U; off < IMG_LEN && r == FWU_OK; off += 112U)
+  {
+    uint32_t n = (IMG_LEN - off < 112U) ? IMG_LEN - off : 112U;
+    r = sendBlock(link, img, off, n);
+  }
+  return r;
+}
+
+/* Start, every block, End */
+static fwu_result_code_t sendWholeAs(fwu_link_t link, const uint8_t *img, uint32_t crc)
+{
+  fwu_result_code_t r = startWith(link, crc);
+  if (r != FWU_OK)
+  {
+    return r;
+  }
+  r = sendBlocks(link, img);
+  if (r != FWU_OK)
+  {
+    return r;
+  }
+  return ShimFwu_sessionEnd(link);
+}
+
+static fwu_result_code_t sendWhole(fwu_link_t link, const uint8_t *img)
+{
+  return sendWholeAs(link, img, crcNew);
+}
+
+static void readState(fwu_state_t *st)
+{
+  fwu_store_t store;
+  ShimFwu_scan(&flashOps, &store, st);
+}
+
+static fwu_boot_inputs_t bootInputs(void)
+{
+  fwu_boot_inputs_t in;
+  fwu_image_header_t hdr;
+
+  memset(&in, 0, sizeof(in));
+  for (int i = 0; i < 2; i++)
+  {
+    uint32_t base = (i == 0) ? FWU_SLOT_A_ADDR : FWU_SLOT_B_ADDR;
+    simRead(base + FWU_IMAGE_HEADER_OFFSET, &hdr, sizeof(hdr));
+    if (ShimFwu_checkHeader(&hdr, FWU_IMAGE_MAX_BYTES, base) == FWU_HDR_OK
+        && ShimFwu_imageCrc(&mem[base - FLASH_BASE_ADDR], hdr.imageLength) == hdr.imageCrc32)
+    {
+      in.image[i].valid = true;
+      in.image[i].crc = hdr.imageCrc32;
+      in.image[i].length = hdr.imageLength;
+    }
+  }
+  return in;
+}
+
+/* The boot stage, after the reset: put the new image on trial and start it */
+static void bootStageTrial(void)
+{
+  fwu_store_t store;
+  fwu_state_t st;
+  fwu_boot_inputs_t in = bootInputs();
+
+  ShimFwu_scan(&flashOps, &store, &st);
+  fwu_boot_decision_t d = ShimFwu_decide(&st, &in);
+  expectU("boot stage begins the trial", d.action, FWU_BOOT_BEGIN_TRIAL);
+  const fwu_slot_state_t *s = ShimFwu_slotState(&st, d.slot);
+  ShimFwu_append(&flashOps, &store, FWU_REC_TRIAL, d.slot, 0U, s->crc, s->length);
+  ShimFwu_scan(&flashOps, &store, &st);
+  d = ShimFwu_decide(&st, &in);
+  expectU("and starts it", d.action, FWU_BOOT_START_TRIAL);
+  ShimFwu_append(&flashOps, &store, FWU_REC_ATTEMPT, d.slot, d.count, s->crc, 0U);
+  here = d.slot;
+}
+
+/* ---- tests -------------------------------------------------------------------- */
+
+static void test_battery_curve(void)
+{
+  testCase("test_battery_curve");
+  /* the Java driver's battPercentageToBattVoltage(40) = 3.795 V */
+  expectU("40 % = 3795 mV", ShimFwu_batteryPercentToMv(40U), 3795U);
+  expectU("0 % = 3300 mV", ShimFwu_batteryPercentToMv(0U), 3300U);
+  expectTrue("rises with charge",
+      ShimFwu_batteryPercentToMv(60U) > ShimFwu_batteryPercentToMv(40U));
+  expectU("above 100 is 100", ShimFwu_batteryPercentToMv(150U),
+      ShimFwu_batteryPercentToMv(100U));
+}
+
+static void test_capability(void)
+{
+  uint8_t r[FWU_CAPABILITY_REPLY_LEN];
+
+  testCase("test_capability");
+  freshUnit();
+  expectU("length", ShimFwu_sessionCapability(r, 112U), 12U);
+  expectU("protocol", r[0], FWU_PROTOCOL_VERSION);
+  expectU("layout A/B", r[1], 1U);
+  expectU("boot stage version", (uint32_t) (r[2] | (r[3] << 8)), 7U);
+  uint32_t maxImg;
+  memcpy(&maxImg, &r[4], 4U);
+  expectU("largest image", maxImg, FWU_IMAGE_MAX_BYTES);
+  expectU("largest block", (uint32_t) (r[8] | (r[9] << 8)), 112U);
+  expectU("running slot A", r[10], 1U);
+  here = FWU_SLOT_B;
+  ShimFwu_sessionCapability(r, 112U);
+  expectU("running slot B", r[10], 2U);
+}
+
+static void test_good_update(void)
+{
+  uint8_t st[FWU_STATUS_REPLY_LEN];
+  uint8_t r[FWU_CAPABILITY_REPLY_LEN];
+  fwu_state_t rec;
+
+  testCase("test_good_update");
+  freshUnit();
+  ShimFwu_sessionStatus(st);
+  expectU("running state confirmed", st[7], 0U);
+  expectU("running version patch 30", st[11], 30U);
+
+  expectU("Start: straight away, nothing to copy first", startNew(FWU_LINK_USB), FWU_OK);
+  readState(&rec);
+  expectU("download into slot B", rec.slot[1].status, FWU_SLOT_DOWNLOADING);
+  expectU("blocks", sendBlocks(FWU_LINK_USB, imgNew), FWU_OK);
+  expectU("End", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_OK);
+  readState(&rec);
+  expectTrue("install pending in slot B", rec.installPending && rec.installSlot == FWU_SLOT_B);
+  ShimFwu_sessionStatus(st);
+  expectU("status: verified", st[0], FWU_SESSION_VERIFIED);
+  expectU("no reset before the reply has gone", resets, 0);
+  ShimFwu_sessionTick1s();
+  ShimFwu_sessionTick1s();
+  expectU("reset after the delay", resets, 1);
+
+  /* the boot stage starts B on trial; the firmware gets healthy */
+  bootStageTrial();
+  expectU("running from B", here, FWU_SLOT_B);
+  ShimFwu_sessionInit(&platform);
+  ShimFwu_sessionStatus(st);
+  expectU("running on trial", st[7], 1U);
+  expectU("running the new version", st[11], 31U);
+  ShimFwu_sessionHealthy();
+  ShimFwu_sessionStatus(st);
+  expectU("confirmed", st[7], 0U);
+  expectU("last update succeeded", st[6], FWU_RESULT_SUCCESS);
+  readState(&rec);
+  expectU("slot A is the fallback", rec.slot[0].status, FWU_SLOT_FALLBACK);
+  ShimFwu_sessionCapability(r, 112U);
+  expectU("capability says B runs", r[10], 2U);
+
+  /* the next update goes into A, and needs the slot A build */
+  uint8_t newer[IMG_LEN];
+  uint32_t c = makeImage(newer, 1U, 1U, 32U, 5U, FWU_SLOT_B_ADDR);
+  uint8_t a[FWU_START_ARGS_LEN];
+  startArgs(a, IMG_LEN, 1U, 1U, 32U, c, 0U);
+  expectU("Start", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_OK);
+  expectU("the slot B build is refused once its header is in",
+      sendBlocks(FWU_LINK_USB, newer), FWU_REFUSED_WRONG_SLOT);
+  expectU("the session has ended", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_NO_SESSION);
+  readState(&rec);
+  expectU("slot A's image rejected", rec.slot[0].status, FWU_SLOT_REJECTED);
+  expectU("B still confirmed", rec.confirmedSlot, FWU_SLOT_B);
+  c = makeImage(newer, 1U, 1U, 32U, 5U, FWU_SLOT_A_ADDR);
+  startArgs(a, IMG_LEN, 1U, 1U, 32U, c, 0U);
+  expectU("Start again", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_OK);
+  expectU("blocks of the slot A build", sendBlocks(FWU_LINK_USB, newer), FWU_OK);
+  expectU("End", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_OK);
+  readState(&rec);
+  expectTrue("install pending in slot A", rec.installPending && rec.installSlot == FWU_SLOT_A);
+}
+
+/* Only the image on trial is ever confirmed: a different image running while
+ * the records say "trial" (put there by a debugger, say) is not */
+static void test_confirm_only_the_trial_image(void)
+{
+  fwu_state_t rec;
+  uint8_t other[IMG_LEN];
+
+  testCase("test_confirm_only_the_trial_image");
+  freshUnit();
+  expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  bootStageTrial();
+  (void) makeImage(other, 1U, 1U, 31U, 8U, FWU_SLOT_B_ADDR);
+  putImage(FWU_SLOT_B_ADDR, other); /* not the trial image */
+  ShimFwu_sessionInit(&platform);
+  ShimFwu_sessionHealthy();
+  readState(&rec);
+  expectTrue("still on trial, not confirmed", rec.trialActive);
+  expectU("confirmed firmware unchanged", rec.confirmedSlot, FWU_SLOT_A);
+}
+
+static void test_resume_and_repeats(void)
+{
+  uint8_t st[FWU_STATUS_REPLY_LEN];
+
+  testCase("test_resume_and_repeats");
+  freshUnit();
+  expectU("Start", startNew(FWU_LINK_USB), FWU_OK);
+  expectU("block 0", sendBlock(FWU_LINK_USB, imgNew, 0U, 112U), FWU_OK);
+  expectU("block 1", sendBlock(FWU_LINK_USB, imgNew, 112U, 112U), FWU_OK);
+  uint32_t before = writes;
+  expectU("block 1 again (lost ack): accepted",
+      sendBlock(FWU_LINK_USB, imgNew, 112U, 112U), FWU_OK);
+  expectU("and not written again", writes, before);
+  expectU("block 0 from another image: mismatch",
+      sendBlock(FWU_LINK_USB, imgOld, 0U, 112U), FWU_MISMATCH);
+  expectU("a gap: bad offset", sendBlock(FWU_LINK_USB, imgNew, 448U, 112U), FWU_BAD_OFFSET);
+  ShimFwu_sessionStatus(st);
+  uint32_t next;
+  memcpy(&next, &st[2], 4U);
+  expectU("status gives the offset to resume from", next, 224U);
+
+  uint8_t args[4 + 20];
+  uint32_t off = 224U;
+  memcpy(args, &off, 4U);
+  expectU("not a multiple of 16",
+      ShimFwu_sessionData(FWU_LINK_USB, args, sizeof(args)), FWU_BAD_LENGTH);
+  off = 232U;
+  memcpy(args, &off, 4U);
+  expectU("offset not aligned", ShimFwu_sessionData(FWU_LINK_USB, args, 20U), FWU_BAD_OFFSET);
+}
+
+static void test_links(void)
+{
+  testCase("test_links");
+  freshUnit();
+  expectU("Start from USB", startNew(FWU_LINK_USB), FWU_OK);
+  expectU("Start from Bluetooth while USB has a session",
+      startNew(FWU_LINK_BLUETOOTH), FWU_REFUSED_OTHER_LINK);
+  expectU("Data from Bluetooth", sendBlock(FWU_LINK_BLUETOOTH, imgNew, 0U, 112U), FWU_NO_SESSION);
+  expectU("Abort from Bluetooth", ShimFwu_sessionAbort(FWU_LINK_BLUETOOTH), FWU_NO_SESSION);
+  expectU("Abort from USB", ShimFwu_sessionAbort(FWU_LINK_USB), FWU_OK);
+  expectU("now Bluetooth may start", startNew(FWU_LINK_BLUETOOTH), FWU_OK);
+
+  /* a session whose link has gone quiet ends */
+  for (uint32_t i = 0U; i < FWU_SESSION_TIMEOUT_S; i++)
+  {
+    ShimFwu_sessionTick1s();
+  }
+  expectU("timed out: USB may start", startNew(FWU_LINK_USB), FWU_OK);
+  fwu_state_t rec;
+  readState(&rec);
+  expectU("abandoned session recorded", rec.lastResult, FWU_RESULT_INCOMPLETE);
+}
+
+static void test_refusals(void)
+{
+  uint8_t a[FWU_START_ARGS_LEN];
+
+  testCase("test_refusals");
+  freshUnit();
+  sensing = true;
+  expectU("logging or streaming", startNew(FWU_LINK_USB), FWU_REFUSED_SENSING);
+  sensing = false;
+
+  batteryMv = 3700U; /* below 40 % */
+  expectU("low battery", startNew(FWU_LINK_USB), FWU_REFUSED_BATTERY);
+  externalPower = true;
+  expectU("low battery on USB power is fine", startNew(FWU_LINK_USB), FWU_OK);
+  ShimFwu_sessionAbort(FWU_LINK_USB);
+  externalPower = false;
+  ShimFwu_sessionSetMinBatteryPercent(10U);
+  expectU("limit changed at run time", startNew(FWU_LINK_USB), FWU_OK);
+  ShimFwu_sessionAbort(FWU_LINK_USB);
+  ShimFwu_sessionSetMinBatteryPercent(FWU_MIN_BATTERY_PERCENT);
+  batteryMv = 4000U;
+
+  startArgs(a, IMG_LEN, 1U, 1U, 29U, crcNew, 0U);
+  expectU("older version", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_REFUSED_OLDER);
+  startArgs(a, IMG_LEN, 1U, 1U, 29U, crcNew, FWU_START_FLAG_ALLOW_OLDER);
+  expectU("older with the flag", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_OK);
+  ShimFwu_sessionAbort(FWU_LINK_USB);
+  startArgs(a, IMG_LEN, FWU_MIN_IMAGE_VERSION_MAJOR, FWU_MIN_IMAGE_VERSION_MINOR,
+      FWU_MIN_IMAGE_VERSION_PATCH, crcNew, FWU_START_FLAG_ALLOW_OLDER);
+  expectU("down to the floor with the flag", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_OK);
+  ShimFwu_sessionAbort(FWU_LINK_USB);
+  startArgs(a, IMG_LEN, FWU_MIN_IMAGE_VERSION_MAJOR, FWU_MIN_IMAGE_VERSION_MINOR,
+      FWU_MIN_IMAGE_VERSION_PATCH - 1U, crcNew, FWU_START_FLAG_ALLOW_OLDER);
+  expectU("below the floor, even with the flag",
+      ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_REFUSED_BELOW_FLOOR);
+  startArgs(a, IMG_LEN, 1U, 0U, 99U, crcNew, FWU_START_FLAG_ALLOW_OLDER);
+  expectU("an older minor is below the floor",
+      ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_REFUSED_BELOW_FLOOR);
+  startArgs(a, IMG_LEN, 1U, 1U, 30U, crcNew, 0U);
+  expectU("same version is allowed", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_OK);
+  ShimFwu_sessionAbort(FWU_LINK_USB);
+  startArgs(a, FWU_IMAGE_MAX_BYTES + 16U, 1U, 1U, 31U, crcNew, 0U);
+  expectU("larger than slot B", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_REFUSED_TOO_LARGE);
+  startArgs(a, IMG_LEN + 1U, 1U, 1U, 31U, crcNew, 0U);
+  expectU("length not a multiple of 16", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_BAD_LENGTH);
+  expectU("Data with no session", sendBlock(FWU_LINK_USB, imgNew, 0U, 112U), FWU_NO_SESSION);
+  expectU("End with no session", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_NO_SESSION);
+
+  /* logging started part way through: Data and End wait, the session stays */
+  expectU("Start", startNew(FWU_LINK_USB), FWU_OK);
+  expectU("block 0", sendBlock(FWU_LINK_USB, imgNew, 0U, 112U), FWU_OK);
+  sensing = true;
+  expectU("Data while logging", sendBlock(FWU_LINK_USB, imgNew, 112U, 112U), FWU_REFUSED_SENSING);
+  sensing = false;
+  for (uint32_t off = 112U; off < IMG_LEN; off += 112U)
+  {
+    uint32_t n = (IMG_LEN - off < 112U) ? IMG_LEN - off : 112U;
+    sendBlock(FWU_LINK_USB, imgNew, off, n);
+  }
+  sensing = true;
+  expectU("End while logging", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_REFUSED_SENSING);
+  sensing = false;
+  expectU("End once it stops", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_OK);
+
+  /* while the running firmware is itself on trial */
+  bootStageTrial();
+  ShimFwu_sessionInit(&platform);
+  expectU("no update during a trial", startNew(FWU_LINK_USB), FWU_REFUSED_ON_TRIAL);
+}
+
+/* The reset after End waits while a log is running */
+static void test_reset_waits_for_logging(void)
+{
+  testCase("test_reset_waits_for_logging");
+  freshUnit();
+  expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  sensing = true; /* a log started after End */
+  for (int i = 0; i < 10; i++)
+  {
+    ShimFwu_sessionTick1s();
+  }
+  expectU("no reset while logging", resets, 0);
+  sensing = false;
+  ShimFwu_sessionTick1s();
+  expectU("reset once it stops", resets, 1);
+}
+
+/* Start with these args, send the image whole, and End: the first refusal */
+static fwu_result_code_t sendClaimed(const uint8_t *args, const uint8_t *img)
+{
+  fwu_result_code_t r = ShimFwu_sessionStart(FWU_LINK_USB, args);
+
+  if (r == FWU_OK)
+  {
+    r = sendBlocks(FWU_LINK_USB, img);
+  }
+  return (r == FWU_OK) ? ShimFwu_sessionEnd(FWU_LINK_USB) : r;
+}
+
+/* Sends img in blocks of n bytes until one is refused; *refusedAt is that
+ * block's offset (IMG_LEN if none was) */
+static fwu_result_code_t sendUntilRefused(const uint8_t *img, uint32_t n, uint32_t *refusedAt)
+{
+  for (uint32_t off = 0U; off < IMG_LEN; off += n)
+  {
+    fwu_result_code_t r
+        = sendBlock(FWU_LINK_USB, img, off, (IMG_LEN - off < n) ? IMG_LEN - off : n);
+    if (r != FWU_OK)
+    {
+      *refusedAt = off;
+      return r;
+    }
+  }
+  *refusedAt = IMG_LEN;
+  return FWU_OK;
+}
+
+static void test_bad_image(void)
+{
+  fwu_state_t rec;
+  uint8_t bad[IMG_LEN];
+
+  testCase("test_bad_image");
+  freshUnit();
+  memcpy(bad, imgNew, IMG_LEN);
+  bad[20000] ^= 0x40U; /* one bit, after Start announced the right CRC */
+  expectU("a corrupt image fails at End", sendWhole(FWU_LINK_USB, bad), FWU_BAD_IMAGE);
+  readState(&rec);
+  expectFalse("nothing to try", rec.installPending);
+  expectU("result recorded", rec.lastResult, FWU_RESULT_INCOMPLETE);
+  expectU("no reset", resets, 0);
+  expectU("the next update goes ahead", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+
+  /* the slot A build sent while slot A runs: refused at the block that
+   * completes its header, and never adopted */
+  const uint32_t headerEnd = FWU_IMAGE_HEADER_OFFSET + sizeof(fwu_image_header_t);
+  uint32_t at;
+  freshUnit();
+  expectU("Start", startWith(FWU_LINK_USB, crcNewA), FWU_OK);
+  expectU("a build for the running slot is refused early",
+      sendUntilRefused(imgNewA, 112U, &at), FWU_REFUSED_WRONG_SLOT);
+  expectU("at the block holding the header's end", at, ((headerEnd - 1U) / 112U) * 112U);
+  readState(&rec);
+  expectU("slot B rejected", rec.slot[1].status, FWU_SLOT_REJECTED);
+  expectU("result recorded", rec.lastResult, FWU_RESULT_INCOMPLETE);
+  expectU("the session has ended", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_NO_SESSION);
+  expectU("the right build goes ahead", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+
+  /* blocks of 16: the block with the header's first bytes passes, the one
+   * that completes it is checked */
+  freshUnit();
+  expectU("Start", startWith(FWU_LINK_USB, crcNewA), FWU_OK);
+  expectU("refused in 16-byte blocks", sendUntilRefused(imgNewA, 16U, &at),
+      FWU_REFUSED_WRONG_SLOT);
+  expectU("at the header's last 16 bytes", at, headerEnd - 16U);
+
+  /* a header that does not match what Start announced: refused early */
+  freshUnit();
+  expectU("Start with another CRC", startWith(FWU_LINK_USB, crcNew ^ 1U), FWU_OK);
+  expectU("header CRC differs from Start's", sendUntilRefused(imgNew, 112U, &at), FWU_BAD_IMAGE);
+  expectU("refused at the header", at, ((headerEnd - 1U) / 112U) * 112U);
+
+  /* an image whose own header is older than Start claimed */
+  uint8_t older[IMG_LEN];
+  freshUnit();
+  uint32_t c = makeImage(older, 1U, 1U, 29U, 9U, FWU_SLOT_B_ADDR);
+  uint8_t a[FWU_START_ARGS_LEN];
+  startArgs(a, IMG_LEN, 1U, 1U, 32U, c, 0U);
+  expectU("the image's own version is checked as its header arrives",
+      sendClaimed(a, older), FWU_REFUSED_OLDER);
+  readState(&rec);
+  expectU("a refused image is rejected, so it is never adopted",
+      rec.slot[1].status, FWU_SLOT_REJECTED);
+  {
+    fwu_boot_inputs_t in = bootInputs();
+    fwu_boot_decision_t d = ShimFwu_decide(&rec, &in);
+    expectU("the boot stage starts slot A, not the refused image", d.action, FWU_BOOT_START);
+    expectU("slot A", d.slot, FWU_SLOT_A);
+  }
+
+  /* below the floor in its own header, though Start claimed more and set the flag */
+  freshUnit();
+  c = makeImage(older, FWU_MIN_IMAGE_VERSION_MAJOR, FWU_MIN_IMAGE_VERSION_MINOR,
+      FWU_MIN_IMAGE_VERSION_PATCH - 1U, 9U, FWU_SLOT_B_ADDR);
+  startArgs(a, IMG_LEN, 1U, 1U, 32U, c, FWU_START_FLAG_ALLOW_OLDER);
+  expectU("the image is checked against the floor as its header arrives",
+      sendClaimed(a, older), FWU_REFUSED_BELOW_FLOOR);
+  readState(&rec);
+  expectFalse("nothing to try below the floor", rec.installPending);
+  expectU("no reset below the floor", resets, 0);
+}
+
+int main(void)
+{
+  mem = malloc(FLASH_BYTES);
+  written = malloc(FLASH_BYTES / 16U);
+  if (mem == NULL || written == NULL)
+  {
+    return 2;
+  }
+  hostTestSilenceUnused();
+  test_battery_curve();
+  test_capability();
+  test_good_update();
+  test_confirm_only_the_trial_image();
+  test_resume_and_repeats();
+  test_links();
+  test_refusals();
+  test_reset_waits_for_logging();
+  test_bad_image();
+  return hostTestReport("fwu_session");
+}
+
+#endif /* SHIMMER_HOST_TEST */

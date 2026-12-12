@@ -1,0 +1,476 @@
+/* DEV-1178: both DEV-699 layouts are carried on this branch until one is
+ * chosen; the other is then removed. This file is layout 2, option 2 (copy-install),
+ * built only with FWU_LAYOUT=2. Copied from the DEV-699 branch as is. */
+#if defined(FWU_LAYOUT) && (FWU_LAYOUT == 2)
+
+/*
+ * shimmer_fwu_records.c
+ *
+ * See shimmer_fwu_records.h.
+ */
+
+#include "shimmer_fwu_records.h"
+
+#if defined(SHIMMER3R) || defined(SHIMMER_HOST_TEST)
+
+#include <string.h>
+
+#include "shimmer_fwu_image.h"
+#include "shimmer_fwu_layout.h"
+
+_Static_assert(sizeof(fwu_record_t) == FWU_FLASH_WRITE_SIZE, "a record is one flash write");
+_Static_assert(sizeof(fwu_page_header_t) == FWU_FLASH_WRITE_SIZE, "a header is one flash write");
+_Static_assert(FWU_SLOTS_PER_PAGE *FWU_FLASH_WRITE_SIZE == FWU_FLASH_PAGE_SIZE,
+    "slots fill the page");
+
+#define RECORD_CRC_BYTES 12U
+
+typedef enum
+{
+  PAGE_BLANK,   /* header slot erased */
+  PAGE_VALID,   /* header checks out */
+  PAGE_INVALID, /* header slot written but not valid: an unfinished compaction */
+} page_kind_t;
+
+static const uint32_t pageAddr[2] = { FWU_STATUS_PAGE1_ADDR, FWU_STATUS_PAGE2_ADDR };
+
+static bool isErased(const uint8_t *bytes, uint32_t len)
+{
+  for (uint32_t i = 0U; i < len; i++)
+  {
+    if (bytes[i] != 0xFFU)
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+static fwu_area_state_t *areaFor(fwu_state_t *state, uint8_t location)
+{
+  if (location == FWU_LOC_AREA1)
+  {
+    return &state->area[0];
+  }
+  if (location == FWU_LOC_AREA2)
+  {
+    return &state->area[1];
+  }
+  return NULL;
+}
+
+static page_kind_t readHeader(const fwu_flash_ops_t *ops, uint32_t addr, uint32_t *sequence)
+{
+  fwu_page_header_t hdr;
+
+  if (!ops->read(addr, &hdr, sizeof(hdr)))
+  {
+    return PAGE_INVALID;
+  }
+  if (isErased((const uint8_t *) &hdr, sizeof(hdr)))
+  {
+    return PAGE_BLANK;
+  }
+  if (hdr.magic != FWU_PAGE_MAGIC || hdr.format != FWU_RECORD_FORMAT
+      || hdr.headerCrc32 != ShimFwu_crc32(0U, (const uint8_t *) &hdr, RECORD_CRC_BYTES))
+  {
+    return PAGE_INVALID;
+  }
+  *sequence = hdr.sequence;
+  return PAGE_VALID;
+}
+
+static bool writeHeader(const fwu_flash_ops_t *ops, uint32_t addr, uint32_t sequence)
+{
+  fwu_page_header_t hdr;
+
+  hdr.magic = FWU_PAGE_MAGIC;
+  hdr.format = FWU_RECORD_FORMAT;
+  hdr.reserved = 0xFFFFU;
+  hdr.sequence = sequence;
+  hdr.headerCrc32 = ShimFwu_crc32(0U, (const uint8_t *) &hdr, RECORD_CRC_BYTES);
+  return ops->write16(addr, &hdr);
+}
+
+static void makeRecord(fwu_record_t *rec,
+    fwu_rec_type_t type,
+    fwu_loc_t location,
+    uint8_t count,
+    uint32_t imageCrc,
+    uint32_t imageLength)
+{
+  rec->type = (uint8_t) type;
+  rec->format = FWU_RECORD_FORMAT;
+  rec->location = (uint8_t) location;
+  rec->count = count;
+  rec->imageCrc32 = imageCrc;
+  rec->imageLength = imageLength;
+  rec->recordCrc32 = ShimFwu_crc32(0U, (const uint8_t *) rec, RECORD_CRC_BYTES);
+}
+
+void ShimFwu_stateInit(fwu_state_t *state)
+{
+  memset(state, 0, sizeof(*state));
+  state->trialSource = FWU_LOC_NONE;
+  state->installArea = FWU_LOC_NONE;
+  state->lastResult = FWU_RESULT_NONE;
+}
+
+void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
+{
+  fwu_area_state_t *area = areaFor(state, rec->location);
+
+  switch (rec->type)
+  {
+    case FWU_REC_DL_START:
+      if (area != NULL)
+      {
+        area->status = FWU_AREA_DOWNLOADING;
+        area->crc = rec->imageCrc32;
+        area->length = rec->imageLength;
+        if (state->installPending && state->installArea == rec->location)
+        {
+          state->installPending = false;
+        }
+      }
+      break;
+
+    case FWU_REC_INSTALL:
+      if (area != NULL)
+      {
+        area->status = FWU_AREA_READY;
+        area->crc = rec->imageCrc32;
+        area->length = rec->imageLength;
+        state->installPending = true;
+        state->installArea = rec->location;
+      }
+      break;
+
+    case FWU_REC_TRIAL:
+      state->trialActive = true;
+      state->trialCrc = rec->imageCrc32;
+      state->trialLength = rec->imageLength;
+      state->trialSource = rec->location;
+      state->attempts = 0U;
+      state->installPending = false;
+      if (area != NULL)
+      {
+        area->status = FWU_AREA_TRIAL_SOURCE;
+      }
+      break;
+
+    case FWU_REC_ATTEMPT:
+      if (state->trialActive)
+      {
+        state->attempts = rec->count;
+      }
+      break;
+
+    case FWU_REC_CONFIRM:
+      if (state->trialActive && rec->imageCrc32 == state->trialCrc)
+      {
+        state->confirmedValid = true;
+        state->confirmedCrc = state->trialCrc;
+        state->confirmedLength = state->trialLength;
+        /* the area the new firmware came from now holds its copy; the one
+         * that held the previous firmware is free for the next download */
+        for (uint8_t i = 0U; i < 2U; i++)
+        {
+          if (state->area[i].status == FWU_AREA_COPY)
+          {
+            state->area[i].status = FWU_AREA_EMPTY;
+          }
+        }
+        area = areaFor(state, state->trialSource);
+        if (area != NULL)
+        {
+          area->status = FWU_AREA_COPY;
+          area->crc = state->trialCrc;
+          area->length = state->trialLength;
+        }
+        state->trialActive = false;
+        state->failedTrialValid = false;
+        state->lastResult = FWU_RESULT_SUCCESS;
+      }
+      break;
+
+    case FWU_REC_TRIAL_FAILED:
+      if (state->trialActive)
+      {
+        area = areaFor(state, state->trialSource);
+        if (area != NULL)
+        {
+          area->status = FWU_AREA_EMPTY;
+        }
+        state->failedTrialValid = true;
+        state->failedTrialCrc = state->trialCrc;
+        state->trialActive = false;
+        state->lastResult = FWU_RESULT_FAILED;
+      }
+      break;
+
+    case FWU_REC_ADOPT:
+      state->confirmedValid = true;
+      state->confirmedCrc = rec->imageCrc32;
+      state->confirmedLength = rec->imageLength;
+      state->trialActive = false;
+      state->failedTrialValid = false;
+      state->installPending = false;
+      state->area[0].status = FWU_AREA_EMPTY;
+      state->area[1].status = FWU_AREA_EMPTY;
+      break;
+
+    case FWU_REC_INVALIDATE:
+      if (area != NULL)
+      {
+        area->status = FWU_AREA_EMPTY;
+        if (state->installPending && state->installArea == rec->location)
+        {
+          state->installPending = false;
+        }
+      }
+      break;
+
+    case FWU_REC_BACKUP_START:
+      if (area != NULL)
+      {
+        area->status = FWU_AREA_BACKUP_PARTIAL;
+        area->crc = rec->imageCrc32;
+        area->length = rec->imageLength;
+      }
+      break;
+
+    case FWU_REC_BACKUP_DONE:
+      if (area != NULL && area->status == FWU_AREA_BACKUP_PARTIAL && area->crc == rec->imageCrc32)
+      {
+        area->status = FWU_AREA_COPY;
+      }
+      break;
+
+    case FWU_REC_RESULT:
+      state->lastResult = rec->count;
+      break;
+
+    default:
+      /* a type from a later format: skipped, never treated as damage */
+      break;
+  }
+}
+
+void ShimFwu_scan(const fwu_flash_ops_t *ops, fwu_store_t *store, fwu_state_t *state)
+{
+  uint32_t seq[2] = { 0U, 0U };
+  page_kind_t kind[2];
+  int current = -1;
+
+  ShimFwu_stateInit(state);
+  store->page = 0U;
+  store->sequence = 0U;
+  store->nextSlot = 1U;
+
+  for (int i = 0; i < 2; i++)
+  {
+    kind[i] = readHeader(ops, pageAddr[i], &seq[i]);
+    if (kind[i] == PAGE_VALID && (current < 0 || seq[i] > seq[current]))
+    {
+      current = i;
+    }
+  }
+  if (current < 0)
+  {
+    return;
+  }
+
+  store->page = pageAddr[current];
+  store->sequence = seq[current];
+
+  uint16_t slot;
+  for (slot = 1U; slot < FWU_SLOTS_PER_PAGE; slot++)
+  {
+    fwu_record_t rec;
+    uint32_t addr = store->page + (uint32_t) slot * FWU_FLASH_WRITE_SIZE;
+
+    if (!ops->read(addr, &rec, sizeof(rec)))
+    {
+      continue; /* torn: the chip's error check failed */
+    }
+    if (isErased((const uint8_t *) &rec, sizeof(rec)))
+    {
+      break;
+    }
+    if (rec.format != FWU_RECORD_FORMAT
+        || rec.recordCrc32 != ShimFwu_crc32(0U, (const uint8_t *) &rec, RECORD_CRC_BYTES))
+    {
+      continue; /* torn, or a format this code does not know */
+    }
+    ShimFwu_apply(state, &rec);
+  }
+  store->nextSlot = slot;
+}
+
+bool ShimFwu_append(const fwu_flash_ops_t *ops,
+    fwu_store_t *store,
+    fwu_rec_type_t type,
+    fwu_loc_t location,
+    uint8_t count,
+    uint32_t imageCrc,
+    uint32_t imageLength)
+{
+  fwu_record_t rec;
+
+  if (store->page == 0U)
+  {
+    /* no valid page: start page 1. A torn header leaves it invalid, and the
+     * next append starts again here. */
+    if (!ops->erasePage(FWU_STATUS_PAGE1_ADDR)
+        || !writeHeader(ops, FWU_STATUS_PAGE1_ADDR, 1U))
+    {
+      return false;
+    }
+    store->page = FWU_STATUS_PAGE1_ADDR;
+    store->sequence = 1U;
+    store->nextSlot = 1U;
+  }
+  if (store->nextSlot >= FWU_SLOTS_PER_PAGE)
+  {
+    return false;
+  }
+
+  makeRecord(&rec, type, location, count, imageCrc, imageLength);
+  uint32_t addr = store->page + (uint32_t) store->nextSlot * FWU_FLASH_WRITE_SIZE;
+  store->nextSlot++;
+  return ops->write16(addr, &rec);
+}
+
+/* Writes one record of a compaction at *slot */
+static bool putRecord(const fwu_flash_ops_t *ops,
+    uint32_t page,
+    uint16_t *slot,
+    fwu_rec_type_t type,
+    fwu_loc_t location,
+    uint8_t count,
+    uint32_t crc,
+    uint32_t length)
+{
+  fwu_record_t rec;
+
+  makeRecord(&rec, type, location, count, crc, length);
+  bool ok = ops->write16(page + (uint32_t) (*slot) * FWU_FLASH_WRITE_SIZE, &rec);
+  (*slot)++;
+  return ok;
+}
+
+bool ShimFwu_compact(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_state_t *state)
+{
+  uint32_t target = (store->page == FWU_STATUS_PAGE1_ADDR) ? FWU_STATUS_PAGE2_ADDR :
+                                                             FWU_STATUS_PAGE1_ADDR;
+  uint32_t oldPage = store->page;
+  uint16_t slot = 1U;
+  bool ok;
+
+  ok = ops->erasePage(target);
+
+  /* The records below rebuild state when replayed in this order */
+  if (ok && state->confirmedValid)
+  {
+    ok = putRecord(ops, target, &slot, FWU_REC_ADOPT, FWU_LOC_APP, 0U,
+        state->confirmedCrc, state->confirmedLength);
+  }
+  if (ok && state->failedTrialValid)
+  {
+    ok = putRecord(ops, target, &slot, FWU_REC_TRIAL, FWU_LOC_NONE, 0U,
+             state->failedTrialCrc, 0U)
+        && putRecord(ops, target, &slot, FWU_REC_TRIAL_FAILED, FWU_LOC_NONE, 0U,
+            state->failedTrialCrc, 0U);
+  }
+  for (uint8_t i = 0U; ok && i < 2U; i++)
+  {
+    const fwu_area_state_t *a = &state->area[i];
+    fwu_loc_t loc = (i == 0U) ? FWU_LOC_AREA1 : FWU_LOC_AREA2;
+
+    switch (a->status)
+    {
+      case FWU_AREA_DOWNLOADING:
+        ok = putRecord(ops, target, &slot, FWU_REC_DL_START, loc, 0U, a->crc, a->length);
+        break;
+      case FWU_AREA_READY:
+        ok = putRecord(ops, target, &slot, FWU_REC_INSTALL, loc, 0U, a->crc, a->length);
+        break;
+      case FWU_AREA_BACKUP_PARTIAL:
+        ok = putRecord(ops, target, &slot, FWU_REC_BACKUP_START, loc, 0U, a->crc, a->length);
+        break;
+      case FWU_AREA_COPY:
+        ok = putRecord(ops, target, &slot, FWU_REC_BACKUP_START, loc, 0U, a->crc, a->length)
+            && putRecord(ops, target, &slot, FWU_REC_BACKUP_DONE, loc, 0U, a->crc, a->length);
+        break;
+      default:
+        break; /* empty, or the trial source, which the TRIAL record restores */
+    }
+  }
+  if (ok && state->installPending)
+  {
+    /* only the area named last by INSTALL is pending: write it again so
+     * replay picks the same one */
+    const fwu_area_state_t *a = areaFor((fwu_state_t *) state, state->installArea);
+    if (a != NULL)
+    {
+      ok = putRecord(ops, target, &slot, FWU_REC_INSTALL,
+          (fwu_loc_t) state->installArea, 0U, a->crc, a->length);
+    }
+  }
+  if (ok && state->trialActive)
+  {
+    ok = putRecord(ops, target, &slot, FWU_REC_TRIAL,
+        (fwu_loc_t) state->trialSource, 0U, state->trialCrc, state->trialLength);
+    if (ok && state->attempts != 0U)
+    {
+      ok = putRecord(ops, target, &slot, FWU_REC_ATTEMPT, FWU_LOC_APP,
+          state->attempts, state->trialCrc, 0U);
+    }
+  }
+  if (ok)
+  {
+    ok = putRecord(ops, target, &slot, FWU_REC_RESULT, FWU_LOC_NONE,
+        state->lastResult, 0U, 0U);
+  }
+
+  /* the commit */
+  if (ok)
+  {
+    ok = writeHeader(ops, target, store->sequence + 1U);
+  }
+  if (!ok)
+  {
+    return false;
+  }
+
+  store->page = target;
+  store->sequence++;
+  store->nextSlot = slot;
+
+  if (oldPage != 0U)
+  {
+    (void) ops->erasePage(oldPage); /* a failure here leaves a lower page, which loses */
+  }
+  return true;
+}
+
+fwu_loc_t ShimFwu_confirmedCopy(const fwu_state_t *state)
+{
+  if (!state->confirmedValid)
+  {
+    return FWU_LOC_NONE;
+  }
+  for (uint8_t i = 0U; i < 2U; i++)
+  {
+    if (state->area[i].status == FWU_AREA_COPY && state->area[i].crc == state->confirmedCrc)
+    {
+      return (i == 0U) ? FWU_LOC_AREA1 : FWU_LOC_AREA2;
+    }
+  }
+  return FWU_LOC_NONE;
+}
+
+#endif /* SHIMMER3R || SHIMMER_HOST_TEST */
+
+#endif /* FWU_LAYOUT == 2 */

@@ -11,11 +11,13 @@
 #include "shimmer_dock_usart.h"
 
 /* The arguments of each request (SHIMMER3_DOCK_PROTOCOL.md Appendix A). */
-#define LEN_HEAD        2U /* component and property */
-#define ARGS_INFOMEM    3U /* length, offset (2 bytes) */
-#define ARGS_CARD_ID    2U /* length, offset (1 byte) */
-#define ARGS_CARD_MEM   3U /* length, offset (2 bytes) */
-#define ARGS_BOOTLOADER 1U /* seconds */
+#define LEN_HEAD        2U  /* component and property */
+#define ARGS_INFOMEM    3U  /* length, offset (2 bytes) */
+#define ARGS_CARD_ID    2U  /* length, offset (1 byte) */
+#define ARGS_CARD_MEM   3U  /* length, offset (2 bytes) */
+#define ARGS_BOOTLOADER 1U  /* seconds */
+#define ARGS_FWU_START  13U /* length 4, version 4, CRC 4, flags 1 */
+#define ARGS_FWU_OFFSET 4U  /* a data block's offset */
 
 /* A SET with `args` bytes of length and offset, then that many data bytes. */
 static uint8_t setLenOk(uint8_t len, uint8_t args, uint8_t dataLen)
@@ -25,6 +27,25 @@ static uint8_t setLenOk(uint8_t len, uint8_t args, uint8_t dataLen)
 
 uint8_t ShimDock_isArgLenOk(uint8_t action, uint8_t comp, uint8_t prop, uint8_t len, uint8_t firstArg)
 {
+#if defined(SHIMMER3R) && defined(FWU_LAYOUT)
+  /* DEV-699: firmware update. A data block is 16 to UART_FWU_MAX_BLOCK bytes,
+   * a multiple of 16 (flash is written 16 bytes at a time). */
+  if (comp == UART_COMP_FW_UPDATE)
+  {
+    if (action == UART_SET && prop == UART_PROP_FWU_START)
+    {
+      return len == LEN_HEAD + ARGS_FWU_START;
+    }
+    if (action == UART_SET && prop == UART_PROP_FWU_DATA)
+    {
+      uint8_t block = (len >= LEN_HEAD + ARGS_FWU_OFFSET) ?
+          (uint8_t) (len - LEN_HEAD - ARGS_FWU_OFFSET) :
+          0U;
+      return block >= 16U && block <= UART_FWU_MAX_BLOCK && (block % 16U) == 0U;
+    }
+    return len == LEN_HEAD;
+  }
+#endif
   if (action == UART_GET)
   {
     if (comp == UART_COMP_SHIMMER && prop == UART_PROP_INFOMEM)
