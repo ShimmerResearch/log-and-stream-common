@@ -1141,7 +1141,8 @@ static void test_log_start_brings_an_off_card_up_fully(void)
 {
   Session s;
 
-  testCase("a log start with the card off does the full bring-up, not the rail alone");
+  testCase("a log start with the card off does the full bring-up, not the rail "
+           "alone");
   rng = 37;
 
   sdRailOns = 0;

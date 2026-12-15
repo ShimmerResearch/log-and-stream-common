@@ -144,6 +144,7 @@ static inline void LogAndStream_sdPowerOnForMcu(void)
   Board_setSdPower(1);
 #endif
 }
+
 extern uint8_t getDefaultBaudForBtVersion(void);
 extern uint8_t InfoMem_write(uint16_t addr, uint8_t *buf, uint16_t size);
 extern uint8_t InfoMem_read(uint16_t addr, uint8_t *buf, uint16_t size);
