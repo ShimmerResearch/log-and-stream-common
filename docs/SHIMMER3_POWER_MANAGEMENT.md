@@ -167,19 +167,32 @@ Powered on demand rather than continuously:
 
 | Call site | Action |
 |---|---|
-| `ShimSdDataFile_fileInit` | On, if not already |
-| `ShimConfig_loadSensorConfigAndCalib` | On, to read configuration |
+| `ShimSdDataFile_fileInit` | On, if it was off |
+| `ShimConfig_loadSensorConfigAndCalib` | On, if it was off, to read configuration |
 | `ShimSdCfgFile_generate` | On if it was off, then back to how it was |
-| `ShimSdCfgFile_readSdConfiguration` | On, and left on |
+| `ShimSdCfgFile_readSdConfiguration` | On, if it was off, and left on |
 | `LogAndStream_setupUndock` | Off, as a power cycle before the card is handed back to the MCU |
 | SD file transfer release | Off |
 
-> **The card being powered down is a state the file-transfer path has to
-> recover from explicitly.** A bare rail restore is not enough — the SDMMC
-> peripheral retains state from before the card lost power, so a full bring-up
-> is needed. See
-> [SHIMMER3R_SD_FILE_TRANSFER.md](SHIMMER3R_SD_FILE_TRANSFER.md) §2.1. This is the
-> mechanism behind a device that appeared dead after a second connection.
+The four "on" rows go through `LogAndStream_sdPowerOnForMcu()`
+(`log_and_stream_externs.h`), which does nothing when the card is already on.
+
+> **On a Shimmer3R, a card that is off needs the full bring-up, not the rail
+> alone.** The SDMMC peripheral and FatFs keep their state from before the card
+> lost power. With only the rail restored, they treat the card as identified
+> and mounted, and the next write stalls in the card driver with the main loop
+> stuck behind it.
+>
+> - **The helper** calls `Board_sd2Mcu()` on a Shimmer3R: unmount, peripheral
+>   reset, power cycle, identify, mount. It blocks for a few hundred
+>   milliseconds, so it is for task context only. A Shimmer3 keeps the rail
+>   alone.
+> - **The file-transfer path** does the same bring-up itself, and its release
+>   on a Bluetooth disconnect is what leaves the card off while undocked. See
+>   [SHIMMER3R_SD_FILE_TRANSFER.md](SHIMMER3R_SD_FILE_TRANSFER.md) §2.1.
+> - **What it looked like:** a device that appeared dead after a second
+>   file-transfer connection, and a logging start after a transfer that left
+>   the unit unanswering for minutes with the SD error set (DEV-1742).
 
 ### 4.2 Expansion board
 

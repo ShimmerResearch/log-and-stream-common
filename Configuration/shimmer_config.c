@@ -1268,11 +1268,8 @@ void ShimConfig_loadSensorConfigAndCalib(void)
   //Read storedConfig from SD cfg file or update it from RAM if RAM is newer
   if (!shimmerStatus.docked && LogAndStream_checkSdInSlot())
   { //sd card ready to access
-    if (!shimmerStatus.sdPowerOn)
-    {
-      //Hits here when undocked
-      Board_setSdPower(1);
-    }
+    //Hits here when undocked
+    LogAndStream_sdPowerOnForMcu();
     if (ShimConfig_getFlagWriteCfgToSd())
     { //info > sdcard
       if (ShimSdCfgFile_generate())

@@ -118,6 +118,32 @@ extern uint32_t RTC_takeSdSyncTicks(void);
 extern void manageReadBatt(uint8_t isBlockingRead);
 extern float samplingClockFreqGet(void);
 extern void Board_setSdPower(uint8_t state);
+
+/* Powers the SD card for the MCU when it is off. Task context only.
+ *
+ * On a Shimmer3R the rail alone is not enough. The SDMMC peripheral and FatFs
+ * keep their state while the card is off, so they go on treating a card that
+ * has just lost power as identified and mounted. The next write then stalls
+ * in the card driver, and nothing else runs meanwhile, Bluetooth included
+ * (DEV-1742). So the card gets the full bring-up, Board_sd2Mcu(): unmount,
+ * peripheral reset, power cycle, identify, mount. It blocks for a few hundred
+ * milliseconds. Whether it worked is in shimmerStatus.sdBadFile and
+ * .sdPeripheralInit afterwards.
+ *
+ * A Shimmer3 keeps the rail alone, as before. It has no SD file transfer to
+ * cut the card's power between Bluetooth connections. */
+static inline void LogAndStream_sdPowerOnForMcu(void)
+{
+  if (shimmerStatus.sdPowerOn)
+  {
+    return;
+  }
+#if defined(SHIMMER3R)
+  Board_sd2Mcu();
+#else
+  Board_setSdPower(1);
+#endif
+}
 extern uint8_t getDefaultBaudForBtVersion(void);
 extern uint8_t InfoMem_write(uint16_t addr, uint8_t *buf, uint16_t size);
 extern uint8_t InfoMem_read(uint16_t addr, uint8_t *buf, uint16_t size);

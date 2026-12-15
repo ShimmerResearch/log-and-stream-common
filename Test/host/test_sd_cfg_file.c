@@ -140,6 +140,11 @@ void Board_setSdPower(uint8_t state)
   (void) state;
 }
 
+/* The Shimmer3R's power-on of a card that is off (LogAndStream_sdPowerOnForMcu) */
+void Board_sd2Mcu(void)
+{
+}
+
 void ShimTask_clear(TaskId_t task_id)
 {
   (void) task_id;

@@ -204,10 +204,7 @@ uint8_t ShimSdCfgFile_generate(void)
   if (!shimmerStatus.docked && LogAndStream_checkSdInSlot() && !shimmerStatus.sdBadFile)
   {
     uint8_t sd_power_state = shimmerStatus.sdPowerOn;
-    if (!shimmerStatus.sdPowerOn)
-    {
-      Board_setSdPower(1);
-    }
+    LogAndStream_sdPowerOnForMcu();
 
     char buffer[66], val_char[21];
     float val_num;
@@ -1010,7 +1007,7 @@ void ShimSdCfgFile_readSdConfiguration(void)
 {
   ShimTask_clear(TASK_GATHER_DATA); //this will skip one sample
   sensing.isFileCreated = 0;
-  Board_setSdPower(1);
+  LogAndStream_sdPowerOnForMcu();
   ShimSdCfgFile_parse();
 
   /* Check BT module configuration after sensor configuration read from SD

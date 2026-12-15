@@ -357,10 +357,7 @@ void ShimSdDataFile_makeFileName(char *name_buf)
 
 void ShimSdDataFile_fileInit(void)
 {
-  if (!shimmerStatus.sdPowerOn)
-  {
-    Board_setSdPower(1);
-  }
+  LogAndStream_sdPowerOnForMcu();
 
   sensing.isSdOperating = 1;
   ShimSdDataFile_setBasedir();

@@ -366,9 +366,24 @@ FRESULT f_stat(const TCHAR *path, FILINFO *fno)
 
 SENSINGTypeDef sensing;
 
+/* How the card was powered: by the rail alone, or by the full bring-up */
+static uint32_t sdRailOns;
+static uint32_t sdBringUps;
+
 void Board_setSdPower(uint8_t state)
 {
+  if (state)
+  {
+    sdRailOns++;
+  }
   shimmerStatus.sdPowerOn = state;
+}
+
+/* As the Shimmer3R's: it ends with the card powered */
+void Board_sd2Mcu(void)
+{
+  sdBringUps++;
+  shimmerStatus.sdPowerOn = 1;
 }
 
 static uint32_t tasksSet;
@@ -1117,6 +1132,34 @@ static void test_session_number_skips_audio_folders(void)
   audioSessions = 0;
 }
 
+/* DEV-1742. A Shimmer3R's SD file transfer cuts the card's power when the
+ * Bluetooth link drops, with the SDMMC peripheral and FatFs still holding the
+ * card as mounted. A log started after that powered the rail alone, and its
+ * first writes stalled the main loop for minutes. A card that is off gets the
+ * full bring-up; a card that is on is left alone. */
+static void test_log_start_brings_an_off_card_up_fully(void)
+{
+  Session s;
+
+  testCase("a log start with the card off does the full bring-up, not the rail alone");
+  rng = 37;
+
+  sdRailOns = 0;
+  sdBringUps = 0;
+  session_start(&s, 0, 0); /* leaves the card off before ShimSdDataFile_fileInit() */
+  expectU("one full bring-up", sdBringUps, 1);
+  expectU("the rail was not switched on by itself", sdRailOns, 0);
+  expectU("the card is on", shimmerStatus.sdPowerOn, 1);
+  session_stop(&s);
+
+  sdRailOns = 0;
+  sdBringUps = 0;
+  shimmerStatus.sdPowerOn = 1;
+  LogAndStream_sdPowerOnForMcu();
+  expectU("a card already on gets no bring-up", sdBringUps, 0);
+  expectU("and no rail switch", sdRailOns, 0);
+}
+
 int main(void)
 {
   printf("SD writer (Shimmer3R), NUM_SDWRBUF = %u, record %u B\n\n",
@@ -1137,6 +1180,7 @@ int main(void)
   test_dock_change_outranks_the_data_path();
   test_session_number_skips_event_folders();
   test_session_number_skips_audio_folders();
+  test_log_start_brings_an_off_card_up_fully();
 
   card_reset();
   return hostTestReport("sd_data_file");
