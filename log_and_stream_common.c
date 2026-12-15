@@ -423,6 +423,41 @@ static void LogAndStream_assignSdToUsb(void)
 #endif /* SHIMMER3R – USB-only helpers */
 
 /**
+ * @brief Switch off a card the MCU owns, leaving nothing holding it as mounted.
+ *
+ * The inverse of LogAndStream_sdPowerOnForMcu(): unmount, then on a Shimmer3R
+ * abort and de-initialise SDMMC1, then switch the rail off. Whatever powers the
+ * card next starts from a known state - FatFs has no volume, and hsd1.Instance
+ * is NULL, so an access that skips the power-on fails at once instead of
+ * waiting out the card driver's timeout - and the power-on's full bring-up
+ * (Board_sd2Mcu()) finds nothing to tear down first.
+ *
+ * Task context only: FatFs and the SDMMC HAL are not reentrant (_FS_REENTRANT
+ * is 0), and an interrupt can land in the middle of either. An ISR that wants
+ * the card released has to flag it and let the task loop call this - as the
+ * SD file transfer's BT-disconnect release does (DEV-1746).
+ *
+ * Callers own the policy: this switches the card off whatever else is using
+ * it, so check sensing, docked, USB-C and sdOwner before calling it.
+ */
+void LogAndStream_sdPowerOffForMcu(void)
+{
+  ShimSd_mount(SD_UNMOUNT);
+
+#if defined(SHIMMER3R)
+  /* As Board_sd2Pc() does before it hands the card to the dock */
+  if (hsd1.Instance != NULL)
+  {
+    HAL_SD_Abort(&hsd1);
+    mmc1DeInit(); /* HAL_SD_DeInit(), and clears sdPeripheralInit */
+    hsd1.Instance = NULL;
+  }
+#endif
+
+  Board_setSdPower(0);
+}
+
+/**
  * @brief Hand SD card to the physical dock's USB-SD bridge.
  *
  * Shared by both Shimmer3 and Shimmer3R.  On Shimmer3R the USB device stack

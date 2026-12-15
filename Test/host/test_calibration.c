@@ -251,8 +251,30 @@ static struct
   uint32_t pastRamEnd;
   /* Set when CARD_READ_BUDGET ran out: the read loop would not have ended. */
   uint8_t stuck;
+  /* The card's power (DEV-1746): Board_setSdPower(1) and Board_sd2Mcu() calls,
+   * the power-ons of Shimmer3 and Shimmer3R, and how often FatFs was asked to
+   * open something on a card that was off. */
+  uint32_t railOns;
+  uint32_t bringUps;
+  uint32_t opensWhileOff;
   char path[64];
 } card;
+
+void Board_setSdPower(uint8_t state)
+{
+  if (state)
+  {
+    card.railOns++;
+  }
+  shimmerStatus.sdPowerOn = state;
+}
+
+/* As the Shimmer3R's: it ends with the card powered */
+void Board_sd2Mcu(void)
+{
+  card.bringUps++;
+  shimmerStatus.sdPowerOn = 1;
+}
 
 static void cardReset(void)
 {
@@ -282,6 +304,7 @@ FRESULT f_opendir(DIR *dp, const TCHAR *path)
 #endif
 {
   (void) dp;
+  card.opensWhileOff += !shimmerStatus.sdPowerOn;
   return (strcmp(path, "/Calibration") == 0) ? FR_OK : FR_NO_PATH;
 }
 
@@ -293,6 +316,7 @@ FRESULT f_mkdir(const TCHAR *path)
 
 FRESULT f_open(FIL *fp, const TCHAR *path, BYTE mode)
 {
+  card.opensWhileOff += !shimmerStatus.sdPowerOn;
   snprintf(card.path, sizeof(card.path), "%s", path);
   memset(fp, 0, sizeof(*fp));
   if (mode & FA_WRITE)
@@ -2072,6 +2096,56 @@ static void test_ram2file_rewrites_in_place(void)
   expectU("and the file is closed", card.closes, 1);
 }
 
+/*
+ * The calibration file's read and write power a card that is off before they
+ * open anything on it (DEV-1746). The card is always on at these calls today -
+ * the undock leaves it powered and mounted - but a card that is off sends an
+ * open into the card driver's timeout, and on a Shimmer3R the Bluetooth SD
+ * file transfer can leave one off (DEV-1742). The power-on is the full
+ * bring-up on a Shimmer3R, the rail on a Shimmer3; on a docked Shimmer3R the
+ * card is not the MCU's to power.
+ */
+static void test_file_access_powers_the_card(void)
+{
+  testCase("test_file_access_powers_the_card");
+
+  reset();
+  cardInsert(300);
+  expectU("the read finds the file", ShimCalib_file2Ram(), 0);
+  expectU("the read opened nothing on a card that was off", card.opensWhileOff, 0);
+#if defined(SHIMMER3R)
+  expectU("after the full bring-up", card.bringUps, 1);
+  expectU("not the rail alone", card.railOns, 0);
+#else
+  expectU("after switching the rail on", card.railOns, 1);
+#endif
+
+  reset();
+  setLenField(ram(), 300);
+  ShimCalib_ram2File();
+  expectU("the write opened the file", card.writeOpens, 1);
+  expectU("the write opened nothing on a card that was off", card.opensWhileOff, 0);
+  expectU("one power-on", card.bringUps + card.railOns, 1);
+
+  /* A card that is already on is left as it is */
+  reset();
+  shimmerStatus.sdPowerOn = 1;
+  cardInsert(300);
+  ShimCalib_file2Ram();
+  setLenField(ram(), 300);
+  ShimCalib_ram2File();
+  expectU("a card that is on: no power-on", card.bringUps + card.railOns, 0);
+
+#if defined(SHIMMER3R)
+  /* Docked, the card is the dock's: no bring-up behind its back */
+  reset();
+  shimmerStatus.docked = 1;
+  cardInsert(300);
+  ShimCalib_file2Ram();
+  expectU("docked: no bring-up", card.bringUps + card.railOns, 0);
+#endif
+}
+
 #if defined(SHIMMER3R)
 /*
  * dump to config bytes and SD header, a sensor with no slot. On Shimmer3R the
@@ -2177,6 +2251,7 @@ int main(void)
   test_infomem_any_chunk_size();
   test_infomem_chunk_touches_only_its_blocks();
   test_ram2file_rewrites_in_place();
+  test_file_access_powers_the_card();
 #if defined(SHIMMER3R)
   test_dump_to_config_unknown_sensor();
   test_lsm6dsv_gyro_seed_every_range();

@@ -123,6 +123,9 @@ void ShimCalib_ram2File(void)
 
   if (shimmerCalib_ramLen > 0)
   {
+    /* The card may be off: see ShimCalib_file2Ram() */
+    LogAndStream_sdPowerOnForMcu();
+
     strcpy((char *) cal_file_name, "/Calibration");
     res = f_opendir(&gdc, "/Calibration");
     if (res)
@@ -191,6 +194,15 @@ uint8_t ShimCalib_file2Ram(void)
   uint16_t offset = 0;
   uint8_t readFailed = 0;
   uint16_t declaredLen;
+
+  /* Power the card first, as every other SD user does. Today it is always on
+   * here - the undock's bring-up leaves it powered and mounted - but a card
+   * that is off (one the SD file transfer switched off after powering it
+   * itself, or any card once SD power is on demand) would otherwise send the
+   * f_opendir() below into the card driver's timeout (DEV-1742, DEV-1746).
+   * Does nothing while the card is on, or (Shimmer3R) docked or on USB-C,
+   * where the card is not the MCU's to power. */
+  LogAndStream_sdPowerOnForMcu();
 
   strcpy(cal_file_name, "/Calibration"); //"/Calibration/calibParams"
   if (f_opendir(&gdc, "/Calibration"))

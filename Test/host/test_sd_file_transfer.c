@@ -17,9 +17,18 @@
  * it itself, so the release puts back what the transfer found.
  * test_a_card_found_on_stays_on fails on the old code.
  *
- * The card is a fake: the transfer only asks it for its free space here, which
- * is enough to run the access check that owns the power. Board_sd2Mcu() and
- * Board_setSdPower() are counted, not run.
+ * AND WHERE THE RELEASE RUNS (DEV-1746). The disconnect reaches the module from
+ * the UART ISR, where neither FatFs nor the SDMMC HAL may run: FatFs is not
+ * reentrant, and the ISR can land in the middle of the task loop's own FatFs
+ * call. The ISR now only flags the release; the task loop closes the file and
+ * switches the card off, unmounted and de-initialised. The fakes below record
+ * any FatFs or power call made while the suite is "in the ISR".
+ * test_the_disconnect_only_flags_the_release fails on the old code.
+ *
+ * The card is a fake: the transfer asks it for its free space, and opens and
+ * reads one file, which is enough to run the access check that owns the power
+ * and a window that holds the file open. Board_sd2Mcu(), Board_setSdPower()
+ * and LogAndStream_sdPowerOffForMcu() are counted, not run.
  *
  * WHY THE GUARD BELOW - do not remove it. Both consuming firmware projects add
  * this repository as a source-path root with no exclusions, so every .c file
@@ -42,9 +51,10 @@
 
 /* ---- the card's power, counted ------------------------------------------- */
 
-static uint32_t railOns;  /* Board_setSdPower(1) */
-static uint32_t railOffs; /* Board_setSdPower(0) */
-static uint32_t bringUps; /* Board_sd2Mcu() */
+static uint32_t railOns;   /* Board_setSdPower(1) */
+static uint32_t railOffs;  /* Board_setSdPower(0) */
+static uint32_t bringUps;  /* Board_sd2Mcu() */
+static uint32_t powerOffs; /* LogAndStream_sdPowerOffForMcu() */
 /* Set to have the next bring-up fail, as MX_SDMMC1_SD_Init() does when the
  * card does not identify: sdBadFile left set, sdPeripheralInit clear. */
 static uint8_t bringUpFails;
@@ -52,8 +62,23 @@ static uint8_t bringUpFails;
  * landing in its few hundred ms of HAL_Delay does. */
 static uint8_t disconnectDuringBringUp;
 
+/* Set while the suite plays the UART ISR's part. Every FatFs and power call
+ * the fakes see while it is set is counted here, and must stay at zero. */
+static uint8_t inIsr;
+static uint32_t isrViolations;
+
+/* The link drops, as the CYW20820 reports it: from the UART ISR */
+static void disconnectFromIsr(void)
+{
+  shimmerStatus.btConnected = 0;
+  inIsr = 1;
+  ShimSdFileTransfer_onBtDisconnect();
+  inIsr = 0;
+}
+
 void Board_setSdPower(uint8_t state)
 {
+  isrViolations += inIsr;
   if (state)
   {
     railOns++;
@@ -65,19 +90,28 @@ void Board_setSdPower(uint8_t state)
   shimmerStatus.sdPowerOn = state;
 }
 
+/* As the firmware's: unmount, SDMMC1 de-init, then the rail */
+void LogAndStream_sdPowerOffForMcu(void)
+{
+  isrViolations += inIsr;
+  powerOffs++;
+  shimmerStatus.sdPowerOn = 0;
+  shimmerStatus.sdPeripheralInit = 0;
+}
+
 /* As the Shimmer3R's: it ends with the card powered, and reports whether it
  * identified the card through sdBadFile and sdPeripheralInit. */
 void Board_sd2Mcu(void)
 {
+  isrViolations += inIsr;
   bringUps++;
   shimmerStatus.sdPowerOn = 1;
   shimmerStatus.sdBadFile = bringUpFails;
   shimmerStatus.sdPeripheralInit = !bringUpFails;
   if (disconnectDuringBringUp)
   {
-    /* The ISR's release runs now, and finds nothing taken yet */
-    shimmerStatus.btConnected = 0;
-    ShimSdFileTransfer_reset();
+    disconnectDuringBringUp = 0;
+    disconnectFromIsr();
   }
 }
 
@@ -87,10 +121,13 @@ uint8_t LogAndStream_checkSdInSlot(void)
   return 1;
 }
 
-/* ---- the fake card: free space only -------------------------------------- */
+/* ---- the fake card: free space, and one readable file -------------------- */
 
 static FATFS fakeFs;
 static uint32_t getFreeCalls;
+static uint8_t fileExists;           /* f_open() finds the file */
+static uint32_t fCloses;             /* f_close() */
+static uint8_t disconnectDuringRead; /* the link drops during the next f_read() */
 
 FRESULT f_getfree(const TCHAR *path, DWORD *nclst, FATFS **fatfs)
 {
@@ -103,28 +140,36 @@ FRESULT f_getfree(const TCHAR *path, DWORD *nclst, FATFS **fatfs)
   return FR_OK;
 }
 
-/* Reached only by paths this suite does not drive */
 FRESULT f_open(FIL *fp, const TCHAR *path, BYTE mode)
 {
-  (void) fp;
   (void) path;
   (void) mode;
-  return FR_NO_FILE;
+  isrViolations += inIsr;
+  memset(fp, 0, sizeof(*fp));
+  return fileExists ? FR_OK : FR_NO_FILE;
 }
 
 FRESULT f_close(FIL *fp)
 {
   (void) fp;
+  isrViolations += inIsr;
+  fCloses++;
   return FR_OK;
 }
 
+/* A file longer than any window here: every read is filled */
 FRESULT f_read(FIL *fp, void *buff, UINT btr, UINT *br)
 {
-  (void) fp;
-  (void) buff;
-  (void) btr;
-  *br = 0;
-  return FR_DISK_ERR;
+  isrViolations += inIsr;
+  memset(buff, 0x5A, btr);
+  fp->fptr += btr;
+  *br = btr;
+  if (disconnectDuringRead)
+  {
+    disconnectDuringRead = 0;
+    disconnectFromIsr();
+  }
+  return FR_OK;
 }
 
 FRESULT f_lseek(FIL *fp, FSIZE_t ofs)
@@ -169,11 +214,16 @@ FRESULT f_unlink(const TCHAR *path)
 
 /* ---- the BT side, which this suite never reaches ------------------------- */
 
+/* ---- the BT side ---------------------------------------------------------- */
+
 uint16_t gBtReplyPendingLen;
+static uint16_t txSpace;       /* what the TX ring reports free */
+static uint32_t framesPushed;  /* data and status frames sent */
+static uint32_t transferTasks; /* TASK_SD_FILE_TRANSFER scheduled */
 
 uint16_t ShimBt_getSpaceInBtTxBuf(void)
 {
-  return 0;
+  return txSpace;
 }
 
 uint8_t ShimBt_writeToTxBufAndSend(uint8_t *buf, uint16_t len, btResponseType responseType)
@@ -181,12 +231,16 @@ uint8_t ShimBt_writeToTxBufAndSend(uint8_t *buf, uint16_t len, btResponseType re
   (void) buf;
   (void) len;
   (void) responseType;
+  framesPushed++;
   return 0;
 }
 
 uint8_t ShimTask_NORM_set(TaskId_t task_id)
 {
-  (void) task_id;
+  if (task_id == TASK_SD_FILE_TRANSFER)
+  {
+    transferTasks++;
+  }
   return 1;
 }
 
@@ -212,9 +266,18 @@ static void unitIdleUndocked(uint8_t cardOn)
   railOns = 0;
   railOffs = 0;
   bringUps = 0;
+  powerOffs = 0;
   bringUpFails = 0;
   disconnectDuringBringUp = 0;
+  inIsr = 0;
+  isrViolations = 0;
   getFreeCalls = 0;
+  fileExists = 0;
+  fCloses = 0;
+  disconnectDuringRead = 0;
+  txSpace = 0;
+  framesPushed = 0;
+  transferTasks = 0;
 
   ShimSdFileTransfer_init();
 }
@@ -228,11 +291,31 @@ static uint8_t freeSpaceStatus(void)
   return rsp[1];
 }
 
-/* The link drops, as the CYW20820 reports it */
+/* The link drops, and the task loop then runs the task the ISR scheduled */
 static void disconnect(void)
 {
-  shimmerStatus.btConnected = 0;
-  ShimSdFileTransfer_reset();
+  disconnectFromIsr();
+  ShimSdFileTransfer_run();
+}
+
+/* An SD_FILE_READ of a window of the given length from offset 0, then the task
+ * pass it schedules. With no room in the TX ring the pass opens the file and
+ * stops there, holding it open, as a window does while the host drains it. */
+static void readWindow(uint32_t windowLen)
+{
+  static const char path[] = "/data/f.bin";
+  uint8_t args[11 + sizeof(path)];
+
+  memset(args, 0, sizeof(args));
+  args[4] = (uint8_t) windowLen;
+  args[5] = (uint8_t) (windowLen >> 8);
+  args[6] = (uint8_t) (windowLen >> 16);
+  args[7] = (uint8_t) (windowLen >> 24);
+  args[10] = (uint8_t) (sizeof(path) - 1U);
+  memcpy(&args[11], path, sizeof(path) - 1U);
+
+  ShimSdFileTransfer_startRead(args);
+  ShimSdFileTransfer_run();
 }
 
 /* ---- the cases ----------------------------------------------------------- */
@@ -247,7 +330,7 @@ static void test_a_card_found_on_stays_on(void)
   expectU("no bring-up for a card that is on", bringUps, 0);
 
   disconnect();
-  expectU("the release left the rail alone", railOffs, 0);
+  expectU("the release left the card alone", powerOffs + railOffs, 0);
   expectU("the card is still on", shimmerStatus.sdPowerOn, 1);
 }
 
@@ -265,8 +348,10 @@ static void test_a_card_found_off_is_brought_up_and_put_back(void)
   expectU("still one bring-up", bringUps, 1);
 
   disconnect();
-  expectU("the release switched it off", railOffs, 1);
+  expectU("the release switched it off", powerOffs, 1);
+  expectU("unmounted and de-initialised, not just the rail", railOffs, 0);
   expectU("the card is off", shimmerStatus.sdPowerOn, 0);
+  expectU("nothing ran in the ISR", isrViolations, 0);
 
   /* The next session brings it up again, rather than restoring the rail */
   shimmerStatus.btConnected = 1;
@@ -284,9 +369,14 @@ static void test_a_disconnect_during_the_bring_up(void)
   expectU("the command reports the card unavailable", freeSpaceStatus(),
       SD_FT_STATUS_SD_UNAVAILABLE);
   expectU("one bring-up", bringUps, 1);
-  expectU("released from the task, once", railOffs, 1);
+  expectU("released from the task, once", powerOffs, 1);
   expectU("the card is off", shimmerStatus.sdPowerOn, 0);
   expectU("the card was not read", getFreeCalls, 0);
+  expectU("nothing ran in the ISR", isrViolations, 0);
+
+  /* The task the disconnect scheduled finds nothing left to do */
+  ShimSdFileTransfer_run();
+  expectU("still released once", powerOffs, 1);
 }
 
 static void test_a_failed_bring_up(void)
@@ -300,7 +390,7 @@ static void test_a_failed_bring_up(void)
   expectU("the card was not read", getFreeCalls, 0);
 
   disconnect();
-  expectU("the release switched it off", railOffs, 1);
+  expectU("the release switched it off", powerOffs, 1);
 }
 
 static void test_docked_and_busy_leave_the_card_alone(void)
@@ -312,22 +402,106 @@ static void test_docked_and_busy_leave_the_card_alone(void)
   expectU("docked: unavailable", freeSpaceStatus(), SD_FT_STATUS_SD_UNAVAILABLE);
   disconnect();
   expectU("docked: no bring-up", bringUps, 0);
-  expectU("docked: no rail switched", railOns + railOffs, 0);
+  expectU("docked: no rail switched", railOns + railOffs + powerOffs, 0);
 
   unitIdleUndocked(0);
   shimmerStatus.usbPluggedIn = 1;
   expectU("on USB: unavailable", freeSpaceStatus(), SD_FT_STATUS_SD_UNAVAILABLE);
   disconnect();
   expectU("on USB: no bring-up", bringUps, 0);
-  expectU("on USB: no rail switched", railOns + railOffs, 0);
+  expectU("on USB: no rail switched", railOns + railOffs + powerOffs, 0);
 
   unitIdleUndocked(1);
   shimmerStatus.sensing = 1;
   expectU("sensing: busy", freeSpaceStatus(), SD_FT_STATUS_BUSY);
   disconnect();
   expectU("sensing: no bring-up", bringUps, 0);
-  expectU("sensing: no rail switched", railOns + railOffs, 0);
+  expectU("sensing: no rail switched", railOns + railOffs + powerOffs, 0);
   expectU("sensing: the card is still on", shimmerStatus.sdPowerOn, 1);
+}
+
+static void test_the_disconnect_only_flags_the_release(void)
+{
+  testCase("the disconnect only flags the release; the task loop does it");
+  unitIdleUndocked(0);
+  fileExists = 1;
+
+  readWindow(4096);
+  expectU("the window brought the card up", bringUps, 1);
+  expectU("and holds the file open", fCloses, 0);
+
+  transferTasks = 0;
+  disconnectFromIsr();
+  expectU("no FatFs or power call in the ISR", isrViolations, 0);
+  expectU("the file is still open", fCloses, 0);
+  expectU("the card is still on", shimmerStatus.sdPowerOn, 1);
+  expectU("the task is scheduled to release it", transferTasks, 1);
+
+  ShimSdFileTransfer_run();
+  expectU("the task closed the file", fCloses, 1);
+  expectU("and switched the card off, unmounted", powerOffs, 1);
+  expectU("not just the rail", railOffs, 0);
+  expectU("the card is off", shimmerStatus.sdPowerOn, 0);
+}
+
+static void test_a_waiting_release_is_done_before_the_next_session(void)
+{
+  testCase("a release still waiting is done before the next session's command");
+  unitIdleUndocked(0);
+
+  expectU("the command is answered", freeSpaceStatus(), SD_FT_STATUS_OK);
+  disconnectFromIsr();
+
+  /* The link is back before the task loop has run the release */
+  shimmerStatus.btConnected = 1;
+  expectU("the next session's command is answered", freeSpaceStatus(), SD_FT_STATUS_OK);
+  expectU("the old session's card was released first", powerOffs, 1);
+  expectU("and brought up again for this one", bringUps, 2);
+  expectU("the card is on", shimmerStatus.sdPowerOn, 1);
+
+  /* The release the old disconnect scheduled is spent: this session's card
+   * stays on until its own link drops */
+  ShimSdFileTransfer_run();
+  expectU("this session's card is still on", shimmerStatus.sdPowerOn, 1);
+  expectU("still one release", powerOffs, 1);
+
+  disconnect();
+  expectU("released at this session's end", powerOffs, 2);
+}
+
+static void test_no_frame_after_a_disconnect_mid_read(void)
+{
+  testCase("a disconnect during a read: no frame pushed after it");
+  unitIdleUndocked(1);
+  fileExists = 1;
+  txSpace = 0xFFFF;
+  disconnectDuringRead = 1;
+
+  readWindow(4096);
+  expectU("no frame pushed for a host that has gone", framesPushed, 0);
+  expectU("the file is still open", fCloses, 0);
+  expectU("no FatFs or power call in the ISR", isrViolations, 0);
+
+  ShimSdFileTransfer_run();
+  expectU("the task closed the file", fCloses, 1);
+  expectU("a card found on stays on", shimmerStatus.sdPowerOn, 1);
+  expectU("still no frame", framesPushed, 0);
+}
+
+static void test_a_recording_keeps_the_card(void)
+{
+  testCase(
+      "logging started during a session keeps the card through the release");
+  unitIdleUndocked(0);
+
+  expectU("the command is answered", freeSpaceStatus(), SD_FT_STATUS_OK);
+  expectU("the transfer powered the card", bringUps, 1);
+
+  /* sdLogging alone: the release must not rely on sensing being set too */
+  shimmerStatus.sdLogging = 1;
+  disconnect();
+  expectU("the card is still on", shimmerStatus.sdPowerOn, 1);
+  expectU("no release of a card being written", powerOffs + railOffs, 0);
 }
 
 int main(void)
@@ -339,6 +513,10 @@ int main(void)
   test_a_disconnect_during_the_bring_up();
   test_a_failed_bring_up();
   test_docked_and_busy_leave_the_card_alone();
+  test_the_disconnect_only_flags_the_release();
+  test_a_waiting_release_is_done_before_the_next_session();
+  test_no_frame_after_a_disconnect_mid_read();
+  test_a_recording_keeps_the_card();
 
   hostTestSilenceUnused();
   return hostTestReport("sd_file_transfer");
