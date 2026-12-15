@@ -331,7 +331,7 @@ it: CubeIDE's generated makefile includes `LogAndStream_Shimmer3R/makefile.targe
 which compiles `BootStage/` and this library's `FwUpdate/` files into
 `BootStage/BootStage_Shimmer3R.elf` and `.hex` in the configuration's output
 folder. It uses no HAL, runs on the reset clock with interrupts masked, and is
-about 5.5 KB.
+about 5.6 KB.
 
 At a reset it reads the reset cause (and clears the flags), checks each slot's
 header, link address, stack pointer, reset vector and CRC (with the CRC
@@ -342,9 +342,13 @@ else.
 Every read of a slot or of the records is flagged. While one runs, a flash
 error-check failure (a word torn by a power cut) fails that read instead of
 resetting the chip: any NMI then is taken as the read's error, even a second
-one for the same error with the flag already cleared, and a bus error on the
-read (which arrives as a HardFault, interrupts being masked) is noted and the
-read stepped past. The error flags are cleared before each flagged read and
+one for the same error with the flag already cleared, and a precise bus error
+at a flash address during the read (which arrives as a HardFault, interrupts
+being masked) is noted and the faulting load stepped over. The reads are built
+for that (`FwUpdate/shimmer_fwu_flashread.h`): every flash load is a plain
+word load with no write-back and outside any IT block, so stepping over one
+leaves every pointer and count right; `memcpy` and a byte-pointer CRC loop are
+not used on flash that may be torn. The error flags are cleared before each flagged read and
 after an error. The firmware's own flagged reads (the records, the other
 slot's image and infomem) are handled the same way (section 7.5). Before it starts a slot it starts the watchdog with a long first timeout,
 about 65 s, which covers the firmware's start-up; the firmware feeds it during
@@ -501,10 +505,10 @@ unit restarts about 2 s after end. What a host does on 11 is in section 7.4.
 - **Never below the floor**, `FWU_MIN_IMAGE_VERSION` in
   `FwUpdate/shimmer_fwu_session.h`: the first release with the boot stage. Bit 0
   does not lift it. Start checks the version it is given, and the header
-  checks the image's own (section 7.1); both answer 15. The floor is `v1.01.028` for now (decided
-  1 December 2026), and is set to the first boot-stage release's version when
+  checks the image's own (section 7.1); both answer 15. The floor is `v1.01.030` (decided
+  15 December 2026), and is set to the first boot-stage release's version when
   that release is cut. It is raised if a later boot stage needs something
-  older firmware lacks. Until then a start for `v1.01.028` to `v1.01.031`,
+  older firmware lacks. Until then a start for `v1.01.030` or `v1.01.031`,
   which have no boot stage, passes the floor and is refused only at its header
   (13), after start has erased the other slot's first page and with it the
   fallback.
@@ -532,8 +536,11 @@ the first frame of a USB transfer (as before this work,
 5. Send end. The unit resets about 2 s later.
 6. Wait about 30 to 40 s, then read the version (`UART_PROP_VER`) and the
    status. New version and confirmed: done. New version on trial: read again
-   shortly. Old version and last update "failed": rolled back. No answer by
-   about 2.5 minutes: the unit needs ST's bootloader or the dock.
+   shortly. Old version and last update "failed": rolled back. Old version and
+   any other last update (it may still show an earlier update's success): the
+   update did not take, for example after a power cut during end; start
+   again. No answer by about 2.5 minutes: the unit needs ST's bootloader or
+   the dock.
 
 **On 11 (flash error)**, from any command:
 
@@ -541,16 +548,21 @@ the first frame of a USB transfer (as before this work,
   written again, so sending it again answers 11 for ever. Send abort, then
   start again.
 - **End:** the install record would not write. Send abort, then start again.
-- **Start:** a record would not write, the first page would not erase, or the
-  records disagree with the running firmware. The unit asks its boot stage to
-  compact the records, and once no session is open and nothing is sensing it
-  restarts itself to have that done (section 4.4): its port goes, and comes
+- **Start, the records:** a record would not write, or the records disagree
+  with the running firmware (a trial on record for the other slot, or the
+  running slot or image not the confirmed one). The unit asks its boot stage
+  to compact the records, and once no session is open and nothing is sensing
+  it restarts itself to have that done (section 4.4): its port goes, and comes
   back about 30 to 40 s later. Wait until it answers capability again, then
   start again. Until that restart, start keeps answering 11, without erasing
   anything. If start still answers 11 after the restart, the compaction did
   not help: a flash through the dock (it mass-erases) or through ST's
   bootloader with a mass erase clears the records. Do not ask the user to
   switch the unit off for it: that may clear the request.
+- **Start, the flash:** the other slot's first page would not erase, or the
+  running image's header would not read. Nothing restarts. Send start once
+  more; if it answers 11 again, the flash is faulty there, and only the dock
+  or ST's bootloader can rewrite the unit.
 
 Consensys does not need to change for this to be safe: its regular reads
 (MAC, version, battery every 3 s over USB) simply see the unit come back.
@@ -590,14 +602,16 @@ such a file to a unit that has a boot stage, but must not refuse it:
   restarts itself once no session is open and nothing is sensing (section 4.4).
 - A flash error-check failure in one of its flagged reads (the records, the
   other slot's image, infomem) fails that read instead of hanging: the NMI
-  handler takes any NMI during such a read as its error, and a bus error on it
-  goes to a handler (from a RAM copy of the vector table, installed first in
-  `Init()`) that notes it and steps past the load. Torn infomem reads as blank,
+  handler takes any NMI during such a read as its error, and a precise bus
+  error at a flash address during it goes to a handler (from a RAM copy of the
+  vector table, installed first in `Init()`) that notes it and steps over the
+  load, the reads being built as in the boot stage (section 6). Torn infomem reads as blank,
   so the configuration falls back to its defaults and the next save rewrites
   it, instead of a counted reset at every start.
 - The two Bluetooth reboots (reboot on disconnect, and the reboot after a
-  module restart) wait while an update session is open, as they do while
-  sensing, so they never cut a flash write.
+  module restart) are skipped while an update session is open, as they are
+  while sensing, so they never cut a flash write. They are not done later:
+  the request is one-shot, as before.
 - The SD card's power-up is bracketed as a long operation, so a card that never
   finishes it stalls the unit, as before the watchdog, instead of resetting it
   or costing a trial start.

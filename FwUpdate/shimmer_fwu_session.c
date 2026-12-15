@@ -287,8 +287,11 @@ fwu_result_code_t ShimFwu_sessionStart(fwu_link_t link, const uint8_t *args)
   }
   /* the boot stage records the running image as confirmed before it starts
    * it, unless that record would not write: the records need compacting */
-  if (rec.confirmedSlot != here)
+  if (rec.confirmedSlot != here || ShimFwu_slotState(&rec, here)->crc != running.imageCrc32)
   {
+    /* or the image running is not the one the records confirm there (one
+     * flashed from outside whose ADOPT would not write): an update now would
+     * be followed by that image adopted again, over it */
     recordsFailed();
     return done(FWU_FLASH_ERROR);
   }

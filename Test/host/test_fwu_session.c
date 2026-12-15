@@ -155,9 +155,9 @@ static const fwu_session_platform_t platform = {
 
 #define IMG_LEN 40000U /* a multiple of 16, a few pages */
 
-static uint8_t imgOld[IMG_LEN];  /* v1.01.030, slot A build: on the unit */
-static uint8_t imgNew[IMG_LEN];  /* v1.01.031, slot B build: the update */
-static uint8_t imgNewA[IMG_LEN]; /* v1.01.031, slot A build */
+static uint8_t imgOld[IMG_LEN];  /* v1.01.032, slot A build: on the unit */
+static uint8_t imgNew[IMG_LEN];  /* v1.01.033, slot B build: the update */
+static uint8_t imgNewA[IMG_LEN]; /* v1.01.033, slot A build */
 
 static uint32_t
 makeImage(uint8_t *img, uint16_t maj, uint8_t min, uint8_t pat, uint8_t seed, uint32_t linkAddress)
@@ -210,9 +210,9 @@ static void freshUnit(void)
   memset(mem, 0xFF, FLASH_BYTES);
   memset(written, 0, FLASH_BYTES / 16U);
   memcpy(&mem[FWU_BOOT_VERSION_ADDR - FLASH_BASE_ADDR], marker, sizeof(marker));
-  crcOld = makeImage(imgOld, 1U, 1U, 30U, 1U, FWU_SLOT_A_ADDR);
-  crcNew = makeImage(imgNew, 1U, 1U, 31U, 2U, FWU_SLOT_B_ADDR);
-  crcNewA = makeImage(imgNewA, 1U, 1U, 31U, 3U, FWU_SLOT_A_ADDR);
+  crcOld = makeImage(imgOld, 1U, 1U, 32U, 1U, FWU_SLOT_A_ADDR);
+  crcNew = makeImage(imgNew, 1U, 1U, 33U, 2U, FWU_SLOT_B_ADDR);
+  crcNewA = makeImage(imgNewA, 1U, 1U, 33U, 3U, FWU_SLOT_A_ADDR);
   putImage(FWU_SLOT_A_ADDR, imgOld);
   ShimFwu_scan(&flashOps, &store, &st);
   ShimFwu_append(&flashOps, &store, FWU_REC_ADOPT, FWU_SLOT_A, 0U, crcOld, IMG_LEN);
@@ -263,7 +263,7 @@ startArgs(uint8_t *a, uint32_t len, uint16_t maj, uint8_t min, uint8_t pat, uint
 static fwu_result_code_t startWith(fwu_link_t link, uint32_t crc)
 {
   uint8_t a[FWU_START_ARGS_LEN];
-  startArgs(a, IMG_LEN, 1U, 1U, 31U, crc, 0U);
+  startArgs(a, IMG_LEN, 1U, 1U, 33U, crc, 0U);
   return ShimFwu_sessionStart(link, a);
 }
 
@@ -405,7 +405,7 @@ static void test_good_update(void)
   freshUnit();
   ShimFwu_sessionStatus(st);
   expectU("running state confirmed", st[7], 0U);
-  expectU("running version patch 30", st[11], 30U);
+  expectU("running version patch 32", st[11], 32U);
   expectU("no update recorded yet", st[12], FWU_ROUTE_NONE);
 
   expectU("Start: straight away, nothing to copy first", startNew(FWU_LINK_USB), FWU_OK);
@@ -428,7 +428,7 @@ static void test_good_update(void)
   ShimFwu_sessionInit(&platform);
   ShimFwu_sessionStatus(st);
   expectU("running on trial", st[7], 1U);
-  expectU("running the new version", st[11], 31U);
+  expectU("running the new version", st[11], 33U);
   ShimFwu_sessionHealthy();
   ShimFwu_sessionStatus(st);
   expectU("confirmed", st[7], 0U);
@@ -441,9 +441,9 @@ static void test_good_update(void)
 
   /* the next update goes into A, and needs the slot A build */
   uint8_t newer[IMG_LEN];
-  uint32_t c = makeImage(newer, 1U, 1U, 32U, 5U, FWU_SLOT_B_ADDR);
+  uint32_t c = makeImage(newer, 1U, 1U, 34U, 5U, FWU_SLOT_B_ADDR);
   uint8_t a[FWU_START_ARGS_LEN];
-  startArgs(a, IMG_LEN, 1U, 1U, 32U, c, 0U);
+  startArgs(a, IMG_LEN, 1U, 1U, 34U, c, 0U);
   expectU("Start", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_OK);
   expectU("the slot B build is refused once its header is in",
       sendBlocks(FWU_LINK_USB, newer), FWU_REFUSED_WRONG_SLOT);
@@ -451,8 +451,8 @@ static void test_good_update(void)
   readState(&rec);
   expectU("slot A's image rejected", rec.slot[0].status, FWU_SLOT_REJECTED);
   expectU("B still confirmed", rec.confirmedSlot, FWU_SLOT_B);
-  c = makeImage(newer, 1U, 1U, 32U, 5U, FWU_SLOT_A_ADDR);
-  startArgs(a, IMG_LEN, 1U, 1U, 32U, c, 0U);
+  c = makeImage(newer, 1U, 1U, 34U, 5U, FWU_SLOT_A_ADDR);
+  startArgs(a, IMG_LEN, 1U, 1U, 34U, c, 0U);
   expectU("Start again", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_OK);
   expectU("blocks of the slot A build", sendBlocks(FWU_LINK_USB, newer), FWU_OK);
   expectU("End", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_OK);
@@ -471,7 +471,7 @@ static void test_confirm_only_the_trial_image(void)
   freshUnit();
   expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
   bootStageTrial();
-  (void) makeImage(other, 1U, 1U, 31U, 8U, FWU_SLOT_B_ADDR);
+  (void) makeImage(other, 1U, 1U, 33U, 8U, FWU_SLOT_B_ADDR);
   putImage(FWU_SLOT_B_ADDR, other); /* not the trial image */
   ShimFwu_sessionInit(&platform);
   ShimFwu_sessionHealthy();
@@ -564,9 +564,9 @@ static void test_refusals(void)
   ShimFwu_sessionSetMinBatteryPercent(FWU_MIN_BATTERY_PERCENT);
   batteryMv = 4000U;
 
-  startArgs(a, IMG_LEN, 1U, 1U, 29U, crcNew, 0U);
+  startArgs(a, IMG_LEN, 1U, 1U, 31U, crcNew, 0U);
   expectU("older version", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_REFUSED_OLDER);
-  startArgs(a, IMG_LEN, 1U, 1U, 29U, crcNew, FWU_START_FLAG_ALLOW_OLDER);
+  startArgs(a, IMG_LEN, 1U, 1U, 31U, crcNew, FWU_START_FLAG_ALLOW_OLDER);
   expectU("older with the flag", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_OK);
   ShimFwu_sessionAbort(FWU_LINK_USB);
   startArgs(a, IMG_LEN, FWU_MIN_IMAGE_VERSION_MAJOR, FWU_MIN_IMAGE_VERSION_MINOR,
@@ -580,12 +580,12 @@ static void test_refusals(void)
   startArgs(a, IMG_LEN, 1U, 0U, 99U, crcNew, FWU_START_FLAG_ALLOW_OLDER);
   expectU("an older minor is below the floor",
       ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_REFUSED_BELOW_FLOOR);
-  startArgs(a, IMG_LEN, 1U, 1U, 30U, crcNew, 0U);
+  startArgs(a, IMG_LEN, 1U, 1U, 32U, crcNew, 0U);
   expectU("same version is allowed", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_OK);
   ShimFwu_sessionAbort(FWU_LINK_USB);
-  startArgs(a, FWU_IMAGE_MAX_BYTES + 16U, 1U, 1U, 31U, crcNew, 0U);
+  startArgs(a, FWU_IMAGE_MAX_BYTES + 16U, 1U, 1U, 33U, crcNew, 0U);
   expectU("larger than slot B", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_REFUSED_TOO_LARGE);
-  startArgs(a, IMG_LEN + 1U, 1U, 1U, 31U, crcNew, 0U);
+  startArgs(a, IMG_LEN + 1U, 1U, 1U, 33U, crcNew, 0U);
   expectU("length not a multiple of 16", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_BAD_LENGTH);
   expectU("Data with no session", sendBlock(FWU_LINK_USB, imgNew, 0U, 112U), FWU_NO_SESSION);
   expectU("End with no session", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_NO_SESSION);
@@ -809,9 +809,9 @@ static void test_bad_image(void)
   /* an image whose own header is older than Start claimed */
   uint8_t older[IMG_LEN];
   freshUnit();
-  uint32_t c = makeImage(older, 1U, 1U, 29U, 9U, FWU_SLOT_B_ADDR);
+  uint32_t c = makeImage(older, 1U, 1U, 31U, 9U, FWU_SLOT_B_ADDR);
   uint8_t a[FWU_START_ARGS_LEN];
-  startArgs(a, IMG_LEN, 1U, 1U, 32U, c, 0U);
+  startArgs(a, IMG_LEN, 1U, 1U, 34U, c, 0U);
   expectU("the image's own version is checked as its header arrives",
       sendClaimed(a, older), FWU_REFUSED_OLDER);
   readState(&rec);
@@ -828,7 +828,7 @@ static void test_bad_image(void)
   freshUnit();
   c = makeImage(older, FWU_MIN_IMAGE_VERSION_MAJOR, FWU_MIN_IMAGE_VERSION_MINOR,
       FWU_MIN_IMAGE_VERSION_PATCH - 1U, 9U, FWU_SLOT_B_ADDR);
-  startArgs(a, IMG_LEN, 1U, 1U, 32U, c, FWU_START_FLAG_ALLOW_OLDER);
+  startArgs(a, IMG_LEN, 1U, 1U, 34U, c, FWU_START_FLAG_ALLOW_OLDER);
   expectU("the image is checked against the floor as its header arrives",
       sendClaimed(a, older), FWU_REFUSED_BELOW_FLOOR);
   readState(&rec);
@@ -904,6 +904,13 @@ static void test_records_disagree(void)
   ShimFwu_append(&flashOps, &store, FWU_REC_ADOPT, FWU_SLOT_B, FWU_ROUTE_DOCK, crcNew, IMG_LEN);
   ShimFwu_sessionInit(&platform); /* A runs, the records say B is confirmed */
   expectU("the running slot is not the confirmed one", startNew(FWU_LINK_USB), FWU_FLASH_ERROR);
+  expectU("a compaction asked for", compactRequests, 1);
+
+  freshUnit();
+  putImage(FWU_SLOT_A_ADDR, imgNewA); /* flashed from outside, its ADOPT not written */
+  ShimFwu_sessionInit(&platform);
+  expectU("the running image is not the one confirmed there",
+      startNew(FWU_LINK_USB), FWU_FLASH_ERROR);
   expectU("a compaction asked for", compactRequests, 1);
 }
 
@@ -1062,7 +1069,7 @@ static void test_major_version(void)
   testCase("test_major_version");
   freshUnit();
   startArgs(a, IMG_LEN, 2U, 0U, 0U, crcNew, 0U);
-  expectU("2.0.0 is newer than 1.1.30", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_OK);
+  expectU("2.0.0 is newer than 1.1.32", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_OK);
   expectU("status says so", statusByte(1), FWU_OK);
 }
 

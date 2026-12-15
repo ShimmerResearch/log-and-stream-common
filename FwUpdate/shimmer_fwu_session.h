@@ -42,7 +42,7 @@
  * cut; raise it if a later boot stage needs something older firmware lacks. */
 #define FWU_MIN_IMAGE_VERSION_MAJOR 1U
 #define FWU_MIN_IMAGE_VERSION_MINOR 1U
-#define FWU_MIN_IMAGE_VERSION_PATCH 28U
+#define FWU_MIN_IMAGE_VERSION_PATCH 30U
 
 /* Start flags */
 #define FWU_START_FLAG_ALLOW_OLDER  0x01U /* down to FWU_MIN_IMAGE_VERSION */
