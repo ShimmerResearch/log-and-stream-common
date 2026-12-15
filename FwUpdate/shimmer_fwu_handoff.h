@@ -3,9 +3,12 @@
  *
  * DEV-699: the few words the boot stage and the Shimmer3R firmware pass each
  * other across a reset. They sit in the RTC backup registers 24-31
- * (TAMP_BKP24R to TAMP_BKP31R), which keep their contents across every reset
- * and for as long as the battery powers the backup domain. The firmware's own
- * backup registers are 0 and 19 (rtc.c).
+ * (TAMP_BKP24R to TAMP_BKP31R), which keep their contents across a reset the
+ * chip makes itself (the firmware's or the boot stage's NVIC reset, the
+ * watchdog, a pin reset) as long as the backup domain stays powered. Switching
+ * the unit off may clear them: VBAT is taken as the regulator rail, not a
+ * separate backup supply, so nothing that must survive a switch-off goes here.
+ * The firmware's own backup registers are 0 and 19 (rtc.c).
  *
  * - resetCause: RCC_CSR as the boot stage found it. The boot stage clears the
  *   flags, so the firmware reads the cause from here.
@@ -20,15 +23,22 @@
  *   found without it came through the dock, which forces ST's bootloader with
  *   BOOT0 and NRST so the boot stage never runs first.
  * - compactRequest: set by the firmware when a record would not write (an
- *   entry a power cut left unwritable blocks every later append). The boot
- *   stage reads and clears it at its next start and compacts the records.
+ *   entry a power cut left unwritable blocks every later append), just before
+ *   it restarts itself so the request survives. The boot stage compacts the
+ *   records at its next start and clears the request only once a compaction
+ *   has worked, so a failed or cut compaction is tried again.
+ * - pendingRecord: a record the firmware could not write and the boot stage
+ *   writes for it after the compaction: a CONFIRM for the trial image
+ *   (FWU_PENDING_CONFIRM, with the low 16 bits of the image's CRC), or a
+ *   RESULT (FWU_PENDING_RESULT, with the fwu_result_t). Used once.
  *
- * None of it is kept for long: the boot stage clears the request as it reads
- * it and writes the reset cause at every start, and the firmware clears the
- * count once healthy. The update's own state is in the flash records, never
- * here. A backup-domain reset (the LSE recovery in main.c, DEV-866), a tamper
- * event or a flat battery clears the registers; the block then reads as
- * invalid, and the next start uses defaults.
+ * None of it is kept for long: the boot stage clears the requests once served
+ * and writes the reset cause at every start, and the firmware clears the count
+ * once healthy. The update's own state is in the flash records, never here. A
+ * backup-domain reset (the LSE recovery in main.c, DEV-866, which keeps this
+ * block across its own reset), a tamper event, a switch-off or a flat battery
+ * clears the registers; the block then reads as invalid, and the next start
+ * uses defaults.
  *
  * Reading needs the RTC APB clock, and writing needs the backup domain's write
  * protection off (PWR_DBPR.DBP). The boot stage and the firmware each turn
@@ -48,6 +58,10 @@
 #define FWU_REQUEST_ST_BOOTLOADER 0xB0071D0FUL
 #define FWU_ENTERED_ST_BOOTLOADER 0x57B1E7E5UL
 #define FWU_REQUEST_COMPACT       0xC0A9AC75UL
+/* pendingRecord: a tag in the high 16 bits, a value in the low 16 */
+#define FWU_PENDING_TAG_MASK      0xFFFF0000UL
+#define FWU_PENDING_CONFIRM       0xC0F10000UL /* | (image CRC & 0xFFFF) */
+#define FWU_PENDING_RESULT        0x2E5D0000UL /* | fwu_result_t */
 
 typedef struct
 {
@@ -58,7 +72,7 @@ typedef struct
   uint32_t check; /* ~(magic ^ resetCause ^ bootloaderRequest ^ failedStarts) */
   uint32_t stBootloaderEntered; /* FWU_ENTERED_ST_BOOTLOADER, or anything else */
   uint32_t compactRequest;      /* FWU_REQUEST_COMPACT, or anything else */
-  uint32_t reserved;
+  uint32_t pendingRecord; /* FWU_PENDING_CONFIRM or _RESULT, or anything else */
 } fwu_handoff_t;
 
 #define FWU_HANDOFF ((volatile fwu_handoff_t *) FWU_HANDOFF_ADDR)

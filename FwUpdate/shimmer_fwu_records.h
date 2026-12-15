@@ -53,7 +53,9 @@
  * 0x09 and 0x0A are left unused. */
 typedef enum
 {
-  FWU_REC_DL_START = 0x01, /* firmware: before the first erase of a download into a slot */
+  FWU_REC_DL_START = 0x01, /* firmware: a download into a slot has started. Written just
+                            * AFTER the slot's first page is erased (never before: a valid
+                            * old image under a new name would be adopted untried) */
   FWU_REC_INSTALL = 0x02, /* firmware: the slot's image is complete and checked: start it on
                            * trial. count = fwu_route_t it arrived by (USB or Bluetooth) */
   FWU_REC_TRIAL = 0x03, /* boot stage: the slot's image is on trial. count = its fwu_route_t */

@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "FwUpdate/shimmer_fwu_boot.h"
+#include "FwUpdate/shimmer_fwu_handoff.h"
 #include "FwUpdate/shimmer_fwu_image.h"
 #include "FwUpdate/shimmer_fwu_layout.h"
 #include "FwUpdate/shimmer_fwu_records.h"
@@ -32,6 +33,9 @@
 static uint8_t *mem;
 static uint8_t *written; /* per 16-byte write unit */
 static uint32_t writes;
+static uint32_t erases;
+static uint32_t failWriteOnceAt; /* a write here fails once, leaving it erased */
+static uint32_t failEraseAt;     /* an erase of this page fails */
 
 static bool inFlash(uint32_t addr, uint32_t len)
 {
@@ -56,6 +60,11 @@ static bool simWrite16(uint32_t addr, const void *src)
   {
     return false;
   }
+  if (addr == failWriteOnceAt)
+  {
+    failWriteOnceAt = 0U;
+    return false;
+  }
   written[off / 16U] = 1U;
   memcpy(&mem[off], src, 16U);
   writes++;
@@ -66,10 +75,11 @@ static bool simErase(uint32_t addr)
 {
   uint32_t off = addr - FLASH_BASE_ADDR;
 
-  if (!inFlash(addr, FWU_FLASH_PAGE_SIZE) || (off % FWU_FLASH_PAGE_SIZE) != 0U)
+  if (!inFlash(addr, FWU_FLASH_PAGE_SIZE) || (off % FWU_FLASH_PAGE_SIZE) != 0U || addr == failEraseAt)
   {
     return false;
   }
+  erases++;
   memset(&mem[off], 0xFF, FWU_FLASH_PAGE_SIZE);
   memset(&written[off / 16U], 0, FWU_FLASH_PAGE_SIZE / 16U);
   return true;
@@ -111,10 +121,22 @@ static fwu_slot_t platRunningSlot(void)
 }
 
 static int compactRequests;
+static uint32_t keptRecord; /* the last record handed to the boot stage */
+static int restarts;        /* restarts asked for, so the boot stage compacts */
 
 static void platRecordWriteFailed(void)
 {
   compactRequests++;
+}
+
+static void platKeepRecord(uint32_t pendingRecord)
+{
+  keptRecord = pendingRecord;
+}
+
+static void platRestartForRecords(void)
+{
+  restarts++;
 }
 
 static const fwu_session_platform_t platform = {
@@ -125,6 +147,8 @@ static const fwu_session_platform_t platform = {
   platReset,
   platRunningSlot,
   platRecordWriteFailed,
+  platKeepRecord,
+  platRestartForRecords,
 };
 
 /* ---- images ----------------------------------------------------------------- */
@@ -199,7 +223,29 @@ static void freshUnit(void)
   batteryMv = 4000U;
   resets = 0;
   compactRequests = 0;
+  keptRecord = 0U;
+  restarts = 0;
+  failWriteOnceAt = 0U;
+  failEraseAt = 0U;
   ShimFwu_sessionInit(&platform);
+}
+
+/* The next record entry reads as erased but will not program (a torn write) */
+static void jamNextEntry(void)
+{
+  fwu_store_t store;
+  fwu_state_t st;
+
+  ShimFwu_scan(&flashOps, &store, &st);
+  written[(store.page + (uint32_t) store.nextEntry * 16U - FLASH_BASE_ADDR) / 16U] = 1U;
+}
+
+/* Status byte n */
+static uint8_t statusByte(uint32_t n)
+{
+  uint8_t st[FWU_STATUS_REPLY_LEN];
+  ShimFwu_sessionStatus(st);
+  return st[n];
 }
 
 static void
@@ -790,6 +836,236 @@ static void test_bad_image(void)
   expectU("no reset below the floor", resets, 0);
 }
 
+/* A record that will not write: Start refuses before it erases anything, until
+ * a reset; the firmware restarts once nothing runs, so the boot stage can
+ * compact (F3, N2) */
+static void test_records_latch(void)
+{
+  testCase("test_records_latch");
+  freshUnit();
+  jamNextEntry();
+  expectU("Start: the record will not write", startNew(FWU_LINK_USB), FWU_FLASH_ERROR);
+  uint32_t before = erases;
+  for (int i = 0; i < 5; i++)
+  {
+    expectU("Start again: refused", startNew(FWU_LINK_USB), FWU_FLASH_ERROR);
+  }
+  expectU("and nothing more erased", erases, before);
+  sensing = true;
+  ShimFwu_sessionTick1s();
+  expectU("no restart while sensing", restarts, 0);
+  sensing = false;
+  ShimFwu_sessionTick1s();
+  expectTrue("a restart once nothing runs", restarts >= 1);
+  expectTrue("and the compaction asked for", compactRequests >= 1);
+}
+
+/* A RESULT or CONFIRM that will not write is handed to the boot stage (F11,
+ * F12) */
+static void test_records_handed_over(void)
+{
+  testCase("test_records_handed_over");
+  freshUnit();
+  expectU("Start", startNew(FWU_LINK_USB), FWU_OK);
+  jamNextEntry();
+  expectU("Abort", ShimFwu_sessionAbort(FWU_LINK_USB), FWU_OK);
+  expectU("the RESULT is handed over", keptRecord, FWU_PENDING_RESULT | FWU_RESULT_INCOMPLETE);
+
+  freshUnit();
+  expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  bootStageTrial();
+  ShimFwu_sessionInit(&platform);
+  jamNextEntry();
+  ShimFwu_sessionHealthy();
+  expectU("the CONFIRM is handed over", keptRecord, FWU_PENDING_CONFIRM | (crcNew & 0xFFFFU));
+  ShimFwu_sessionTick1s();
+  expectTrue("and the firmware restarts for it", restarts >= 1);
+}
+
+/* Records the running image disagrees with: 11, and a compaction (F13, and
+ * the running slot not confirmed) */
+static void test_records_disagree(void)
+{
+  fwu_store_t store;
+  fwu_state_t st;
+
+  testCase("test_records_disagree");
+  freshUnit();
+  expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  bootStageTrial(); /* B on trial... */
+  here = FWU_SLOT_A; /* ...but the confirmed A runs: its start was not recorded */
+  ShimFwu_sessionInit(&platform);
+  expectU("not 7: the trial is not the image running", startNew(FWU_LINK_USB), FWU_FLASH_ERROR);
+  expectU("a compaction asked for", compactRequests, 1);
+
+  freshUnit();
+  ShimFwu_scan(&flashOps, &store, &st);
+  putImage(FWU_SLOT_B_ADDR, imgNew);
+  ShimFwu_append(&flashOps, &store, FWU_REC_ADOPT, FWU_SLOT_B, FWU_ROUTE_DOCK, crcNew, IMG_LEN);
+  ShimFwu_sessionInit(&platform); /* A runs, the records say B is confirmed */
+  expectU("the running slot is not the confirmed one", startNew(FWU_LINK_USB), FWU_FLASH_ERROR);
+  expectU("a compaction asked for", compactRequests, 1);
+}
+
+static void test_records_full(void)
+{
+  fwu_store_t store;
+  fwu_state_t st;
+
+  testCase("test_records_full");
+  freshUnit();
+  ShimFwu_scan(&flashOps, &store, &st);
+  while (store.nextEntry <= FWU_ENTRIES_PER_PAGE - 8U)
+  {
+    ShimFwu_append(&flashOps, &store, FWU_REC_RESULT, FWU_SLOT_NONE,
+        FWU_RESULT_NONE, 0U, 0U);
+  }
+  ShimFwu_sessionInit(&platform);
+  expectU("no room for a whole update", startNew(FWU_LINK_USB), FWU_RECORDS_FULL);
+}
+
+/* Start or Abort after End: 1, and nothing changes (F16) */
+static void test_after_end(void)
+{
+  fwu_state_t rec;
+
+  testCase("test_after_end");
+  freshUnit();
+  expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  expectU("Start after End", startNew(FWU_LINK_USB), FWU_BUSY);
+  expectU("Abort after End", ShimFwu_sessionAbort(FWU_LINK_USB), FWU_BUSY);
+  expectU("End again", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_OK);
+  readState(&rec);
+  expectTrue("still installed", rec.installPending && rec.installSlot == FWU_SLOT_B);
+  expectTrue("the image not erased", bootInputs().image[1].valid);
+}
+
+/* The reset after End waits for a charge if the battery has run down (F17) */
+static void test_reset_waits_for_charge(void)
+{
+  testCase("test_reset_waits_for_charge");
+  freshUnit();
+  externalPower = true;
+  batteryMv = 3500U;
+  expectU("update on USB power", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  externalPower = false; /* unplugged before the reset */
+  for (int i = 0; i < 10; i++)
+  {
+    ShimFwu_sessionTick1s();
+  }
+  expectU("no reset on a low battery", resets, 0);
+  batteryMv = 4000U;
+  ShimFwu_sessionTick1s();
+  expectU("reset once charged", resets, 1);
+}
+
+/* While sensing no command can arrive over USB: the session waits (F15), and
+ * a session with no command at all records its end (N4) */
+static void test_timeouts(void)
+{
+  uint8_t st[FWU_STATUS_REPLY_LEN];
+  fwu_state_t rec;
+
+  testCase("test_timeouts");
+  freshUnit();
+  expectU("Start", startNew(FWU_LINK_USB), FWU_OK);
+  sensing = true;
+  for (uint32_t i = 0U; i < 3U * FWU_SESSION_TIMEOUT_S; i++)
+  {
+    ShimFwu_sessionTick1s();
+  }
+  sensing = false;
+  ShimFwu_sessionStatus(st);
+  expectU("still receiving after a long stream", st[0], FWU_SESSION_RECEIVING);
+  readState(&rec);
+  expectU("no result yet", rec.lastResult, FWU_RESULT_NONE);
+  for (uint32_t i = 0U; i < FWU_SESSION_TIMEOUT_S; i++)
+  {
+    ShimFwu_sessionTick1s();
+  }
+  ShimFwu_sessionStatus(st);
+  expectU("ended 60 s after the stream", st[0], FWU_SESSION_IDLE);
+  readState(&rec);
+  expectU("the end is recorded", rec.lastResult, FWU_RESULT_INCOMPLETE);
+}
+
+/* A write error on the block that completes the header: the header is checked
+ * at the next block, so a wrong image never reaches End (F5) */
+static void test_header_after_write_error(void)
+{
+  uint8_t st[FWU_STATUS_REPLY_LEN];
+  fwu_state_t rec;
+  const uint32_t headerEnd = FWU_IMAGE_HEADER_OFFSET + sizeof(fwu_image_header_t);
+  uint32_t blockAt = ((headerEnd - 1U) / 112U) * 112U;
+
+  testCase("test_header_after_write_error");
+  freshUnit();
+  expectU("Start with a CRC the header does not hold",
+      startWith(FWU_LINK_USB, crcNew ^ 1U), FWU_OK);
+  for (uint32_t off = 0U; off < blockAt; off += 112U)
+  {
+    sendBlock(FWU_LINK_USB, imgNew, off, 112U);
+  }
+  failWriteOnceAt = FWU_SLOT_B_ADDR + headerEnd; /* the quad after the header */
+  expectU("the write fails past the header",
+      sendBlock(FWU_LINK_USB, imgNew, blockAt, 112U), FWU_FLASH_ERROR);
+  ShimFwu_sessionStatus(st);
+  uint32_t next;
+  memcpy(&next, &st[2], 4U);
+  expectU("resume at the failed quad", next, headerEnd);
+  expectU("the next block checks the header",
+      sendBlock(FWU_LINK_USB, imgNew, next, 112U), FWU_BAD_IMAGE);
+  readState(&rec);
+  expectU("refused and rejected", rec.slot[1].status, FWU_SLOT_REJECTED);
+}
+
+/* Start's erase fails: no DL_START, so the slot's old image is never renamed
+ * while still valid (the round-2 order, N4) */
+static void test_start_erase_fails(void)
+{
+  fwu_state_t rec;
+
+  testCase("test_start_erase_fails");
+  freshUnit();
+  failEraseAt = FWU_SLOT_B_ADDR;
+  expectU("Start: the erase fails", startNew(FWU_LINK_USB), FWU_FLASH_ERROR);
+  readState(&rec);
+  expectU("no download recorded", rec.slot[1].status, FWU_SLOT_EMPTY);
+}
+
+/* End checks the header again, and the battery (N4) */
+static void test_end_checks(void)
+{
+  testCase("test_end_checks");
+  freshUnit();
+  expectU("Start", startNew(FWU_LINK_USB), FWU_OK);
+  expectU("blocks", sendBlocks(FWU_LINK_USB, imgNew), FWU_OK);
+  uint32_t linkB = FWU_SLOT_A_ADDR; /* the header changed in flash after Data */
+  memcpy(&mem[FWU_SLOT_B_ADDR - FLASH_BASE_ADDR + FWU_IMAGE_HEADER_OFFSET + 20U],
+      &linkB, 4U);
+  expectU("End checks the header again", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_REFUSED_WRONG_SLOT);
+
+  freshUnit();
+  expectU("Start", startNew(FWU_LINK_USB), FWU_OK);
+  expectU("blocks", sendBlocks(FWU_LINK_USB, imgNew), FWU_OK);
+  batteryMv = 3500U;
+  expectU("End on a low battery", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_REFUSED_BATTERY);
+  batteryMv = 4000U;
+  expectU("End once charged", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_OK);
+}
+
+/* The major version counts (N4) */
+static void test_major_version(void)
+{
+  uint8_t a[FWU_START_ARGS_LEN];
+
+  testCase("test_major_version");
+  freshUnit();
+  startArgs(a, IMG_LEN, 2U, 0U, 0U, crcNew, 0U);
+  expectU("2.0.0 is newer than 1.1.30", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_OK);
+  expectU("status says so", statusByte(1), FWU_OK);
+}
+
 int main(void)
 {
   mem = malloc(FLASH_BYTES);
@@ -811,6 +1087,17 @@ int main(void)
   test_start_then_reset();
   test_end_polled_while_logging();
   test_record_write_failure();
+  test_records_latch();
+  test_records_handed_over();
+  test_records_disagree();
+  test_records_full();
+  test_after_end();
+  test_reset_waits_for_charge();
+  test_timeouts();
+  test_header_after_write_error();
+  test_start_erase_fails();
+  test_end_checks();
+  test_major_version();
   return hostTestReport("fwu_session");
 }
 

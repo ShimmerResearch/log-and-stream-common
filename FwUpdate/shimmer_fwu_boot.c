@@ -22,12 +22,18 @@
  *
  * A confirmed image that has started FWU_BOOT_LOOP_LIMIT times in a row without
  * reaching the healthy point goes to ST's bootloader, but only with external
- * power: on battery it keeps starting, because it may still partly work.
+ * power: on battery it keeps starting, because it may still partly work. A new
+ * image from outside (step 4) is not held to the count its predecessor left:
+ * it is adopted and started, and the boot stage zeroes the count for it.
  */
 
 #include "shimmer_fwu_boot.h"
 
 #if defined(SHIMMER3R) || defined(SHIMMER_HOST_TEST)
+
+#include <string.h>
+
+#include "shimmer_fwu_handoff.h"
 
 static fwu_boot_decision_t make(fwu_boot_action_t action, fwu_slot_t slot, uint8_t count)
 {
@@ -146,18 +152,21 @@ fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inpu
     return make(FWU_BOOT_FAIL_TRIAL, slot, 0U);
   }
 
-  /* 4 */
+  /* 4: a new image starts with a clean count. The failed starts so far were
+   * the previous firmware's (a crash loop that the outside flash is meant to
+   * end), so the loop limit is not applied here, and the boot stage clears the
+   * count before it starts the new image. */
   if (holdsUnnamed(state, in, FWU_SLOT_A))
   {
     if (holdsUnnamed(state, in, FWU_SLOT_B))
     {
       return make(FWU_BOOT_KEEP_AS_FALLBACK, FWU_SLOT_B, 0U);
     }
-    return startOrLeaveCount(in, FWU_BOOT_ADOPT_AND_START, FWU_SLOT_A, 1U);
+    return make(FWU_BOOT_ADOPT_AND_START, FWU_SLOT_A, 1U);
   }
   if (holdsUnnamed(state, in, FWU_SLOT_B))
   {
-    return startOrLeaveCount(in, FWU_BOOT_ADOPT_AND_START, FWU_SLOT_B, 1U);
+    return make(FWU_BOOT_ADOPT_AND_START, FWU_SLOT_B, 1U);
   }
 
   /* 5 */
@@ -185,6 +194,223 @@ fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inpu
     return make(FWU_BOOT_ENTER_ST_BOOTLOADER, FWU_SLOT_NONE, 0U);
   }
   return make(FWU_BOOT_WAIT_FOR_POWER, FWU_SLOT_NONE, 0U);
+}
+
+/* ---- the boot stage's loop ------------------------------------------------- */
+
+#define MAX_STEPS_PER_RESET 10U
+
+static bool record(const fwu_flash_ops_t *ops,
+    fwu_store_t *store,
+    fwu_rec_type_t type,
+    fwu_slot_t slot,
+    uint8_t count,
+    uint32_t crc,
+    uint32_t len)
+{
+  return ShimFwu_append(ops, store, type, slot, count, crc, len);
+}
+
+/* Writes the record the firmware could not (shimmer_fwu_handoff.h). Returns
+ * false only if the write itself failed; a record that no longer applies is
+ * dropped. */
+static bool writePendingRecord(const fwu_flash_ops_t *ops,
+    fwu_store_t *store,
+    const fwu_state_t *state,
+    const fwu_boot_run_t *run)
+{
+  uint32_t pending = run->pendingRecord;
+  uint32_t tag = pending & FWU_PENDING_TAG_MASK;
+
+  if (tag == FWU_PENDING_CONFIRM && state->trialActive)
+  {
+    fwu_slot_t slot = (fwu_slot_t) state->trialSlot;
+    const fwu_slot_state_t *t = ShimFwu_slotState(state, slot);
+    const fwu_slot_image_t *img = &run->image[(slot == FWU_SLOT_B) ? 1 : 0];
+
+    /* the trial image the firmware confirmed, still in its slot */
+    if (t != NULL && img->valid && img->crc == t->crc
+        && (t->crc & 0xFFFFU) == (pending & 0xFFFFU))
+    {
+      return record(ops, store, FWU_REC_CONFIRM, slot, 0U, t->crc, t->length);
+    }
+  }
+  else if (tag == FWU_PENDING_RESULT)
+  {
+    return record(ops, store, FWU_REC_RESULT, FWU_SLOT_NONE,
+        (uint8_t) (pending & 0xFFU), 0U, 0U);
+  }
+  return true;
+}
+
+fwu_boot_decision_t ShimFwu_bootRun(const fwu_flash_ops_t *ops,
+    fwu_store_t *store,
+    fwu_state_t *state,
+    fwu_boot_run_t *run)
+{
+  bool trialBlocked = false;
+  bool recordsBlocked = false;
+  bool compacted = false;
+  bool compactRequested = run->compactRequested;
+  bool pendingLeft = run->pendingRecord != 0U;
+
+  run->compactRequestServed = false;
+  run->pendingRecordServed = false;
+  run->zeroFailedStarts = false;
+
+  for (uint32_t step = 0U; step < MAX_STEPS_PER_RESET; step++)
+  {
+    fwu_boot_inputs_t in;
+
+    ShimFwu_scan(ops, store, state);
+    if (compactRequested)
+    {
+      /* once per reset: a failure shows up as a record that will not write.
+       * With no valid page there is nothing to compact. Not in a start loop
+       * (the firmware has failed to get healthy twice): if the other page is
+       * bad, every try erases it. The request stays until it is served, so a
+       * compaction cut short is tried again. */
+      compactRequested = false;
+      if (store->page == 0U)
+      {
+        run->compactRequestServed = true;
+      }
+      else if (run->failedStarts < 2U)
+      {
+        compacted = true;
+        run->compactRequestServed = ShimFwu_compact(ops, store, state);
+      }
+    }
+    /* a nearly full page, with the same start-loop limit */
+    else if (store->page != 0U && store->nextEntry > FWU_ENTRIES_PER_PAGE - FWU_COMPACT_BELOW_FREE
+        && run->failedStarts < 2U)
+    {
+      (void) ShimFwu_compact(ops, store, state);
+    }
+
+    /* a CONFIRM or RESULT the firmware could not write: written here, then
+     * the records are read again. A failure is handled like any record. */
+    if (pendingLeft && !recordsBlocked)
+    {
+      if (writePendingRecord(ops, store, state, run))
+      {
+        pendingLeft = false;
+        run->pendingRecordServed = true;
+        continue;
+      }
+      if (!compacted)
+      {
+        compacted = true;
+        ShimFwu_scan(ops, store, state);
+        recordsBlocked = !ShimFwu_compact(ops, store, state);
+      }
+      else
+      {
+        recordsBlocked = true;
+      }
+      continue;
+    }
+
+    memset(&in, 0, sizeof(in));
+    in.stBootloaderRequested = run->stBootloaderRequested;
+    in.externalPower = run->externalPower();
+    in.image[0] = run->image[0];
+    in.image[1] = run->image[1];
+    in.failedStarts = run->failedStarts;
+    in.trialBlocked = trialBlocked;
+    in.recordsBlocked = recordsBlocked;
+
+    fwu_boot_decision_t d = ShimFwu_decide(state, &in);
+    bool recordFailed = false;
+    const fwu_slot_state_t *s = ShimFwu_slotState(state, d.slot);
+    const fwu_slot_image_t *img = &run->image[(d.slot == FWU_SLOT_B) ? 1 : 0];
+
+    switch (d.action)
+    {
+      case FWU_BOOT_ENTER_ST_BOOTLOADER:
+      case FWU_BOOT_WAIT_FOR_POWER:
+        return d;
+
+      case FWU_BOOT_BEGIN_TRIAL:
+        recordFailed = !record(ops, store, FWU_REC_TRIAL, d.slot,
+            state->pendingRoute, s->crc, s->length);
+        break;
+
+      case FWU_BOOT_REFUSE_INSTALL:
+        recordFailed = !record(ops, store, FWU_REC_REJECT, d.slot, 0U, s->crc, s->length)
+            || !record(ops, store, FWU_REC_RESULT, FWU_SLOT_NONE,
+                FWU_RESULT_INCOMPLETE, 0U, 0U);
+        break;
+
+      case FWU_BOOT_FAIL_TRIAL:
+        recordFailed = !record(ops, store, FWU_REC_TRIAL_FAILED, d.slot, 0U, s->crc, 0U);
+        break;
+
+      case FWU_BOOT_KEEP_AS_FALLBACK:
+        recordFailed = !record(ops, store, FWU_REC_KNOWN, d.slot, 0U, img->crc, img->length);
+        break;
+
+      case FWU_BOOT_START_TRIAL:
+        /* a trial whose start is not on record could never be rolled back:
+         * if the record will not write, the confirmed firmware runs instead */
+        if (!record(ops, store, FWU_REC_ATTEMPT, d.slot, d.count, s->crc, 0U))
+        {
+          if (compacted)
+          {
+            trialBlocked = true;
+          }
+          recordFailed = true;
+          break;
+        }
+        run->zeroFailedStarts = true; /* the trial has its own count, in the records */
+        return d;
+
+      case FWU_BOOT_ADOPT_AND_START:
+        /* a new image from outside carries its route; the fallback none. If
+         * the record will not write, compact and try again like any other
+         * record; if it still will not write after a compaction, the image
+         * is started anyway, and adopted again at the next reset. A new
+         * image starts with its own count of failed starts. */
+        if (!record(ops, store, FWU_REC_ADOPT, d.slot,
+                (d.count != 0U) ? run->outsideRoute : 0U, img->crc, img->length)
+            && !compacted)
+        {
+          recordFailed = true;
+          break;
+        }
+        run->zeroFailedStarts = (d.count != 0U);
+        return d;
+
+      case FWU_BOOT_START:
+      default:
+        return d;
+    }
+
+    /* a record that will not write (a flash error, or an entry a power cut
+     * left unwritable): compact once onto the other page and try again; if
+     * that fails too, write nothing more at this reset and start the best
+     * valid image (ShimFwu_decide with recordsBlocked) */
+    if (recordFailed)
+    {
+      if (!compacted)
+      {
+        compacted = true;
+        ShimFwu_scan(ops, store, state);
+        if (!ShimFwu_compact(ops, store, state))
+        {
+          recordsBlocked = true;
+        }
+      }
+      else
+      {
+        recordsBlocked = true;
+      }
+    }
+  }
+
+  /* the steps did not settle: should not happen */
+  return make(run->externalPower() ? FWU_BOOT_ENTER_ST_BOOTLOADER : FWU_BOOT_WAIT_FOR_POWER,
+      FWU_SLOT_NONE, 0U);
 }
 
 #endif /* SHIMMER3R || SHIMMER_HOST_TEST */

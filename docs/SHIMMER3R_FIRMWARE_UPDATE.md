@@ -138,12 +138,12 @@ current. An entry is written once between erases.
 | `INSTALL` | `0x02` | firmware | The image in the slot is complete and checked, and the battery is good enough: start it on trial at the next reset. Count = the route it came by: 1 USB, 2 Bluetooth |
 | `TRIAL` | `0x03` | boot stage | The slot's image is on trial. Count = its route, copied from `INSTALL` |
 | `ATTEMPT` | `0x04` | boot stage | One start of the trial image. Count = starts so far |
-| `CONFIRM` | `0x05` | firmware | The trial image reached the healthy point. It becomes the confirmed firmware, and the slot it replaced keeps the previous firmware as the fallback. **Sets the last update to succeeded**, by the trial's route |
+| `CONFIRM` | `0x05` | firmware, or the boot stage for it | The trial image reached the healthy point. It becomes the confirmed firmware, and the slot it replaced keeps the previous firmware as the fallback. **Sets the last update to succeeded**, by the trial's route |
 | `TRIAL_FAILED` | `0x06` | boot stage | The trial image used up its starts. The confirmed firmware starts again. **Sets the last update to failed and rolled back**; the route of the last successful update stays |
 | `ADOPT` | `0x07` | boot stage | The slot's image becomes the confirmed firmware: an image no record names (programmed from outside: ST's DFU, the dock, a debug probe), or the fallback when the confirmed firmware is damaged. Count = the route of a new image from outside: 3 ST's bootloader, 4 the dock; such an ADOPT **sets the last update to succeeded**. Count 0 (the fallback, or a compaction) changes neither |
 | `REJECT` | `0x08` | either | The slot's image must never be started: a download that was refused, or an install that could not be tried |
-| `RESULT` | `0x0B` | either | Outcome of the last update. Count: 0 none, 1 succeeded, 2 failed and rolled back, 3 refused or abandoned. Written for an update that was refused or abandoned, and by compaction; a success or a rollback is set by `CONFIRM`, `TRIAL_FAILED` or `ADOPT` themselves |
-| `KNOWN` | `0x0C` | boot stage | A valid image kept in the slot as the fallback: the other half of a full flash |
+| `RESULT` | `0x0B` | either | Outcome of the last update. Count: 0 none, 1 succeeded, 2 failed and rolled back, 3 refused or abandoned. Written for an update that was refused or abandoned, and by compaction; a success or a rollback is set by `CONFIRM`, `TRIAL_FAILED` or `ADOPT` themselves. A `CONFIRM` or `RESULT` the firmware could not write is written for it by the boot stage after its compaction (section 4.4) |
+| `KNOWN` | `0x0C` | boot stage | A valid image kept in the slot as the fallback: the other half of a full flash. If that slot was the confirmed one, nothing is confirmed until the `ADOPT` that follows |
 | `ROUTE` | `0x0D` | boot stage (compaction) | How the last successful update came. Count = the route (below) |
 
 `0x09` and `0x0A` are not used by this layout.
@@ -190,17 +190,19 @@ slot is **named** when the records say that slot holds that CRC.
 
 A write cut short by a power cut either fails the chip's error check on every
 later read, or reads back with a wrong CRC. Either way the entry is skipped and
-the record before it stands. The download record is written before the first
-erase, so a cut at any point leaves either the old firmware confirmed or the new
-one on record; the boot stage never takes a half-made update for an outside
-flash.
+the record before it stands.
 
-Start erases the destination slot's first page (its vectors and header) before
-it writes `DL_START`. Until then the slot's old image is complete and valid,
-and renaming the slot would leave an image no record names, which the boot
+**The order at Start: the erase, then the record.** Start erases the
+destination slot's first page (its vectors and header), and only then writes
+`DL_START`. Until the erase the slot's old image is complete and valid, and
+renaming the slot first would leave an image no record names, which the boot
 stage would adopt and start untried: after a reset before the first block, an
 Abort or a timeout. A cut between the erase and `DL_START` leaves the slot
-empty under its old name: an empty fallback, which the boot stage skips.
+empty under its old name: an empty fallback, which the boot stage skips. So a
+cut at any point leaves either the old firmware confirmed or the new one on
+record, and the boot stage never takes a half-made update for an outside flash.
+A port of this code (the Bluetooth branch, host-core's model) must keep that
+order.
 
 A cut write might also leave an entry that reads back as erased, if only some of
 its error-check cells were programmed; whether the STM32U5 can do this is not
@@ -209,17 +211,30 @@ refused. The boot stage copes with any record that will not write: it compacts
 once onto the other page and tries again, and if that fails too it writes
 nothing more at this reset and starts the best valid image (section 5). The
 firmware's own record writes then fail, so an update is refused (result 11)
-rather than half recorded, and the firmware asks the boot stage to compact at
-the next reset (a word in the hand-off block, section 6), which clears the
-entry.
+rather than half recorded, and:
+
+- until the next reset, Start answers 11 before it erases anything, so a host
+  that retries costs no erases;
+- the firmware asks the boot stage to compact at the next reset (a word in the
+  hand-off block, section 6), and hands over a `CONFIRM` or `RESULT` that would
+  not write, which the boot stage writes after the compaction. A trial that
+  proved healthy is so confirmed without another counted start;
+- once no session is open and nothing is sensing, the firmware restarts itself
+  (a reset keeps the hand-off block, which a switch-off may not), and the boot
+  stage compacts. It does not restart again if a compaction asked for before
+  its start was not done: the boot stage could not, and a restart would only
+  loop.
 
 ### 4.5 Compaction
 
 Only the boot stage compacts: when fewer than 32 entries are left, so the
 firmware always has room for a whole update, and when the firmware asked for it
-after a record would not write. The first is skipped while the firmware is
-failing to get healthy (2 or more failed starts in a row), so a bad page is not
-erased at every start of a start loop. It erases the other page,
+after a record would not write. The request stays until a compaction has
+worked, so one cut short is tried again at the next reset. Both are skipped
+while the firmware is failing to get healthy (2 or more failed starts in a
+row), so a bad page is not erased at every start of a start loop. With neither
+page valid, the records start on page 1, or on page 2 if page 1 will not erase
+or take its header. A compaction erases the other page,
 writes the current state there as records, writes that page's header with the
 next sequence number (this is the commit), and then erases the old page. A
 power cut before the header is written leaves the old page current; a cut
@@ -244,6 +259,9 @@ row the firmware has started without reaching the healthy point. In order:
    uncounted trial could never be rolled back.
 4. **A valid image no record names:** adopt it, slot A first. When both slots
    hold one (a full flash), slot B is kept as the fallback and slot A adopted.
+   A new image starts with a clean count of failed starts: the count so far
+   was the previous firmware's (often the crash loop the flash is meant to
+   end), so the start limit below does not apply to the adoption.
 5. **The confirmed firmware:** start its slot if the image there is valid.
 6. **The fallback:** if the confirmed firmware is damaged, adopt and start the
    fallback.
@@ -267,6 +285,18 @@ healthy point goes to ST's bootloader, but only with external power. On battery
 it keeps starting, because it may still partly work: a bad SD card or a low
 battery looks the same to the boot stage as a bad firmware.
 
+The count covers start-up only. A firmware that fails after its healthy point
+(10 s of its main loop: at its first battery alarm, say, or its first Bluetooth
+connection) has confirmed its trial and cleared the count by then, so neither
+the trial nor the start limit catches it, and the previous image is not used:
+the fallback runs only when the confirmed image is damaged. Such a firmware
+keeps restarting until it is replaced through ST's bootloader or the dock.
+Accepted: catching it would need a health check the boot stage cannot make.
+
+The loop that carries these steps out, writing the records and compacting, is
+`ShimFwu_bootRun()` in the same file, so the host tests run the boot stage's
+own loop, not a model of it.
+
 **ST's bootloader has no way out but a reset.** External power is checked only
 on the way in. A unit that enters it (the start limit while docked, nothing
 valid, `0x09`) and is then undocked or unplugged stays in it, with no LEDs and
@@ -275,20 +305,23 @@ way or its battery runs flat. A watchdog would not help: ST's bootloader feeds
 it. Accepted.
 
 **Started only from a reset.** The boot stage counts on the reset state (the
-4 MHz MSIS clock, its own vectors, nothing else running). If it finds no reset
-flag set (it clears them at every start), or a clock other than MSIS, it was
-jumped to, by ST's bootloader leaving through Go or DFU leave, and it resets
-the chip first. Checked on a unit on 11 December 2026: after a Go, the reset is
-taken and the boot stage then starts from it as from any reset.
+4 MHz MSIS clock, its own vectors, nothing else running). If it was jumped to,
+by ST's bootloader leaving through Go or DFU leave, it resets the chip first.
+It takes a start for a jump when:
 
-The test can miss one case: ST's bootloader entered by a pin reset (the dock,
-with BOOT0 high) and left by Go, if the pin-reset flag is still set and the
-clock is back on MSIS. The boot stage then carries on without the reset, as it
-did before this test, which also starts the firmware (checked on the bench with
-an earlier build). The dock route does not leave by Go: it ends with a reset
-through the pins. `SCB->VTOR` is not tested as well, on purpose: a reset taken
-while the dock still holds BOOT0 high would send the unit back into ST's
-bootloader.
+- no reset flag is set (it clears them at every start), or the clock is not
+  MSIS: it resets;
+- `SCB->VTOR` is not the boot address (`0x08000000`), with the flags still set
+  and MSIS running. That is every unit's first move to a boot-stage release:
+  the old firmware never clears the flags and enters ST's bootloader by a jump
+  on MSIS, and Consensys's DFU ends with a Go. It resets, but not while docked
+  (dock detect high), where the dock may still hold BOOT0 high and a reset
+  would go back into ST's bootloader; it then carries on as from a reset,
+  which also starts the firmware. It resets for this only once: a word kept in
+  SRAM across the reset stops a loop if a real reset ever left VTOR elsewhere.
+
+Checked on a unit on 11 December 2026 for the first case: after a Go, the
+reset is taken and the boot stage then starts from it as from any reset.
 
 ## 6. The boot stage and the images
 
@@ -298,40 +331,51 @@ it: CubeIDE's generated makefile includes `LogAndStream_Shimmer3R/makefile.targe
 which compiles `BootStage/` and this library's `FwUpdate/` files into
 `BootStage/BootStage_Shimmer3R.elf` and `.hex` in the configuration's output
 folder. It uses no HAL, runs on the reset clock with interrupts masked, and is
-about 4.3 KB.
+about 5.5 KB.
 
 At a reset it reads the reset cause (and clears the flags), checks each slot's
 header, link address, stack pointer, reset vector and CRC (with the CRC
-peripheral, after checking it against the software CRC), reads the records, and
-acts on `ShimFwu_decide()` (section 5). It writes the update records and nothing
-else. Before it starts a slot it starts the watchdog with a long first timeout,
+peripheral, after checking it against the software CRC), and runs
+`ShimFwu_bootRun()` (section 5). It writes the update records and nothing
+else.
+
+Every read of a slot or of the records is flagged. While one runs, a flash
+error-check failure (a word torn by a power cut) fails that read instead of
+resetting the chip: any NMI then is taken as the read's error, even a second
+one for the same error with the flag already cleared, and a bus error on the
+read (which arrives as a HardFault, interrupts being masked) is noted and the
+read stepped past. The error flags are cleared before each flagged read and
+after an error. The firmware's own flagged reads (the records, the other
+slot's image and infomem) are handled the same way (section 7.5). Before it starts a slot it starts the watchdog with a long first timeout,
 about 65 s, which covers the firmware's start-up; the firmware feeds it during
 its long start-up steps and sets its own 10 s timeout once it is up.
 
 It shares a few words with the firmware in the RTC backup registers 24-31
-(`FwUpdate/shimmer_fwu_handoff.h`), which keep their contents across every
-reset while the battery is connected: the reset cause, a request for ST's
-bootloader, the count of starts in a row that never got healthy, a marker
-that the boot stage entered ST's bootloader, and a request to compact the
-records. None of them lasts long:
+(`FwUpdate/shimmer_fwu_handoff.h`). They keep their contents across a reset
+the chip makes itself (the firmware's or the boot stage's reset, the watchdog,
+a pin reset) while the backup domain stays powered. A switch-off may clear
+them: VBAT is taken to be the regulator rail, not a separate backup supply,
+so nothing here must survive one. The words: the reset cause, a request for
+ST's bootloader, the count of starts in a row that never got healthy, a marker
+that the boot stage entered ST's bootloader, a request to compact the records,
+and a record handed over. None of them lasts long:
 
 | Word | Written | Cleared or replaced |
 |---|---|---|
-| Request for ST's bootloader | by the firmware on `0x09`, just before it resets | by the boot stage as soon as it reads it |
+| Request for ST's bootloader | by the firmware on `0x09`, or for the 3 s button hold, just before it resets (with external power only). The boot stage also reads the button itself | by the boot stage as soon as it reads it |
 | Reset cause | by the boot stage at every start | at the next start |
-| Starts that never got healthy | +1 by the boot stage at every start (a trial start resets it first, so it counts as 1) | set to 0 by the firmware after 10 s of its main loop |
+| Starts that never got healthy | +1 by the boot stage at every start. A trial start and a new image from outside reset it first, so they count as 1 | set to 0 by the firmware after 10 s of its main loop, and by the boot stage when it enters ST's bootloader |
 | ST's bootloader entered | by the boot stage, just before it enters ST's bootloader | read and cleared by the boot stage at its next start: a new image found then came through ST's bootloader |
-| Compaction request | by the firmware when a record would not write | read and cleared by the boot stage at its next start, which then compacts the records |
+| Compaction request | by the firmware when a record would not write | by the boot stage once a compaction has worked (or there was nothing to compact) |
+| Record handed over | by the firmware when a `CONFIRM` or `RESULT` would not write | by the boot stage once written, or once it no longer applies |
 
 The update's own state (install, trial, confirm, result) is in the flash
-records, never here. A backup-domain reset clears the registers: the firmware's
-LSE recovery (DEV-866) forces one when the crystal will not start, and a flat
-battery or a tamper event does too. The block then reads as invalid and the
-next start uses defaults: no request, a count of 0. On a unit whose LSE
-recovery runs at every start, the count therefore never reaches its limit, and
-a docked unit with a dead crystal and a firmware that crashes early restarts
-for ever instead of entering ST's bootloader. Accepted: it is a hardware fault,
-and the unit still starts.
+records, never here. A backup-domain reset clears the registers. The
+firmware's two (the LSE recovery, DEV-866, when the crystal is slow or dead,
+and the RTC clock change that forces one after an LSI start) save the block
+first and put it back after, so the count and the requests survive them. A
+switch-off, a flat battery or a tamper event clears it: the block then reads
+as invalid and the next start uses defaults (no request, a count of 0).
 
 The ST's-bootloader marker is set every time the boot stage enters it. If
 nothing is flashed there and the unit is then flashed through the dock, the
@@ -344,25 +388,39 @@ The firmware's own backup registers are 0 and 19
 `STM32U5A5VJTXQ_FLASH.ld` for slot A, and again by `makefile.targets` with
 `STM32U5A5VJTXQ_FLASH_SLOT_B.ld` for slot B, into `SlotB/`. `SystemInit` takes
 the vector table address from the link (`g_pfnVectors`), and so does the image
-header's link address, so the same objects serve both slots.
+header's link address, so the same objects serve both slots. The slot B link
+flags are a copy of the project's; a change to the project's makefile relinks
+slot B, and the image script fails the build if the two builds differ by
+anything but the slot offset (`0x1F8000`) in any word.
 
 `scripts/fwu_make_images.py` (firmware repository) stamps each build's header
 with its length and CRC and writes `LogAndStream_Shimmer3R_combined.hex`: the
 boot stage, the slot A build and the slot B build. It is the one release file.
-The build runs it when Python 3 is present, and the CI workflows always do.
+The build runs it when Python 3 is present (without it, images from an earlier
+build are deleted, so no launch flashes stale code), and the CI workflows
+always do. It refuses a hex with no end-of-file record and an image too short
+for its header. The debug images carry a start-address record with the boot
+stage's reset vector, so a debug session starts in the boot stage. In CI it
+also checks the boot stage against the hash recorded for its
+`BOOT_STAGE_VERSION` (`BootStage/boot_stage_hashes.txt`): units updated over
+USB or Bluetooth keep the boot stage they have, so one version must mean one
+boot stage, and a boot stage that changes needs a new version.
 [Programming](SHIMMER3_BUILD_AND_PROGRAMMING.md) section 5.2 says how it is
 flashed.
 
-Not yet checked on hardware. To confirm against RM0456 and on the bench: the NMI
-on a flash read error, flash writes in the reset voltage range (the boot stage
-moves to range 3 first), and which Stop level keeps the wake-up lines.
+Run on units on the DEV-1667 bench from 10 December 2026. Still to confirm
+against RM0456 or on a unit: how a double flash error is raised (the code
+copes with an NMI, a second NMI and a bus error alike), flash writes in the
+reset voltage range (the boot stage moves to range 3 first and waits for the
+range to be in use), and which Stop level keeps the wake-up lines.
 
 ## 7. Updating over USB
 
 The update runs over the dock protocol on the USB-C port
 ([SHIMMER3_DOCK_PROTOCOL.md](SHIMMER3_DOCK_PROTOCOL.md)), as component
 `UART_COMP_FW_UPDATE` `0x0C`. Over the dock UART the component answers
-`BAD_CMD`, so the dock path is unchanged. The work is in
+`BAD_CMD` (a frame of the wrong length gets `BAD_ARG` from the dock layer
+first, section 7.1), so the dock path is unchanged. The work is in
 [`FwUpdate/shimmer_fwu_session.c`](../FwUpdate/shimmer_fwu_session.c), which
 does not know the link, so Bluetooth (DEV-1178) will call the same code.
 
@@ -381,7 +439,7 @@ end, abort or GET with the wrong number of argument bytes.
 | `0x01` start | SET | image length (4), version major (2), minor (1), patch (1), image CRC-32 (4), flags (1: bit 0 = allow an older version) | Starts a session for this link, into the slot the unit is not running from |
 | `0x02` data | SET | offset (4), then 16 to 112 bytes, a multiple of 16 | Writes the block at the offset the unit expects. A block it already has is compared, not written again. The block that completes the image header (at `+0x400`) is followed by the header checks: slot, length and CRC against start, version |
 | `0x03` end | SET | none | Checks the image (the header checks again, the CRC of the whole image, battery), records the install, and resets about 2 s later |
-| `0x04` abort | SET | none | Ends the session |
+| `0x04` abort | SET | none | Ends the session. After end the install is already recorded: abort, like start, then answers 1 and changes nothing |
 | `0x06` status | GET | none | The status reply |
 
 `0x05` is reserved.
@@ -406,8 +464,9 @@ limit, 7 the running firmware is on trial, 8 bad offset (bytes 2-5 say which),
 9 bad length (start's image length is not a multiple of 16; a block runs past
 the image length; end before the whole image has arrived), 10 a repeated block differs, 11 flash error, 12 no session,
 13 bad image, 14 the records are full (reset first), 15 older than the floor
-(section 7.3), 16 the build for the slot the unit runs from (section 7.3). Result 1 (busy) is not used
-by this layout.
+(section 7.3), 16 the build for the slot the unit runs from (section 7.3), 1
+start or abort after end: nothing changed, the install is recorded and the
+unit restarts about 2 s after end. What a host does on 11 is in section 7.4.
 
 ### 7.3 Rules
 
@@ -423,41 +482,51 @@ by this layout.
   refused with 10, and the session stays open at the same offset: nothing is
   written, and End's CRC check would stop a mixed image anyway.
 - **Battery:** start and end are refused below **40 %** charge, unless the unit
-  is on USB power or docked. The percentage uses the same curve as the Java
+  is on USB power or docked. The reset after end waits for that charge too, or
+  external power: a unit unplugged after end with a run-down battery does not
+  start its trial until it is charged or plugged in. The percentage uses the same curve as the Java
   driver (`ShimmerBattStatusDetails.battPercentageToBattVoltage`): 40 % is
   3.795 V. The limit is `FWU_MIN_BATTERY_PERCENT`, and can be changed at run
   time.
 - **Not while logging or streaming.** Start, data and end are refused while the
   unit logs or streams; the session stays, so the host carries on once it
-  stops. A log started after end delays the reset until it stops.
+  stops. Over USB the only sensing reachable is a Bluetooth stream (a log
+  cannot start with USB in), and a stream turns USB off, so no command can
+  arrive: the session does not time out while the unit streams, and its 60 s
+  start again when the stream stops. A stream started after end delays the
+  reset until it stops.
 - **No older version** unless start sets bit 0. The same version is allowed.
   The version in the image's own header is checked too, not only what start
   said: when the header arrives, and at End.
 - **Never below the floor**, `FWU_MIN_IMAGE_VERSION` in
   `FwUpdate/shimmer_fwu_session.h`: the first release with the boot stage. Bit 0
   does not lift it. Start checks the version it is given, and the header
-  checks the image's own (section 7.1); both answer 15. The floor is `v1.01.028` for now, and is set
-  to the first boot-stage release's version when that release is cut. It is
-  raised if a later boot stage needs something older firmware lacks.
+  checks the image's own (section 7.1); both answer 15. The floor is `v1.01.028` for now (decided
+  1 December 2026), and is set to the first boot-stage release's version when
+  that release is cut. It is raised if a later boot stage needs something
+  older firmware lacks. Until then a start for `v1.01.028` to `v1.01.031`,
+  which have no boot stage, passes the floor and is refused only at its header
+  (13), after start has erased the other slot's first page and with it the
+  fallback.
 - **No update while the running firmware is itself on trial.**
 - A unit that resets during a download starts again from offset 0.
 
 ### 7.4 The host's side
 
-1. Send capability. A unit that answers `BAD_CMD` has no boot stage yet: it
-   needs the release hex through ST's DFU or the dock first (through ST's DFU,
-   DEV-1316 can leave it waiting for a reset: section 9). Byte 10 says the
-   running slot.
+Send one frame and wait for its reply before the next: the CDC port keeps only
+the first frame of a USB transfer (as before this work,
+[SHIMMER3_DOCK_PROTOCOL.md](SHIMMER3_DOCK_PROTOCOL.md)).
+
+1. Over USB-C, send capability. A unit that answers `BAD_CMD` there has no
+   boot stage yet: it needs the release hex through ST's DFU or the dock first
+   (through ST's DFU, DEV-1316 can leave it waiting for a reset: section 9).
+   Over the dock UART every unit answers `BAD_CMD`, so the check means nothing
+   there. Byte 10 says the running slot.
 2. From the release hex, take the build for the other slot: the bytes from
    `0x08200000` (slot B) when slot A runs, or from `0x08008000` (slot A) when
    slot B runs, up to the image length in that build's header (at `+0x400`,
    offset 12). The header's CRC (offset 16) goes in start.
-3. Send start. If it answers 11 (flash error), a record would not write: the
-   unit has asked its boot stage to compact the records at the next reset
-   (section 4.4), and nothing on USB resets it. Ask the user to switch the
-   unit off and on, wait until it answers capability again, and send start
-   again. A second 11 means the record pages need clearing: a flash through
-   the dock (it mass-erases) or through ST's bootloader with a mass erase.
+3. Send start.
 4. Send the blocks, each at the offset the last reply gave. After a dropped
    link, read status and carry on from its offset.
 5. Send end. The unit resets about 2 s later.
@@ -466,16 +535,37 @@ by this layout.
    shortly. Old version and last update "failed": rolled back. No answer by
    about 2.5 minutes: the unit needs ST's bootloader or the dock.
 
+**On 11 (flash error)**, from any command:
+
+- **Data:** the quad-word at that offset may be half written and cannot be
+  written again, so sending it again answers 11 for ever. Send abort, then
+  start again.
+- **End:** the install record would not write. Send abort, then start again.
+- **Start:** a record would not write, the first page would not erase, or the
+  records disagree with the running firmware. The unit asks its boot stage to
+  compact the records, and once no session is open and nothing is sensing it
+  restarts itself to have that done (section 4.4): its port goes, and comes
+  back about 30 to 40 s later. Wait until it answers capability again, then
+  start again. Until that restart, start keeps answering 11, without erasing
+  anything. If start still answers 11 after the restart, the compaction did
+  not help: a flash through the dock (it mass-erases) or through ST's
+  bootloader with a mass erase clears the records. Do not ask the user to
+  switch the unit off for it: that may clear the request.
+
 Consensys does not need to change for this to be safe: its regular reads
 (MAC, version, battery every 3 s over USB) simply see the unit come back.
 
 **ST's bootloader and the dock take any release**, older than the floor
 included: they are the recovery routes, and a unit in trouble may need an old
-release that is known to work. A release from before the boot stage removes it
-(section 9). A host may warn before flashing such a file to a unit that has a
-boot stage, but must not refuse it:
+release that is known to work. The release hex is about 2.4 MB with both
+slots, so a dock flash, which writes all of it at UART speed, takes far longer
+than a single-slot image did (item 14; Consensys, DEV-1436). A release from
+before the boot stage removes it (section 9). A host may warn before flashing
+such a file to a unit that has a boot stage, but must not refuse it:
 
-- The unit has a boot stage if it answers the capability query.
+- The unit has a boot stage if it answers the capability query over USB-C.
+  Over the dock UART every unit answers `BAD_CMD`, so a dock host cannot tell
+  this way.
 - A file is from a release with a boot stage if it holds the image header's
   magic `S3RF` (`0x46523353`, little-endian) at `0x08008400` and at
   `0x08200400`, and the boot stage's marker `BOOT` (`0x544F4F42`) at
@@ -495,8 +585,27 @@ boot stage, but must not refuse it:
   firmware carries on: `0x09` is still acknowledged, and the unit does not
   reboot.
 - When a record will not write, the firmware asks the boot stage to compact the
-  records at the next reset (`compactRequest` in the hand-off block).
-- The NMI handler notes a flash read error instead of hanging.
+  records at the next reset (`compactRequest` in the hand-off block), hands
+  over a `CONFIRM` or `RESULT` that would not write (`pendingRecord`), and
+  restarts itself once no session is open and nothing is sensing (section 4.4).
+- A flash error-check failure in one of its flagged reads (the records, the
+  other slot's image, infomem) fails that read instead of hanging: the NMI
+  handler takes any NMI during such a read as its error, and a bus error on it
+  goes to a handler (from a RAM copy of the vector table, installed first in
+  `Init()`) that notes it and steps past the load. Torn infomem reads as blank,
+  so the configuration falls back to its defaults and the next save rewrites
+  it, instead of a counted reset at every start.
+- The two Bluetooth reboots (reboot on disconnect, and the reboot after a
+  module restart) wait while an update session is open, as they do while
+  sensing, so they never cut a flash write.
+- The SD card's power-up is bracketed as a long operation, so a card that never
+  finishes it stalls the unit, as before the watchdog, instead of resetting it
+  or costing a trial start.
+- The hand-off block is saved and put back across the firmware's two
+  backup-domain resets (DEV-866).
+- `nBOOT0` is left alone at a start whose daughter card ID was not read, rather
+  than flipped and flipped back at the next start (two option-byte resets,
+  which a trial would count as two failed starts; prototypes only).
 - USB starts with or without an SD card (decided 30 November 2026). Before,
   the firmware started USB only when the card initialised, so a unit without a
   working card did not appear on USB at all. Now the CDC port, and with it
@@ -512,20 +621,30 @@ boot stage, but must not refuse it:
 ## 8. Tests
 
 [`Test/host/test_fwu_session.c`](../Test/host/test_fwu_session.c) runs the
-update session against a simulated 4 MB flash: whole updates from slot A to B
-and back, the build for the wrong slot (refused at the block that completes
-its header), resume and repeated blocks, two links,
-every refusal, logging during an update, a corrupt image, and the trial and
-confirm.
+update session against a simulated 4 MB flash: a whole update from slot A to B
+and the next one from B to A, as far as its install; the build for the wrong
+slot (refused at the block that completes its header, and at the next block
+when a write error hits that one); resume and repeated blocks; two links; the
+refusals for sensing, battery (at start and at end), an older version, the
+floor, size, length and a trial; a header changed in flash before end; a
+corrupt image; Start's erase failing; a record that will not write (no further
+erase, the restart, the records handed over); records that disagree with the
+running firmware; full records; start and abort after end; the reset after end
+waiting for a charge; the session timeout, and its wait while streaming; and
+the trial and confirm.
 
 [`Test/host/test_fwu.c`](../Test/host/test_fwu.c) runs the records and the boot
-decision against a simulated flash that can cut the power at any write or
-erase, in both ways a write can tear, and that refuses to write an entry twice
-between erases. It walks a power cut at every record of an update and at every
-step of a compaction, and whole updates through the decision: a good one, one
-that never confirms and is rolled back, an abandoned download, a full flash from
-outside, a trial whose start cannot be recorded, and 120 updates in a row
-through several compactions.
+stage's own loop (`ShimFwu_bootRun()`) against a simulated flash that can cut
+the power at any write or erase, in both ways a write can tear (an entry that
+fails its error check, and one that reads erased but will not program), that
+refuses to write an entry twice between erases, and whose pages can be made to
+refuse an erase. It walks a power cut at every record of an update and at every
+step of a compaction, and whole updates through the loop: a good one, one that
+never confirms and is rolled back, an abandoned download, a full flash from
+outside, a trial whose start cannot be recorded, 120 updates in a row through
+several compactions, a new image after a crash loop, `KNOWN` on the confirmed
+slot, a faulty page 1, a compaction request kept until it works, the records
+handed over, and two valid pages.
 
 ## 9. Decisions and pending items
 
@@ -600,9 +719,10 @@ Pending, to settle while testing:
 
 - **Flash writes in the reset voltage range.** The boot stage moves to range 3
   before its first write; whether range 4 would do is not checked.
-- **How a double flash error is raised.** The boot stage and the firmware both
-  expect an NMI and skip what they read; if it arrives as a fault instead, the
-  boot stage resets on a torn record.
+- **How a double flash error is raised.** Treated as unknown: the boot stage and
+  the firmware cope with an NMI, a second NMI for the same error, and a bus
+  error, alike (section 6). Which of these the U5 raises is still to see on a
+  unit.
 - **A release hex sent whole through ST's DFU rewrites the boot stage.** If the
   cable is pulled while its 32 KB are written, only the dock (BOOT0) recovers
   the unit. The same window existed before the boot stage. A DFU file without

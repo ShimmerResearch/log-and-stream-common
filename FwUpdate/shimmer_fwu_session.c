@@ -4,7 +4,8 @@
  * See shimmer_fwu_session.h.
  *
  * Order of an update, as the records see it:
- * - Start: DL_START into the slot the firmware is not running from;
+ * - Start: the first page of the slot the firmware is not running from erased
+ *   (so the image there stops being valid), then DL_START for that slot;
  * - each Data: pages erased as the blocks reach them, each block written once;
  *   once the image header has arrived, it is checked (slot, length, CRC,
  *   version), so a wrong image is refused about 1 KB in;
@@ -19,6 +20,7 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "shimmer_fwu_handoff.h"
 #include "shimmer_fwu_image.h"
 #include "shimmer_fwu_layout.h"
 
@@ -45,10 +47,23 @@ static struct
   uint32_t quietS;
   uint32_t resetInS;
   bool allowOlder;
+  bool headerChecked; /* the image header has arrived and passed its checks */
+  /* a record would not write: until the next reset, Start answers 11 before it
+   * erases anything, and once nothing is running the firmware restarts so the
+   * boot stage can compact the records */
+  bool recordsFailed;
   uint16_t minBatteryMv;
 } s;
 
 /* ---- helpers --------------------------------------------------------------- */
+
+static void recordsFailed(void)
+{
+  /* an entry a power cut left unwritable stays in the way of every append
+   * until the records are compacted, which only the boot stage does */
+  s.recordsFailed = true;
+  plat->recordWriteFailed();
+}
 
 static bool append(fwu_rec_type_t type, fwu_slot_t slot, uint8_t count, uint32_t crc, uint32_t len)
 {
@@ -56,9 +71,17 @@ static bool append(fwu_rec_type_t type, fwu_slot_t slot, uint8_t count, uint32_t
   ShimFwu_scan(plat->flash, &store, &rec);
   if (!ok)
   {
-    /* an entry a power cut left unwritable stays in the way of every append
-     * until the records are compacted, which only the boot stage does */
-    plat->recordWriteFailed();
+    recordsFailed();
+    /* the two records nothing else would bring back: the boot stage writes
+     * them after its compaction */
+    if (type == FWU_REC_RESULT)
+    {
+      plat->keepRecord(FWU_PENDING_RESULT | count);
+    }
+    else if (type == FWU_REC_CONFIRM)
+    {
+      plat->keepRecord(FWU_PENDING_CONFIRM | (crc & 0xFFFFU));
+    }
   }
   return ok;
 }
@@ -227,16 +250,27 @@ fwu_result_code_t ShimFwu_sessionStart(fwu_link_t link, const uint8_t *args)
   }
   if (s.state == FWU_SESSION_VERIFIED)
   {
-    return done(FWU_OK); /* already recorded; the reset is coming */
+    return done(FWU_BUSY); /* nothing changes: the install is recorded, the reset is coming */
   }
   if (plat->isSensing())
   {
     return done(FWU_REFUSED_SENSING);
   }
+  if (s.recordsFailed)
+  {
+    return done(FWU_FLASH_ERROR); /* before any erase: the records cannot take DL_START */
+  }
   ShimFwu_scan(plat->flash, &store, &rec);
   if (rec.trialActive)
   {
-    return done(FWU_REFUSED_ON_TRIAL);
+    if (rec.trialSlot == here)
+    {
+      return done(FWU_REFUSED_ON_TRIAL);
+    }
+    /* a trial on record while another image runs: the boot stage could not
+     * write the trial's start, so the records need compacting */
+    recordsFailed();
+    return done(FWU_FLASH_ERROR);
   }
   if (length > FWU_IMAGE_MAX_BYTES)
   {
@@ -247,9 +281,15 @@ fwu_result_code_t ShimFwu_sessionStart(fwu_link_t link, const uint8_t *args)
   {
     return done(FWU_BAD_LENGTH);
   }
-  /* the boot stage records the running image as confirmed before it starts it */
-  if (here == FWU_SLOT_NONE || !readRunningHeader(&running) || rec.confirmedSlot != here)
+  if (here == FWU_SLOT_NONE || !readRunningHeader(&running))
   {
+    return done(FWU_FLASH_ERROR);
+  }
+  /* the boot stage records the running image as confirmed before it starts
+   * it, unless that record would not write: the records need compacting */
+  if (rec.confirmedSlot != here)
+  {
+    recordsFailed();
     return done(FWU_FLASH_ERROR);
   }
   if (belowFloor(major, minor, patch))
@@ -281,6 +321,7 @@ fwu_result_code_t ShimFwu_sessionStart(fwu_link_t link, const uint8_t *args)
   s.nextOffset = 0U;
   s.erasedTo = 0U;
   s.quietS = 0U;
+  s.headerChecked = false;
   /* the image in the destination stops being valid before the records rename
    * the slot: a reset between Start and the first block must not leave a
    * complete image that no record names, which the boot stage would adopt
@@ -352,7 +393,6 @@ fwu_result_code_t ShimFwu_sessionData(fwu_link_t link, const uint8_t *args, uint
   }
 
   const uint32_t headerEnd = FWU_IMAGE_HEADER_OFFSET + sizeof(fwu_image_header_t);
-  bool headerDue = s.nextOffset < headerEnd && offset + n >= headerEnd;
 
   for (uint32_t i = 0U; i < n; i += FWU_FLASH_WRITE_SIZE)
   {
@@ -372,8 +412,11 @@ fwu_result_code_t ShimFwu_sessionData(fwu_link_t link, const uint8_t *args, uint
     }
     s.nextOffset = at + FWU_FLASH_WRITE_SIZE;
   }
-  /* the header is in: refuse a wrong image now, not after the whole download */
-  if (headerDue)
+  /* the header is in: refuse a wrong image now, not after the whole download.
+   * Checked at the first block that finds it complete, whichever that is: a
+   * block cut short by a flash error, or a header read that failed, leaves it
+   * for the next one, so no image reaches End unchecked */
+  if (!s.headerChecked && s.nextOffset >= headerEnd)
   {
     fwu_image_header_t hdr;
     fwu_result_code_t verdict;
@@ -387,6 +430,7 @@ fwu_result_code_t ShimFwu_sessionData(fwu_link_t link, const uint8_t *args, uint
     {
       return refuseImage(verdict);
     }
+    s.headerChecked = true;
   }
   return done(FWU_OK);
 }
@@ -452,7 +496,7 @@ fwu_result_code_t ShimFwu_sessionAbort(fwu_link_t link)
   }
   if (s.state == FWU_SESSION_VERIFIED)
   {
-    return done(FWU_OK); /* too late: the trial is recorded */
+    return done(FWU_BUSY); /* too late: the install is recorded, the reset is coming */
   }
   append(FWU_REC_RESULT, FWU_SLOT_NONE, FWU_RESULT_INCOMPLETE, 0U, 0U);
   endSession();
@@ -527,19 +571,39 @@ void ShimFwu_sessionTick1s(void)
     {
       s.resetInS--;
     }
-    /* a log started after End is not cut short: the reset waits for it to
-     * stop, and the boot stage tries the new firmware then */
-    if (s.resetInS == 0U && !plat->isSensing())
+    /* a stream started after End is not cut short: the reset waits for it
+     * to stop, and the boot stage tries the new firmware then. Nor is the
+     * trial started on a battery that has run down meanwhile: the reset
+     * waits for external power or a charge */
+    if (s.resetInS == 0U && !plat->isSensing() && batteryOk())
     {
       plat->reset();
     }
     return;
   }
-  if (s.state == FWU_SESSION_RECEIVING && ++s.quietS >= FWU_SESSION_TIMEOUT_S)
+  if (s.state == FWU_SESSION_RECEIVING)
   {
-    append(FWU_REC_RESULT, FWU_SLOT_NONE, FWU_RESULT_INCOMPLETE, 0U, 0U);
-    endSession();
+    /* sensing turns USB off, so no command can come until it stops: the
+     * session waits for it rather than timing out */
+    if (plat->isSensing())
+    {
+      s.quietS = 0U;
+    }
+    else if (++s.quietS >= FWU_SESSION_TIMEOUT_S)
+    {
+      append(FWU_REC_RESULT, FWU_SLOT_NONE, FWU_RESULT_INCOMPLETE, 0U, 0U);
+      endSession();
+    }
   }
+  if (s.recordsFailed && s.state == FWU_SESSION_IDLE && !plat->isSensing())
+  {
+    plat->restartForRecords();
+  }
+}
+
+bool ShimFwu_sessionActive(void)
+{
+  return s.state != FWU_SESSION_IDLE;
 }
 
 void ShimFwu_sessionHealthy(void)

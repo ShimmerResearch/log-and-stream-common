@@ -60,7 +60,8 @@ typedef enum
 typedef enum
 {
   FWU_OK = 0,
-  FWU_BUSY = 1,            /* not used by this layout */
+  FWU_BUSY = 1, /* Start or Abort after End: nothing changed, the install is
+                 * recorded and the unit restarts about 2 s after End */
   FWU_REFUSED_SENSING = 2, /* logging or streaming */
   FWU_REFUSED_OTHER_LINK = 3,
   FWU_REFUSED_TOO_LARGE = 4,
@@ -96,6 +97,13 @@ typedef struct
   /* a record would not write: ask the boot stage to compact the records at
    * the next reset (the firmware never compacts them itself) */
   void (*recordWriteFailed)(void);
+  /* a CONFIRM or RESULT that would not write: hand it to the boot stage, which
+   * writes it after the compaction (FWU_PENDING_..., shimmer_fwu_handoff.h) */
+  void (*keepRecord)(uint32_t pendingRecord);
+  /* after a record would not write, once no session is open and nothing is
+   * sensing: restart, so the boot stage compacts without a power cycle. The
+   * platform may decline (a compaction already failed at this start). */
+  void (*restartForRecords)(void);
 } fwu_session_platform_t;
 
 void ShimFwu_sessionInit(const fwu_session_platform_t *platform);
@@ -127,8 +135,12 @@ uint16_t ShimFwu_sessionCapability(uint8_t *dst, uint16_t maxBlock);
 #define FWU_BOOT_VERSION_ADDR  0x08000040UL
 #define FWU_BOOT_VERSION_MAGIC 0x544F4F42UL /* "BOOT" */
 
-/* Once a second: the session timeout and the reset after End */
+/* Once a second: the session timeout, the reset after End, and the restart
+ * after a record would not write */
 void ShimFwu_sessionTick1s(void);
+/* A session is open (receiving, or installed with the reset coming): the
+ * firmware must not reset the chip for anything else meanwhile */
+bool ShimFwu_sessionActive(void);
 /* When the firmware reaches its healthy point: confirms a trial of this image */
 void ShimFwu_sessionHealthy(void);
 

@@ -377,8 +377,10 @@ bytes failed their trial or were refused in that slot: they stay rejected and
 the unit goes to ST's bootloader (change the build, or erase the chip;
 [SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) section 4.3). The
 unit is then left with no fallback; flash the combined image to have both
-slots. A combined image of a build the unit already knows starts the slot the
-unit last ran.
+slots. A combined image of a build the unit already knows does not always start
+the slot the unit last ran: the boot stage adopts whichever slot's image the
+records do not name, slot A first. After an update into slot B, flashing the
+same release again adopts slot A, since slot A's build was never named there.
 
 **Program over SWD in one session.** As soon as a valid image is in flash, any
 moment the core runs starts the boot stage, which starts the watchdog (about
@@ -415,9 +417,11 @@ interrupted update no longer boots, so it cannot be sent to DFU.
   - 115200 has been checked on the bench, through a single dock and a Base6
     slot. A 340 KB image takes about 3 minutes. Consensys uses 460800.
   - The STM32U5A5 reports bootloader protocol 3.1 and product ID `0x481`.
-- **Erasing.** A mass erase loses no settings: a Shimmer3R keeps its
-  configuration and calibration in the external EEPROM, and internal flash
-  holds only code.
+- **Erasing.** A mass erase loses the configuration and calibration (infomem,
+  at `0x083F8000` in internal flash bank 2,
+  [SHIMMER3_CONFIGURATION_INFOMEM.md](SHIMMER3_CONFIGURATION_INFOMEM.md)) and
+  the update records. Read infomem out first and write it back after, or erase
+  only the pages being written.
 
 The HIL rig does this in `Test/hil/rig/s3r_uart_bsl.py`, the steps being:
 
