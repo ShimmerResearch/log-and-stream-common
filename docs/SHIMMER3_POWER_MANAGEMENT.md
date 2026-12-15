@@ -39,6 +39,11 @@ document is about consumption.
 >   `main.c`; the watchdog item, `MX_IWDG_Init` in shimmer3r-firmware's
 >   `Core/Src/main.c`. Each was already so at the pins above. Only those claims
 >   were checked at these revisions.
+> - **The SD card's clock (§4.5)** was read from `shimmer3r-firmware`'s
+>   `Core/Src/sdmmc.c` and `.ioc` as changed by
+>   ShimmerResearch/shimmer3r-firmware#355, and from `shimmer3-firmware` @
+>   `ab81b33`, `5xx_HAL/hal_SDCard.c`. The current figures in §4.5 and §7 were
+>   measured in December 2026 (DEV-1404).
 
 > **Scope.** The shared module decides *when* rails go on and off and when the
 > part may sleep; the actual low-power modes are platform code. This document
@@ -215,6 +220,36 @@ more reason the firmware does not use one. In the fingerprint modes the CPU also
 analyses the audio, about 0.9 s of work every 4 s at 48 MHz, and the main loop
 does not idle while it does. The current it costs is not measured yet.
 
+### 4.5 SD card clock
+
+**On a Shimmer3R the card's clock runs only while the bus is busy.** SDMMC1
+has clock power-save on (`ClockPowerSave`, the `PWRSAV` bit of
+`SDMMC_CLKCR`, in `shimmer3r-firmware`'s `Core/Src/sdmmc.c` and `.ioc`), so
+`SDMMC1_CK` stops whenever no command or data is moving. Until DEV-1404 it ran
+continuously while the card was initialised, at 48 MHz once the card had
+switched to High Speed. That was the largest single part of a Shimmer3R's
+current. Measured on one unit, with the battery connector supplied at 3.8 V
+and Bluetooth on but not connected, the mean of two to five runs of 90-120 s
+each:
+
+| State | Clock always running | Clock power-save | Card switched off |
+|---|---|---|---|
+| Undocked, idle | 19.6 mA | 9.9 mA | 9.4 mA |
+| Logging to SD at 512 Hz | 23.5 mA | 14.2 mA | (a log holds the card) |
+
+- **About 0.5 mA of the card's cost is left** with power-save on (9.9 against
+  9.4 mA): the card's own idle current and the SDMMC peripheral. Switching the
+  card off between uses would save only that, and every first access after a
+  switch-off would wait for the card's full bring-up, about half a second.
+- **A Shimmer3 never had this cost.** It drives its card over SPI (USCI_B1,
+  `5xx_HAL/hal_SDCard.c` in `shimmer3-firmware`), and an SPI master drives
+  the clock only while a byte is shifting, so its card is unclocked between
+  accesses. Its card's idle current has not been measured.
+- **A build that loses the setting** costs about 10 mA again with nothing else
+  to show for it. The `.ioc` carries it, so CubeMX regeneration keeps it, and
+  `shimmer3r-firmware`'s `scripts/check_cubemx_guards.sh` fails if
+  `sdmmc.c` loses it.
+
 ## 5. Low-battery protection
 
 Gated on `lowBatteryAutoStop` (byte 218 bit 0), which is **off by default**.
@@ -240,7 +275,8 @@ sample is gathered inside the timer interrupt and no task is queued
 - **Buffer size** (byte 2) sets how many samples accumulate before a Bluetooth
   packet. Raising it reduces radio wake-ups at the cost of latency.
 - **SD writes** happen when a 512-byte buffer fills, so a higher rate or more
-  channels means more frequent writes.
+  channels means more frequent writes. On a Shimmer3R the card's clock runs
+  only for the writes themselves (§4.5).
 
 > **Enabled channel count matters as much as rate.** A part that is enabled is
 > powered and read every sample period, so disabling unused channels reduces
@@ -261,6 +297,20 @@ A caution from experience rather than from the source:
 > ([SHIMMER3_CONFIGURATION_INFOMEM.md](SHIMMER3_CONFIGURATION_INFOMEM.md)
 > §11.1), so a partially erased configuration can pass validation and leave the
 > device in an unexpected state rather than falling back to defaults.
+
+**What a Shimmer3R draws undocked** (DEV-1404, December 2026), with the
+battery connector supplied at 3.8 V, Bluetooth on and not connected, on a unit
+not on SWD since its last power cycle:
+
+- **19.6 mA on v1.01.030**, the release firmware. An earlier 20.0 mA, taken on
+  the same unit left on SWD, was close to this, so it showed little of the
+  debugger inflation above.
+- **9.9 mA with the SD card's clock stopped while idle** (§4.5).
+- **The rest is not broken down yet.** The draw alternates between two levels
+  about 5.5 mA apart: short steps of about 3 ms some 19 times a second, and
+  longer stretches at the upper level. The pattern is the same with the card's
+  clock running, stopped, or the card switched off, so the card is not the
+  cause.
 
 ## Still unverified / not found in code
 
@@ -299,8 +349,10 @@ A caution from experience rather than from the source:
   The sleep-on-exit path used to call
   `Power_SleepUntilInterrupt()`, which is the same three calls, with
   interrupts unmasked.
-- **Current consumption figures.** No numbers appear in the firmware. Nothing
-  in this document quantifies consumption, only what drives it.
+- **Current consumption figures.** No numbers appear in the firmware. The only
+  measured figures here are the Shimmer3R's SD clock (§4.5) and its undocked
+  idle current (§7). Nothing else in this document quantifies consumption,
+  only what drives it.
 - ~~The other `SENSE_PWR_*` domains~~ — resolved (`sense_pwr_flg_t`,
   `hal_Board.h`): `SENSE_PWR_VBATT` bit 0, `SENSE_PWR_SENSING` bit 1,
   `SENSE_PWR_EEPROM` bit 2, `SENSE_PWR_FACTORY_TEST` bit 3. They are
