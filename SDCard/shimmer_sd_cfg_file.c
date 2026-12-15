@@ -428,10 +428,19 @@ uint8_t ShimSdCfgFile_generate(void)
     {
       cfg_file_status = FR_DISK_ERR;
     }
+#if defined(SHIMMER3R)
+    /* A Shimmer3R leaves the card on, as the undock does. Switching it back off
+     * here would leave it unpowered with FatFs and SDMMC1 still holding it as
+     * mounted - the state the bring-up above exists to repair - and the next
+     * user of the card that powers nothing (the calibration file reads and
+     * writes) would stall on it. */
+    (void) sd_power_state;
+#else
     if (!sd_power_state)
     {
       Board_setSdPower(0);
     }
+#endif
   }
   return 1;
 }

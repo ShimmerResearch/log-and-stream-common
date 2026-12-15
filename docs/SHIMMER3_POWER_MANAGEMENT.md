@@ -169,13 +169,21 @@ Powered on demand rather than continuously:
 |---|---|
 | `ShimSdDataFile_fileInit` | On, if it was off |
 | `ShimConfig_loadSensorConfigAndCalib` | On, if it was off, to read configuration |
-| `ShimSdCfgFile_generate` | On if it was off, then back to how it was |
+| `ShimSdCfgFile_generate` | On if it was off. Shimmer3: then back to how it was. Shimmer3R: left on |
 | `ShimSdCfgFile_readSdConfiguration` | On, if it was off, and left on |
+| `ShimBt_updateCalibDumpFile` | On, if it was off, and left on, to write the calibration file after a Bluetooth calibration command |
+| SD file transfer access check (Shimmer3R) | On, if it was off |
 | `LogAndStream_setupUndock` | Off, as a power cycle before the card is handed back to the MCU |
-| SD file transfer release | Off |
+| SD file transfer release (Shimmer3R) | Off, only if the transfer's access check switched it on |
 
-The four "on" rows go through `LogAndStream_sdPowerOnForMcu()`
-(`log_and_stream_externs.h`), which does nothing when the card is already on.
+Every "on" row goes through `LogAndStream_sdPowerOnForMcu()`
+(`log_and_stream_externs.h`). It does nothing when the card is already on, or
+on a Shimmer3R that is docked or on USB-C, where the card is the host's.
+
+**A Shimmer3R keeps the card on while undocked.** `LogAndStream_setupUndock()`
+ends in a full bring-up and nothing switches the card off afterwards, except a
+file transfer that found it off and powered it itself. So on a Shimmer3R the
+"on" rows normally find the card on already.
 
 > **On a Shimmer3R, a card that is off needs the full bring-up, not the rail
 > alone.** The SDMMC peripheral and FatFs keep their state from before the card
@@ -187,9 +195,14 @@ The four "on" rows go through `LogAndStream_sdPowerOnForMcu()`
 >   reset, power cycle, identify, mount. It blocks for a few hundred
 >   milliseconds, so it is for task context only. A Shimmer3 keeps the rail
 >   alone.
-> - **The file-transfer path** does the same bring-up itself, and its release
->   on a Bluetooth disconnect is what leaves the card off while undocked. See
+> - **The file-transfer release** on a Bluetooth disconnect runs in the UART
+>   interrupt, so it switches the card off without unmounting it. It is the one
+>   thing that leaves the card off, and still mounted, while undocked, and it
+>   does so only for a card the transfer powered. See
 >   [SHIMMER3R_SD_FILE_TRANSFER.md](SHIMMER3R_SD_FILE_TRANSFER.md) §2.1.
+> - **`ShimSdCfgFile_generate` leaves the card on** on a Shimmer3R. Switching it
+>   back off would recreate that unpowered, still-mounted card for the next
+>   user, and the calibration file reads power nothing.
 > - **What it looked like:** a device that appeared dead after a second
 >   file-transfer connection, and a logging start after a transfer that left
 >   the unit unanswering for minutes with the SD error set (DEV-1742).

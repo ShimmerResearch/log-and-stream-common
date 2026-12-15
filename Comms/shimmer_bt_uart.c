@@ -1974,6 +1974,11 @@ void ShimBt_updateCalibDumpFile(void)
   {
     if (!shimmerStatus.docked)
     {
+      /* The card may be off here: a Shimmer3R's SD file transfer switches it
+       * off on a BT disconnect if it was the one that switched it on, and it
+       * stays off until something powers it. Writing to it as it is stalls in
+       * the card driver for minutes, with Bluetooth unanswered (DEV-1742). */
+      LogAndStream_sdPowerOnForMcu();
       ShimCalib_ram2File();
     }
     else
