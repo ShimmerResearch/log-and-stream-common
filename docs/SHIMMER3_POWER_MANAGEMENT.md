@@ -214,9 +214,22 @@ the idle current, would mean the undock not taking `SD_HOLD_UNDOCKED`.
 > stuck behind it.
 >
 > - **The power-on** calls `Board_sd2Mcu()` on a Shimmer3R: unmount, peripheral
->   reset, power cycle, identify, mount. It blocks for a few hundred
->   milliseconds, so it is for task context only. A Shimmer3 keeps the rail
->   alone.
+>   reset, power cycle, identify, mount. It blocks for about half a second
+>   (below), so it is for task context only. A Shimmer3 keeps the rail alone.
+> - **What it costs**, measured on two units (DEV-1746): a command that finds
+>   the card off answers about 0.47 s later than one that finds it on. Of that,
+>   292 ms is fixed waits in `Board_sd2Mcu()`: 120 ms before the rail goes off,
+>   120 ms off, `SD_MCU_STABILIZE_MS` (50 ms) after, and a 2 ms peripheral
+>   reset. The card's own identification and the mount take the other 175 ms
+>   or so.
+> - **The waits are not what makes it work for a card that answers.** Cut to
+>   20/20/10 ms, then 0/1/0 ms, every bring-up still succeeded (22 per setting
+>   over the two units), in 0.28 s and 0.23 s. Such a card is reset by its
+>   first command, CMD0, whether or not the rail fell. Only a real power cycle
+>   recovers a card that no longer answers, and the SD specification asks for
+>   the supply below 0.5 V for at least 1 ms for one. Nobody has measured how
+>   long this rail takes to get there, so shortening the off time needs a
+>   scope on the card's supply first.
 > - **The power-off unmounts and de-initialises first**, so nothing is left
 >   unpowered and still mounted. The SD file transfer's release used to switch
 >   the card off from the UART interrupt, where it could not unmount; it now
@@ -312,6 +325,10 @@ A caution from experience rather than from the source:
 > device in an unexpected state rather than falling back to defaults.
 
 ## Still unverified / not found in code
+
+- **How fast the Shimmer3R's SD rail falls** when `Board_sdPowerCycle()`
+  switches it off, and so how long the off time must be for a real power cycle
+  (§4.1). Needs a scope on the card's supply.
 
 - ~~The actual low-power modes used~~ — resolved. **Shimmer3**:
   `__bis_SR_register(LPM3_bits + GIE)` — LPM3, ACLK (32 kHz) running, so the
