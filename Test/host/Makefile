@@ -82,7 +82,9 @@ SD_WRBUF_COUNTS := 1 2 4 32
 # is Shimmer3R-only by nature: the writer's batching, alignment offset, split
 # guard and short-write recovery exist only there. test_events drives the event
 # file through a fake FatFs, whose types the stubs give as Shimmer3R's.
-SINGLE_PLATFORM_SUITES := test_crc test_sd_data_file test_events
+# test_sd_file_transfer is Shimmer3R-only too: the module is a stub elsewhere.
+SINGLE_PLATFORM_SUITES := test_crc test_sd_data_file test_events \
+                          test_sd_file_transfer
 
 # Suites built twice, once per platform. See the note above.
 DUAL_PLATFORM_SUITES := test_rtc test_battery test_boards test_bt_reply \
@@ -132,6 +134,13 @@ SRC_test_audio_level := test_audio_level.c \
 # Libraries a suite links, after its sources: the level's log10f and its
 # reference's double maths
 LIBS_test_audio_level := -lm
+SRC_test_sd_file_transfer := test_sd_file_transfer.c \
+                        $(REPO)/Comms/shimmer_sd_file_transfer.c
+# The module takes the BT reply and transmit declarations from the firmware's
+# aggregate header, which the stub aggregate does not carry, so this suite
+# includes those two real headers ahead of each file.
+DEFS_test_sd_file_transfer := -include $(REPO)/Comms/shimmer_bt_reply.h \
+                        -include $(REPO)/Comms/shimmer_bt_uart.h
 SRC_test_sd_data_file := test_sd_data_file.c \
                         $(REPO)/SDCard/shimmer_sd_data_file.c \
                         $(REPO)/SDCard/shimmer_sd_write_buf.c \
@@ -222,7 +231,7 @@ $(foreach s,$(STANDALONE_SUITES),$(eval $(call STANDALONE_RULE,$(s))))
 
 define SINGLE_RULE
 $(BUILD)/$(1): $$(SRC_$(1)) host_stubs.c | $(BUILD)
-	$$(CC) $$(CFLAGS) -DSHIMMER3R $$(INCLUDES) $$(SRC_$(1)) host_stubs.c -o $$@
+	$$(CC) $$(CFLAGS) -DSHIMMER3R $$(DEFS_$(1)) $$(INCLUDES) $$(SRC_$(1)) host_stubs.c -o $$@
 endef
 $(foreach s,$(SINGLE_PLATFORM_SUITES),$(eval $(call SINGLE_RULE,$(s))))
 

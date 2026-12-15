@@ -78,8 +78,11 @@ static char xferFilPath[SD_FT_MAX_PATH_LEN + 1];
  * path re-arms TASK_SD_FILE_TRANSFER when space frees up */
 static volatile uint8_t waitingForTxSpace;
 
-/* Set once this module has requested SD power so ShimSdFileTransfer_reset()
- * knows to release it again when the device is otherwise idle. volatile because
+/* Set once this module has switched the SD card on, so ShimSdFileTransfer_reset()
+ * knows to switch it off again when the device is otherwise idle. Never set for
+ * a card that was already on: the release puts back the state the transfer
+ * found, as ShimSdCfgFile_generate() does, and does not switch off a card that
+ * the undock left powered and mounted for everything else. volatile because
  * the release CAN run in ISR context - a BT disconnect reaches
  * ShimSdFileTransfer_reset() from the CYW20820 UART DMA RX-complete callback -
  * while the acquire always runs in task context, and the compiler must not
@@ -171,7 +174,8 @@ static void sdFtCloseXferFil(void)
 }
 
 /* Gate every SD access on card ownership and the v1 idle-only policy.
- * Powers the card up on first use (mirrors the sdlog.cfg read/write idiom). */
+ * Powers the card up if it is off, and only then takes the rail, so the release
+ * puts back what the transfer found (as the sdlog.cfg write does). */
 static uint8_t sdFtAccessCheck(void)
 {
   LogAndStream_checkSdInSlot();
@@ -185,86 +189,62 @@ static uint8_t sdFtAccessCheck(void)
   {
     return SD_FT_STATUS_BUSY;
   }
-  if (!sdPowerRequested)
+  /* Only a card that is off is this module's to power, and so to release.
+   *
+   * A Shimmer3R keeps the card powered and mounted from the undock onwards
+   * (LogAndStream_setupUndock() ends in Board_sd2Mcu()), so it is normally on
+   * here, and then this module leaves its power alone. This used to take the
+   * rail whatever it found, so every transfer session ended with the card
+   * switched off on the BT disconnect - with FatFs and SDMMC1 still holding it
+   * as mounted, because the release cannot unmount from the ISR. The next user
+   * that restored only the rail, the log start among them, then stalled in the
+   * card driver for minutes with Bluetooth unanswered (DEV-1742).
+   *
+   * A card that is off - one inserted after the undock, or one this module
+   * released at the end of an earlier session - gets the full bring-up, not the
+   * rail back and a re-mount: LogAndStream_sdPowerOnForMcu() says why. That
+   * blocks for a few hundred ms, so it is for task context only, which the
+   * command path is. The release is not, which is why it stays a bare
+   * Board_setSdPower(0) - see the comment there, and DEV-966 for hoisting it
+   * out of the ISR path entirely. */
+  if (!shimmerStatus.sdPowerOn)
   {
-    /* If our own release powered the card down on the last BT disconnect, it
-     * needs a FULL bring-up - not just the rail back and a re-mount.
-     *
-     * Re-registering the FatFs volume alone is not enough: the SDMMC peripheral
-     * still holds state from before the card lost power (shimmerStatus
-     * .sdPeripheralInit stays 1 and hsd1.State stays READY, since nothing
-     * de-inited them), so HAL_SD_Init on that stale handle is not a reliable
-     * card re-identification. The mount then fails or hangs, which is exactly
-     * the "unresponsive until power-cycled" symptom.
-     *
-     * Board_sd2Mcu() is the sequence this codebase already uses for precisely
-     * this situation - it is the dock->MCU handover path: unmount, HAL_SD_Abort
-     * plus mmc1DeInit(), hardware-reset SDMMC1, power-cycle the card, wait for
-     * it to stabilise, re-identify it with MX_SDMMC1_SD_Init(), re-link the
-     * FatFs driver and mount. It power-cycles the card itself, so there is
-     * nothing to do here but call it.
-     *
-     * Only when the card is actually down: on the first session after boot it
-     * is already powered and mounted, and re-initialising a working card would
-     * cost several hundred ms for nothing.
-     *
-     * Task context only (Board_sd2Mcu blocks for a few hundred ms of
-     * HAL_Delay). The acquire has only this one caller, so that holds; the
-     * release does not, which is why it stays a bare Board_setSdPower(0) -
-     * see the comment there, and DEV-966 for hoisting the release out of the
-     * ISR path entirely.
-     *
-     * LANDMINE, safe only because _VOLUMES == 1: Board_sd2Mcu() calls
-     * MX_FATFS_Init() -> FATFS_LinkDriver(), whose body is guarded by
-     * `if (disk.nbr < _VOLUMES)`. With one volume the guard is already false on
-     * the second call, so the repeat is a no-op and SDPath stays "0:/". Raise
-     * _VOLUMES and it stops being a no-op: disk.nbr increments monotonically
-     * (only FATFS_UnLinkDriver decrements) and SDPath gets *rewritten* to the
-     * new drive number, so ShimSd_mount() would mount as "1:/", "2:/", ...
-     * while relative paths still resolve to drive 0 - and it would exhaust
-     * after _VOLUMES sessions. This used to be reached only on a dock<->MCU
-     * handover; calling it once per BT session makes the frequency matter. */
-    if (!shimmerStatus.sdPowerOn)
-    {
-      Board_sd2Mcu();
+    LogAndStream_sdPowerOnForMcu();
 
-      /* We own the rail from here, whatever the bring-up returned - so the
-       * release on disconnect has to know about it before anything below can
-       * bail out.
-       *
-       * Set after Board_sd2Mcu() and not before, deliberately: with the flag
-       * already up, a disconnect ISR landing mid-bring-up would call
-       * Board_setSdPower(0) and cut power to a card the task loop is still
-       * initialising. */
-      sdPowerRequested = 1;
-
-      /* Board_sd2Mcu() blocks for a few hundred ms, so a disconnect can land
-       * in the middle of it - and that disconnect's ShimSdFileTransfer_reset()
-       * saw the flag still 0 and left the rail alone. If this command now
-       * returns a status instead of scheduling TASK_SD_FILE_TRANSFER, nothing
-       * comes back for the rail and the card stays powered until the next BT
-       * session ends. Release it here, in task context, where doing so is
-       * unambiguously safe. */
-      if (!shimmerStatus.btConnected)
-      {
-        ShimSdFileTransfer_reset();
-        return SD_FT_STATUS_SD_UNAVAILABLE;
-      }
-
-      /* Board_sd2Mcu() returns void, so its success has to be read out of the
-       * status flags MX_SDMMC1_SD_Init() sets: it clears sdBadFile and sets
-       * sdPeripheralInit together on success, and on failure leaves sdBadFile
-       * set while mmc1DeInit() has already cleared sdPeripheralInit. Check
-       * both, matching how the other Board_sd2Mcu() callers gate follow-on work
-       * on sdPeripheralInit (log_and_stream_common.c:385). Reporting an in-band
-       * status beats returning OK and letting the caller walk into an f_opendir
-       * that cannot succeed. */
-      if (shimmerStatus.sdBadFile || !shimmerStatus.sdPeripheralInit)
-      {
-        return SD_FT_STATUS_SD_UNAVAILABLE;
-      }
-    }
+    /* We own the rail from here, whatever the bring-up returned - so the
+     * release on disconnect has to know about it before anything below can
+     * bail out.
+     *
+     * Set after the bring-up and not before, deliberately: with the flag
+     * already up, a disconnect ISR landing mid-bring-up would call
+     * Board_setSdPower(0) and cut power to a card the task loop is still
+     * initialising. */
     sdPowerRequested = 1;
+
+    /* The bring-up blocks for a few hundred ms, so a disconnect can land in the
+     * middle of it - and that disconnect's ShimSdFileTransfer_reset() saw the
+     * flag still 0 and left the rail alone. If this command now returns a
+     * status instead of scheduling TASK_SD_FILE_TRANSFER, nothing comes back
+     * for the rail and the card stays powered until the next BT session ends.
+     * Release it here, in task context, where doing so is unambiguously safe. */
+    if (!shimmerStatus.btConnected)
+    {
+      ShimSdFileTransfer_reset();
+      return SD_FT_STATUS_SD_UNAVAILABLE;
+    }
+
+    /* Board_sd2Mcu() returns void, so its success has to be read out of the
+     * status flags MX_SDMMC1_SD_Init() sets: it clears sdBadFile and sets
+     * sdPeripheralInit together on success, and on failure leaves sdBadFile
+     * set while mmc1DeInit() has already cleared sdPeripheralInit. Check
+     * both, matching how the other Board_sd2Mcu() callers gate follow-on work
+     * on sdPeripheralInit (log_and_stream_common.c:385). Reporting an in-band
+     * status beats returning OK and letting the caller walk into an f_opendir
+     * that cannot succeed. */
+    if (shimmerStatus.sdBadFile || !shimmerStatus.sdPeripheralInit)
+    {
+      return SD_FT_STATUS_SD_UNAVAILABLE;
+    }
   }
   return SD_FT_STATUS_OK;
 }
@@ -437,10 +417,15 @@ void ShimSdFileTransfer_reset(void)
        * stall or deadlock against SysTick. The other caller,
        * ShimSdFileTransfer_run() finding the link already gone, is the task
        * loop and could afford one - but the code here has to hold for the
-       * tighter of the two, so it is written for the ISR. Bringing the card
-       * back up on the next acquire is what makes the stale mount harmless, and
-       * FatFs syncs the volume itself after the read/delete operations this
-       * module performs, so there is no dirty state to flush.
+       * tighter of the two, so it is written for the ISR. The card comes off
+       * here still mounted as far as FatFs and SDMMC1 know, and is wrong for
+       * anything that only restores the rail: whatever powers it next must
+       * use LogAndStream_sdPowerOnForMcu(), the full bring-up. FatFs syncs
+       * the volume itself after the read/delete operations this module
+       * performs, so there is no dirty state to flush.
+       *
+       * Reached only when this module switched the card on (see
+       * sdFtAccessCheck()), so a card the undock left on stays on.
        *
        * Note this function ALREADY calls FatFs from the ISR path, via
        * sdFtCloseXferFil() -> f_close() at the top of this function -

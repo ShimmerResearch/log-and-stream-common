@@ -130,8 +130,25 @@ extern void Board_setSdPower(uint8_t state);
  * milliseconds. Whether it worked is in shimmerStatus.sdBadFile and
  * .sdPeripheralInit afterwards.
  *
+ * On a Shimmer3R it does nothing while the unit is docked or on USB-C. The card
+ * is the dock's or USB's then, those paths bring it back with Board_sd2Mcu()
+ * themselves, and a bring-up here would take it from under the host. Every
+ * caller is undocked today; this keeps a later one from finding out the hard
+ * way.
+ *
  * A Shimmer3 keeps the rail alone, as before. It has no SD file transfer to
- * cut the card's power between Bluetooth connections. */
+ * cut the card's power between Bluetooth connections.
+ *
+ * LANDMINE, safe only because _VOLUMES == 1: Board_sd2Mcu() calls
+ * MX_FATFS_Init() -> FATFS_LinkDriver(), whose body is guarded by
+ * `if (disk.nbr < _VOLUMES)`. With one volume the guard is already false on
+ * the second call, so the repeat is a no-op and SDPath stays "0:/". Raise
+ * _VOLUMES and it stops being a no-op: disk.nbr increments monotonically
+ * (only FATFS_UnLinkDriver decrements) and SDPath gets *rewritten* to the new
+ * drive number, so ShimSd_mount() would mount as "1:/", "2:/", ... while
+ * relative paths still resolve to drive 0 - and it would run out after
+ * _VOLUMES bring-ups. Once only the dock<->MCU handover reached it; this
+ * function makes it reachable from any power-on of a card that is off. */
 static inline void LogAndStream_sdPowerOnForMcu(void)
 {
   if (shimmerStatus.sdPowerOn)
@@ -139,6 +156,10 @@ static inline void LogAndStream_sdPowerOnForMcu(void)
     return;
   }
 #if defined(SHIMMER3R)
+  if (shimmerStatus.docked || shimmerStatus.usbPluggedIn)
+  {
+    return;
+  }
   Board_sd2Mcu();
 #else
   Board_setSdPower(1);

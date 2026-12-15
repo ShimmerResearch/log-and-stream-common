@@ -1159,6 +1159,18 @@ static void test_log_start_brings_an_off_card_up_fully(void)
   LogAndStream_sdPowerOnForMcu();
   expectU("a card already on gets no bring-up", sdBringUps, 0);
   expectU("and no rail switch", sdRailOns, 0);
+
+  /* Docked or on USB-C the card is the host's: the bring-up would take it */
+  shimmerStatus.sdPowerOn = 0;
+  shimmerStatus.docked = 1;
+  LogAndStream_sdPowerOnForMcu();
+  shimmerStatus.docked = 0;
+  shimmerStatus.usbPluggedIn = 1;
+  LogAndStream_sdPowerOnForMcu();
+  shimmerStatus.usbPluggedIn = 0;
+  expectU("docked or on USB: no bring-up", sdBringUps, 0);
+  expectU("docked or on USB: no rail switch", sdRailOns, 0);
+  expectU("docked or on USB: the card stays off", shimmerStatus.sdPowerOn, 0);
 }
 
 int main(void)

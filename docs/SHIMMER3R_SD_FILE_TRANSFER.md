@@ -60,7 +60,7 @@ free space and delete.
 |---|---|
 | Docked, USB plugged in, card not owned by the MCU, no card, or bad card | `SD_FT_STATUS_SD_UNAVAILABLE` (`0xF0`) |
 | Sensing, logging or streaming | `SD_FT_STATUS_BUSY` (`0xF1`) |
-| Card was powered down by a previous release and the bring-up (§2.1) fails | `SD_FT_STATUS_SD_UNAVAILABLE` (`0xF0`) |
+| Card was off and the bring-up (§2.1) fails, or the link dropped during it | `SD_FT_STATUS_SD_UNAVAILABLE` (`0xF0`) |
 | Otherwise | `SD_FT_STATUS_OK` (`0x00`) |
 
 The access check itself returns only those three codes. `SD_FT_STATUS_BAD_ARGS`
@@ -80,18 +80,35 @@ unverified* say where each code can and cannot appear.
 
 ### 2.1 Card power bring-up
 
-If the card was powered down when the last Bluetooth connection dropped, the
-access check performs a **full bring-up**, not just a rail restore and remount.
-The source is explicit about why: re-registering the FatFs volume alone leaves
-the SDMMC peripheral holding state from before the card lost power —
-`sdPeripheralInit` stays 1 and the handle stays `READY` — so the peripheral
-and the card disagree about what has happened.
+**The transfer powers the card only if it is off, and releases only what it
+powered.** A Shimmer3R keeps the card powered and mounted from the undock
+onwards, so the access check normally finds it on and leaves its power alone:
+the card is still on after the Bluetooth connection drops.
 
-> **This is the failure that made a Shimmer3R unresponsive until a power cycle
-> after a second connection using these commands.** The fix was to
-> re-initialise the peripheral rather than assume it was still valid. Anything
-> touching this path needs testing across repeated connect/disconnect cycles
-> with a transfer in each.
+If the card is off — inserted after the undock, or released at the end of an
+earlier session that powered it — the access check performs a **full
+bring-up** through `LogAndStream_sdPowerOnForMcu()`, not just a rail restore
+and remount. Re-registering the FatFs volume alone leaves the SDMMC peripheral
+holding state from before the card lost power — `sdPeripheralInit` stays 1 and
+the handle stays `READY` — so the peripheral and the card disagree about what
+has happened. The transfer then owns the card's power, and switches it off
+when the connection drops.
+
+That release runs in the UART interrupt, so it cannot unmount: the card goes
+off still mounted as far as FatFs and the peripheral know. Whatever powers it
+next has to do the same full bring-up. Every path that powers the card does so
+through `LogAndStream_sdPowerOnForMcu()` —
+[SHIMMER3_POWER_MANAGEMENT.md](SHIMMER3_POWER_MANAGEMENT.md) §4.1 lists them.
+
+> **Two failures came from this.** A Shimmer3R went unresponsive until a power
+> cycle after a second connection using these commands, until the access check
+> re-initialised the peripheral rather than assume it was still valid. And a
+> unit that had run any transfer command went silent for about 2 minutes on the
+> next SD log start, then logged with the SD error set: the transfer used to
+> take the card's power whatever it found, and switch it off at every
+> disconnect, and the log start restored only the rail. Anything touching this
+> path needs testing across repeated connect/disconnect cycles, with a transfer
+> in each and a log start after.
 
 ## 3. Reading a file
 
