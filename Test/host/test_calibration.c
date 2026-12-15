@@ -252,10 +252,12 @@ static struct
   /* Set when CARD_READ_BUDGET ran out: the read loop would not have ended. */
   uint8_t stuck;
   /* The card's power (DEV-1746): Board_setSdPower(1) and Board_sd2Mcu() calls,
-   * the power-ons of Shimmer3 and Shimmer3R, and how often FatFs was asked to
-   * open something on a card that was off. */
+   * the power-ons of Shimmer3 and Shimmer3R, LogAndStream_sdPowerOffForMcu()
+   * calls, and how often FatFs was asked to open something on a card that was
+   * off. */
   uint32_t railOns;
   uint32_t bringUps;
+  uint32_t powerOffs;
   uint32_t opensWhileOff;
   char path[64];
 } card;
@@ -274,6 +276,13 @@ void Board_sd2Mcu(void)
 {
   card.bringUps++;
   shimmerStatus.sdPowerOn = 1;
+}
+
+/* log_and_stream_common.c's, which the suite does not link */
+void LogAndStream_sdPowerOffForMcu(void)
+{
+  card.powerOffs++;
+  shimmerStatus.sdPowerOn = 0;
 }
 
 static void cardReset(void)
@@ -426,6 +435,7 @@ static void reset(void)
 {
   hostStub_reset();
   cardReset();
+  ShimSdPower_init();
   ShimCalib_init();
   ShimCalib_ramTempInit();
 }
@@ -2119,6 +2129,9 @@ static void test_file_access_powers_the_card(void)
 #else
   expectU("after switching the rail on", card.railOns, 1);
 #endif
+  /* Nothing else held it, so it goes back off (SDCard/shimmer_sd_power.h) */
+  expectU("the read switched it back off", card.powerOffs, 1);
+  expectU("and gave its hold back", ShimSdPower_holds(), 0);
 
   reset();
   setLenField(ram(), 300);
@@ -2126,15 +2139,19 @@ static void test_file_access_powers_the_card(void)
   expectU("the write opened the file", card.writeOpens, 1);
   expectU("the write opened nothing on a card that was off", card.opensWhileOff, 0);
   expectU("one power-on", card.bringUps + card.railOns, 1);
+  expectU("the write switched it back off", card.powerOffs, 1);
 
-  /* A card that is already on is left as it is */
+  /* A card the undock left on, under its hold, is left as it is */
   reset();
   shimmerStatus.sdPowerOn = 1;
+  ShimSdPower_acquire(SD_HOLD_UNDOCKED);
   cardInsert(300);
   ShimCalib_file2Ram();
   setLenField(ram(), 300);
   ShimCalib_ram2File();
   expectU("a card that is on: no power-on", card.bringUps + card.railOns, 0);
+  expectU("a card the undock holds: not switched off", card.powerOffs, 0);
+  expectU("the undock's hold is kept", ShimSdPower_holds(), SD_HOLD_UNDOCKED);
 
 #if defined(SHIMMER3R)
   /* Docked, the card is the dock's: no bring-up behind its back */
@@ -2143,6 +2160,7 @@ static void test_file_access_powers_the_card(void)
   cardInsert(300);
   ShimCalib_file2Ram();
   expectU("docked: no bring-up", card.bringUps + card.railOns, 0);
+  expectU("docked: nothing switched off", card.powerOffs, 0);
 #endif
 }
 

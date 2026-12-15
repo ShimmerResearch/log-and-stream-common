@@ -357,7 +357,8 @@ void ShimSdDataFile_makeFileName(char *name_buf)
 
 void ShimSdDataFile_fileInit(void)
 {
-  LogAndStream_sdPowerOnForMcu();
+  /* Held until ShimSdDataFile_close() (SDCard/shimmer_sd_power.h) */
+  ShimSdPower_acquire(SD_HOLD_LOGGING);
 
   sensing.isSdOperating = 1;
   ShimSdDataFile_setBasedir();
@@ -389,10 +390,14 @@ void ShimSdDataFile_close(void)
 {
   ShimSdCompanion_onSessionStop();
   ShimSdDataFile_closeDataFile();
-  //Board_sdPower(0);
   shimmerStatus.sdBadFile = 0;
 
   ShimSdDataFile_resetVars();
+
+  /* Switches nothing off while sensing - the stop is still under way when it
+   * gets here - so the card stays on until the next release that finds no
+   * holds, or the dock */
+  ShimSdPower_release(SD_HOLD_LOGGING);
 }
 
 void ShimSdDataFile_writeToBuff(uint8_t *buf, uint16_t len)

@@ -13,8 +13,9 @@
  * that restored only the rail - a log start on a later connection - stalled in
  * the card driver for minutes with Bluetooth unanswered (DEV-1742).
  *
- * The transfer now takes the rail only when it found the card off and powered
- * it itself, so the release puts back what the transfer found.
+ * The transfer now holds the card for its session (SDCard/shimmer_sd_power.h,
+ * linked here as it is): the undock holds a card it left on, so the release
+ * switches off only a card the session found off and powered itself.
  * test_a_card_found_on_stays_on fails on the old code.
  *
  * AND WHERE THE RELEASE RUNS (DEV-1746). The disconnect reaches the module from
@@ -28,7 +29,8 @@
  * The card is a fake: the transfer asks it for its free space, and opens and
  * reads one file, which is enough to run the access check that owns the power
  * and a window that holds the file open. Board_sd2Mcu(), Board_setSdPower()
- * and LogAndStream_sdPowerOffForMcu() are counted, not run.
+ * and LogAndStream_sdPowerOffForMcu() are counted, not run; the holds module
+ * between them and the transfer is the real one.
  *
  * WHY THE GUARD BELOW - do not remove it. Both consuming firmware projects add
  * this repository as a source-path root with no exclusions, so every .c file
@@ -253,7 +255,10 @@ uint32_t platform_crcData16(uint8_t *buf, uint16_t len)
 
 /* ---- helpers ------------------------------------------------------------- */
 
-/* An undocked, idle unit with a connection open and the card as given */
+/* An undocked, idle unit with a connection open and the card as given. A card
+ * that is on is one the undock brought up, and holds (SD_HOLD_UNDOCKED). One
+ * that is off was inserted after the undock, or switched off by an earlier
+ * session's release: nothing holds it. */
 static void unitIdleUndocked(uint8_t cardOn)
 {
   hostStub_reset();
@@ -262,6 +267,11 @@ static void unitIdleUndocked(uint8_t cardOn)
   shimmerStatus.btConnected = 1;
   shimmerStatus.sdPowerOn = cardOn;
   shimmerStatus.sdPeripheralInit = cardOn;
+  ShimSdPower_init();
+  if (cardOn)
+  {
+    ShimSdPower_acquire(SD_HOLD_UNDOCKED);
+  }
 
   railOns = 0;
   railOffs = 0;

@@ -105,7 +105,7 @@ uint8_t *ShimCalib_getBytesPtr(void)
   return &shimmerCalib_ram[0];
 }
 
-void ShimCalib_ram2File(void)
+static void ShimCalib_ram2FileOnCard(void)
 {
   char cal_file_name[48] = "";
 #if _FATFS == FATFS_V_0_08B
@@ -123,9 +123,6 @@ void ShimCalib_ram2File(void)
 
   if (shimmerCalib_ramLen > 0)
   {
-    /* The card may be off: see ShimCalib_file2Ram() */
-    LogAndStream_sdPowerOnForMcu();
-
     strcpy((char *) cal_file_name, "/Calibration");
     res = f_opendir(&gdc, "/Calibration");
     if (res)
@@ -173,11 +170,25 @@ void ShimCalib_ram2File(void)
   }
 }
 
+/* The calibration file's write and read hold the card while they use it
+ * (SDCard/shimmer_sd_power.h). The card is always on here today - the undock's
+ * bring-up leaves it powered and mounted - but one that is off would send the
+ * first f_opendir() into the card driver's timeout (DEV-1742). The hold
+ * switches such a card on first, and off again after, if nothing else holds
+ * it. Does nothing to the card's power while it is on, or (Shimmer3R) docked
+ * or on USB-C, where it is not the MCU's to switch. */
+void ShimCalib_ram2File(void)
+{
+  ShimSdPower_acquire(SD_HOLD_CALIB_FILE);
+  ShimCalib_ram2FileOnCard();
+  ShimSdPower_release(SD_HOLD_CALIB_FILE);
+}
+
 /*
  * if there wasn't a calibration/calibration file, new file won't be created.
  * ram buffer will use 0 as length, 00000 as content
  */
-uint8_t ShimCalib_file2Ram(void)
+static uint8_t ShimCalib_file2RamFromCard(void)
 {
 #if USE_FATFS
   char cal_file_name[48] = "";
@@ -194,15 +205,6 @@ uint8_t ShimCalib_file2Ram(void)
   uint16_t offset = 0;
   uint8_t readFailed = 0;
   uint16_t declaredLen;
-
-  /* Power the card first, as every other SD user does. Today it is always on
-   * here - the undock's bring-up leaves it powered and mounted - but a card
-   * that is off (one the SD file transfer switched off after powering it
-   * itself, or any card once SD power is on demand) would otherwise send the
-   * f_opendir() below into the card driver's timeout (DEV-1742, DEV-1746).
-   * Does nothing while the card is on, or (Shimmer3R) docked or on USB-C,
-   * where the card is not the MCU's to power. */
-  LogAndStream_sdPowerOnForMcu();
 
   strcpy(cal_file_name, "/Calibration"); //"/Calibration/calibParams"
   if (f_opendir(&gdc, "/Calibration"))
@@ -314,6 +316,17 @@ uint8_t ShimCalib_file2Ram(void)
 
 #endif
   return 0;
+}
+
+/* As ShimCalib_ram2File() */
+uint8_t ShimCalib_file2Ram(void)
+{
+  uint8_t ret;
+
+  ShimSdPower_acquire(SD_HOLD_CALIB_FILE);
+  ret = ShimCalib_file2RamFromCard();
+  ShimSdPower_release(SD_HOLD_CALIB_FILE);
+  return ret;
 }
 
 uint8_t ShimCalib_singleSensorWrite(const sc_t *sc1)

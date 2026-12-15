@@ -80,25 +80,41 @@ unverified* say where each code can and cannot appear.
 
 ### 2.1 Card power bring-up
 
-**The transfer powers the card only if it is off, and releases only what it
-powered.** A Shimmer3R keeps the card powered and mounted from the undock
-onwards, so the access check normally finds it on and leaves its power alone:
-the card is still on after the Bluetooth connection drops.
+**The transfer holds the card for its session, and switches it off at the end
+only if nothing else holds it.** Every user of the card takes a hold before it
+touches FatFs and gives it back after (`SDCard/shimmer_sd_power.h`,
+[SHIMMER3_POWER_MANAGEMENT.md](SHIMMER3_POWER_MANAGEMENT.md) §4.1). The access
+check takes the transfer's hold, `SD_HOLD_FILE_TRANSFER`, on every command; a
+hold already held costs nothing.
 
-If the card is off — inserted after the undock, or released at the end of an
-earlier session that powered it — the access check performs a **full
+A Shimmer3R keeps the card powered and mounted from the undock onwards, under
+the undock's own hold, so the access check normally finds it on and leaves its
+power alone, and the card is still on after the Bluetooth connection drops.
+
+If the card is off — inserted after the undock, or switched off at the end of
+an earlier session that powered it — taking the hold performs a **full
 bring-up** through `LogAndStream_sdPowerOnForMcu()`, not just a rail restore
 and remount. Re-registering the FatFs volume alone leaves the SDMMC peripheral
 holding state from before the card lost power — `sdPeripheralInit` stays 1 and
 the handle stays `READY` — so the peripheral and the card disagree about what
-has happened. The transfer then owns the card's power, and switches it off
-when the connection drops.
+has happened. That card is switched off again when the connection drops, since
+nothing else holds it.
 
-That release runs in the UART interrupt, so it cannot unmount: the card goes
-off still mounted as far as FatFs and the peripheral know. Whatever powers it
-next has to do the same full bring-up. Every path that powers the card does so
-through `LogAndStream_sdPowerOnForMcu()` —
-[SHIMMER3_POWER_MANAGEMENT.md](SHIMMER3_POWER_MANAGEMENT.md) §4.1 lists them.
+**The release runs in the task loop, not the interrupt.** The disconnect
+arrives in the UART interrupt (`ShimSdFileTransfer_onBtDisconnect()`), where
+neither FatFs nor the SDMMC HAL may run: FatFs is not reentrant
+(`_FS_REENTRANT` is 0), and the interrupt can land in the middle of the task
+loop's own FatFs call. So the interrupt only flags the release and schedules
+`TASK_SD_FILE_TRANSFER`. The task loop closes the open file, gives the hold
+back and, if that switches the card off, does so through
+`LogAndStream_sdPowerOffForMcu()`: unmount, abort and de-initialise SDMMC1,
+then the rail. Every other entry point (a command, an abort) completes a
+release still waiting first, so one connection's release never acts on the
+next connection's window or card. A read pass that finds the release waiting
+sends no further frame.
+
+The release never switches the card off while sensing or logging, nor while the
+card is the dock's or USB's, whatever the holds say.
 
 > **Two failures came from this.** A Shimmer3R went unresponsive until a power
 > cycle after a second connection using these commands, until the access check
