@@ -65,8 +65,8 @@ INCLUDES := -I . \
 STANDALONE_SUITES := test_swcrc test_packet_ring test_util test_sd_pressure_id \
                      test_leds_phase test_sd_card_id test_autostop test_cat24c16 \
                      test_event_record test_button_gesture test_button_log_mode \
-                     test_audio_mode test_audio_file test_audio_level \
-                     test_bt_stale_str test_exg_regs
+                     test_audio_mode test_audio_file test_audio_level test_fwu \
+                     test_fwu_session test_bt_stale_str test_exg_regs
 
 # Suites built once per SD write-buffer count. That count is a compile-time
 # constant because the buffers are a fixed array, so covering more than one
@@ -96,6 +96,13 @@ PLATFORMS := SHIMMER3 SHIMMER3R
 SRC_test_swcrc       := test_swcrc.c $(REPO)/CRC/shimmer_swCrc.c
 SRC_test_packet_ring := test_packet_ring.c $(REPO)/Sensing/shimmer_packet_ring.c
 SRC_test_util        := test_util.c $(REPO)/Util/shimmer_util.c
+SRC_test_fwu         := test_fwu.c $(REPO)/FwUpdate/shimmer_fwu_image.c \
+                        $(REPO)/FwUpdate/shimmer_fwu_records.c \
+                        $(REPO)/FwUpdate/shimmer_fwu_boot.c
+SRC_test_fwu_session := test_fwu_session.c $(REPO)/FwUpdate/shimmer_fwu_image.c \
+                        $(REPO)/FwUpdate/shimmer_fwu_records.c \
+                        $(REPO)/FwUpdate/shimmer_fwu_boot.c \
+                        $(REPO)/FwUpdate/shimmer_fwu_session.c
 SRC_test_sd_pressure_id := test_sd_pressure_id.c \
                         $(REPO)/SDCard/shimmer_sd_pressure_id.c
 SRC_test_sd_card_id  := test_sd_card_id.c $(REPO)/SDCard/shimmer_sd_card_id.c
@@ -186,6 +193,8 @@ INC_test_exg_regs   := -I . -I $(REPO)
 INC_test_audio_file := -I . -I $(REPO)
 INC_test_audio_level := -I . -I $(REPO)
 INC_test_cat24c16    := -I . -I $(REPO)
+INC_test_fwu         := -I . -I $(REPO)
+INC_test_fwu_session := -I . -I $(REPO)
 
 ALL_SUITES := $(STANDALONE_SUITES) $(SINGLE_PLATFORM_SUITES) \
               $(DUAL_PLATFORM_SUITES) $(SD_WRBUF_SUITES)

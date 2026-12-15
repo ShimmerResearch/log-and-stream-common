@@ -47,7 +47,21 @@
 #endif
 #define UART_COMP_BT              0x0A
 #define UART_COMP_TEST            0x0B
+/* DEV-699: firmware update, Shimmer3R over USB only (FwUpdate/,
+ * docs/SHIMMER3R_FIRMWARE_UPDATE.md section 7) */
+#define UART_COMP_FW_UPDATE       0x0C
 //================= WP uart 3.0: property names ==============
+
+//component == UART_COMP_FW_UPDATE (DEV-699):
+#define UART_PROP_FWU_CAPABILITY  0x00 /* GET */
+#define UART_PROP_FWU_START       0x01 /* SET: length, version, CRC, flags */
+#define UART_PROP_FWU_DATA        0x02 /* SET: offset, then the data */
+#define UART_PROP_FWU_END         0x03 /* SET */
+#define UART_PROP_FWU_ABORT       0x04 /* SET */
+#define UART_PROP_FWU_STATUS      0x06 /* GET; 0x05 is reserved */
+/* The largest data block a frame carries: the 138-byte frame buffer is
+ * shared with Shimmer3, and the block must be a multiple of 16 */
+#define UART_FWU_MAX_BLOCK        112U
 
 //component == UART_COMP_SHIMMER:
 #define UART_PROP_ENABLE          0x00 //this is for all sensors

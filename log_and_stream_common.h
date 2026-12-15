@@ -45,6 +45,9 @@ void LogAndStream_setupDock(void);
 void LogAndStream_setupUndock(void);
 void LogAndStream_assignSdToDock(void);
 void LogAndStream_releaseSdToMcu(void);
+#if defined(SHIMMER3R)
+void LogAndStream_restoreOwnerComms(void);
+#endif
 uint8_t LogAndStream_checkSdInSlot(void);
 battReadAction_t LogAndStream_getBattReadAction(void);
 void LogAndStream_processDaughterCardId(void);
