@@ -399,16 +399,26 @@ and that offset **never goes over Bluetooth** — only into an SD header as
 so the offset has to be inferred from the exchange itself:
 
 ```
-hostMid       = (hostBefore + hostAfter) / 2      // of the GET_RWC exchange
-counterAtRead = firstPacketTicks - (hostAtFirstPacket - hostMid) * 32.768
-K             = rwcTicks - counterAtRead
-absTicks(n)   = unwrap(packetTicks(n)) + K
+hostMid     = (hostBefore + hostAfter) / 2        // of the GET_RWC exchange
+K(n)        = rwcTicks - (unwrap(packetTicks(n)) - (hostAtPacket(n) - hostMid) * 32.768)
+K           = min of K(n) over the packets that arrive in the stream's first 500 ms
+absTicks(n) = unwrap(packetTicks(n)) + K
 ```
 
+**Take the smallest `K(n)`, not the first packet's.** A packet arrives later
+than it was sampled by the link's delay, never earlier, so each `K(n)` places
+the stream late by that packet's delay, and the smallest comes from the packet
+with the least. The first packets of a stream are the slowest. On Shimmer3s
+streaming over BLE, the first packet came 40 to 48 ms behind the fastest of the
+next half-second, in each of five streams, so anchoring on the first packet
+alone leaves the whole stream that much late. Hold the first 500 ms of samples
+until `K` is settled, then give them out.
+
 Carry `(hostAfter - hostBefore) / 2` as the anchor's stated uncertainty: it is
-the link's latency asymmetry, tens of milliseconds over Bluetooth. Sample
-**spacing** is still exact on both platforms, being the device's own counter;
-only the constant offset differs in quality.
+the read's latency asymmetry, tens of milliseconds over Bluetooth. The fastest
+packet's own delay adds to it, always in the same direction (later), a few
+milliseconds over BLE. Sample **spacing** is still exact on both platforms,
+being the device's own counter; only the constant offset differs in quality.
 
 **Neither — host-anchored.** When the clock has never been set, or the
 firmware predates `GET_RWC` (LogAndStream 0.5.4), the only anchor left is the

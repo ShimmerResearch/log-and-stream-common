@@ -1018,7 +1018,7 @@ steps are all by hand.
 |---|---|---|---|
 | 5.12.1 | Write byte 232 values of every kind, with `userButtonEnable` on and off, and read them back | Kept or corrected as §8.3 says; `userButtonEnable` held at the mode's equivalent; `singleTouchStart` cleared | `release.evt_config` |
 | 5.12.2 | Log with an input recorded (`0x24`, `0x20`, `0x05`) and nobody touching anything | SD header byte 225 is byte 232; an event file at the data file's path under `events/`, paired with it, opening and closing with it, a heartbeat at least every two minutes, no edges. With nothing recorded, no event file | Shimmer3R: the matrix's `events_*` rows. Shimmer3: by hand |
-| 5.12.3 | `0x11`: undock, then send `START_LOGGING` | Nothing logs; the command is ACKed (NACKed only in a build with `LOG_START_REFUSAL_NACK` set) | Shimmer3R: `release.evt_log_triggers`. Shimmer3: by hand |
+| 5.12.3 | `0x11`: undock, then send `START_LOGGING` | Nothing logs; the command is ACKed (NACKed only for a host that opted in with `FEATURE_LOG_START_NACK`) | Shimmer3R: `release.evt_log_triggers`. Shimmer3: by hand |
 | 5.12.4 | `0x09` and `0x01`: undock | `0x09` starts a log; `0x01` does not, but `START_LOGGING` does | As 5.12.3 |
 | 5.12.5 | Delete only `data/` from a card (as Consensys' Clear SD does), then log | The new session is numbered past the event file still on the card | Shimmer3R: `release.evt_session_number`. Shimmer3: by hand |
 | 5.12.6 | Over Bluetooth, set `0x24` with a one-byte `SET_INFOMEM`, opt in, opt out, reconnect | The initial state as one frame at sequence 0; the status agrees and the TTL input is armed; nothing more while nothing is connected; the opt-out disarms it; a new connection starts opted out | `release.evt_bt_stream` |
@@ -1343,6 +1343,7 @@ build-release-firmware.yml ──► pre-release (candidate)
                                    │  build-info.json: commit, version, submodule commit
                                    │
          testers / the rig ──────► │  hil-report*.json attached
+           whoever triages ──────► │  hil-disposition*.json attached, if any (§10.2)
                                    │
 promote-release.yml ──► hil_gate.py ──► public release, Jira version released,
                                         test summary appended to the notes
@@ -1402,7 +1403,8 @@ reports from different benches told apart:
 
 The gate does not read `run`.
 
-- **An unwaived `fail` blocks** wherever it appears (rule 3).
+- **An unwaived `fail` blocks** wherever it appears, unless a disposition clears
+  it (rule 3).
 - **An unwaived `not_covered` is a gap, not a failure.** It covers nothing, so a
   required item still blocks unless another report passes it (rule 4). A gap in
   an item that is not required is listed, and does not block. A bench that cannot
@@ -1417,10 +1419,61 @@ The gate does not read `run`.
    they did not.
 3. **A failure blocks, wherever it is.** That includes items that are not
    required. A pass on one bench does not cancel a failure on another; a waiver
-   does.
+   does. So does a disposition, for a failure the firmware did not cause that a
+   later run on the same bench passed (below).
 4. **Every required item is covered** — passed in some report, or waived.
    Coverage can be split across reports, so different people or benches can each
    take a share of the list.
+
+**Dispositions.** A first run can fail for reasons that are not the
+firmware's: the PC's Bluetooth state, a slow first write after a flash, a
+serial timeout on the dock. The run that follows on the same bench passes. A
+waiver is the wrong tool for that, because it accepts a failure, and leaving
+the failing report out drops the evidence. A disposition keeps the report and
+says why the failure does not count. It goes in a file named
+`hil-disposition*.json`, attached to the pre-release beside the reports:
+
+```json
+{
+  "schema": "shimmer-hil-disposition/1",
+  "platform": "shimmer3r",
+  "commit": "<the full 40-character SHA the tag points at>",
+  "firmware_version": "1.01.022",
+  "operator": "<who triaged it>",
+  "created": "2026-10-12T12:00:00Z",
+  "dispositions": [
+    {"report": "hil-report-bench-1.json", "id": "smoke.ble_throughput",
+     "class": "host", "reason": "host LE connection state; A/B showed both builds alike",
+     "issue": "ABC-123"}
+  ]
+}
+```
+
+Each entry names one failed result, by the report's file name and the item id,
+its cause class (`bench`, `host`, `harness` or `firmware`), and a reason.
+`issue` is optional. The failure is cleared only when all of these hold:
+
+- the class is `bench`, `host` or `harness`. A `firmware` failure can be
+  recorded, but it still blocks, because accepting one is a waiver's job;
+- a report from the same bench, `created` later, passes what failed. If the
+  result lists its `units`, each unit that did not pass must be seen passing
+  in a later report, so a re-run of one unit does not clear another. If the
+  result names no units, the item itself must pass later. A failure in that
+  later report blocks in its own right, and needs its own disposition;
+- the item is still covered as rule 4 asks. A disposition clears a failure,
+  and covers nothing.
+
+A cleared failure does not block, and it is not hidden. The summary, and so the
+release notes, list it under **Failed, then passed** with its class, reason and
+who wrote the disposition, and the required item's row says
+`failed, then passed: <class> (<reason>)`. A disposition the gate cannot match
+rejects the set, as a stale report does: an unknown report, an item that did not
+fail there or is already waived, an unknown class or field, a missing reason, a
+second disposition for the same failure, or another platform, commit or version.
+A disposition that is well formed but cannot clear its failure (no later pass,
+or class `firmware`) is shown beside that failure in the reasons it is blocked.
+
+The gate takes disposition files with `--disposition FILE`, repeated for each.
 
 ### 10.3 Changing what is required
 
@@ -1601,7 +1654,7 @@ raised, since the fleet items judge the firmware's clock handling themselves.
 | `fleet.bt_stream` | At 51.2 Hz, set by the test, with the unit's own channels: no lost or duplicate samples over 10 s |
 | `fleet.bt_throughput` | As `smoke.bt_throughput`, per radio. The 1024 Hz load outruns every one of them, so the stream figure is what the link delivers when saturated |
 | `fleet.ble_throughput` | As `fleet.bt_throughput`, over BLE (the RN4678's transparent UART service), on the units with an RN4678. `not_covered` on an RN41 or RN42, or when the EEPROM has BLE off |
-| `fleet.sd_start_midstream` | `smoke.sd_clock_set_midstream`'s commands at 51.2 Hz. A Shimmer3's stamps do not step on a clock set, so they stay in here. A Shimmer3 starts logging only undocked, and a Base6 cannot undock one slot, so the log starts are refused: ACKed and ignored, or NACKed by a build with `LOG_START_REFUSAL_NACK` set ([BT protocol §6.1](SHIMMER3_BT_COMMUNICATION_PROTOCOL.md#61-the-six-startstop-commands)). Each command must get one reply, an ACK or, for a log start only, a NACK. The clock sets still arrive mid-stream, so the stream is judged the same way, and the clock is checked after the stop as `smoke.sd_clock_set_midstream` checks it, which is how this item sees the set wait for the stop. A disturbed stream or a wrong clock fails; a clean one is `not_covered`, because no log started, and says how many starts were NACKed |
+| `fleet.sd_start_midstream` | `smoke.sd_clock_set_midstream`'s commands at 51.2 Hz. A Shimmer3's stamps do not step on a clock set, so they stay in here. A Shimmer3 starts logging only undocked, and a Base6 cannot undock one slot, so the log starts are refused: ACKed and ignored, or NACKed for a host that opted in with `FEATURE_LOG_START_NACK` ([BT protocol §6.1](SHIMMER3_BT_COMMUNICATION_PROTOCOL.md#61-the-six-startstop-commands)), which this item does not. Each command must get one reply, an ACK or, for a log start only, a NACK. The clock sets still arrive mid-stream, so the stream is judged the same way, and the clock is checked after the stop as `smoke.sd_clock_set_midstream` checks it, which is how this item sees the set wait for the stop. A disturbed stream or a wrong clock fails; a clean one is `not_covered`, because no log started, and says how many starts were NACKed |
 | `fleet.reads_midstream` | A minute at 256 Hz, LN accel only, 1-byte CRC, set by the test and put back, with a battery read every 0.5 s and a status read between them, about 115 of each. Every read is answered, no sample is lost and every packet frames. A gap is attributed to the reply beside it, if any. Firmware up to v1.01.011 lost one sample at about 5% of these replies on an RN4678 v1.00.5 ([BT protocol §6.3](SHIMMER3_BT_COMMUNICATION_PROTOCOL.md#63-interleaving)) |
 | `fleet.ble_reads_midstream` | `fleet.reads_midstream` over BLE, on the units with an RN4678, after the settling wait `fleet.ble_throughput` uses. Every RN4678 takes the grouped write path over BLE, so this covers v1.23 too; firmware up to v1.01.011 lost a sample at about two replies in three. `not_covered` on an RN41 or RN42, or when the EEPROM has BLE off |
 
@@ -1852,8 +1905,14 @@ leave no event file. Four items of their own are in
 |---|---|---|
 | `release.evt_config` | Both | 19 values of byte 232, each written with `singleTouchStart` set: kept, reserved, invalid and legacy, with `userButtonEnable` on and off. Each must read back as §8.3 keeps it, `userButtonEnable` held at the mode's equivalent and `singleTouchStart` cleared. Shimmer3R writes the whole image over the USB dock; Shimmer3 writes one byte at a time over Bluetooth, as §8.3 tells a host to. SR48-6-0's rules apply on that board |
 | `release.evt_bt_stream` | Both | `0x24` written with a one-byte `SET_INFOMEM`, then BT protocol §7.15: the opt-out probe is ACKed and brings nothing; the opt-in brings the initial state as one CRC-checked frame at sequence 0; the status shows the stream on, the TTL input armed and nothing lost; nothing more arrives in 10 s; the opt-out disarms; a second opt-in starts at sequence 0 again; a new connection starts opted out. The initial state must show the input low on Shimmer3R. In a Base6 the input is the dock's pin 10, so there its level is noted, and an edge fails with that named |
-| `release.evt_log_triggers` | Shimmer3R | Undocked by the hub port: `0x11` ACKs `START_LOGGING` (NACKs it in a build with `LOG_START_REFUSAL_NACK` set) and puts no session on the card; `0x09` starts a log on the undock; `0x01` does not, and `START_LOGGING` then does |
+| `release.evt_log_triggers` | Shimmer3R | Undocked by the hub port: `0x11` ACKs `START_LOGGING` (the item does not opt in to the NACK) and puts no session on the card; `0x09` starts a log on the undock; `0x01` does not, and `START_LOGGING` then does |
 | `release.evt_session_number` | Shimmer3R | A short log with presses recorded, its `data/` session folder deleted over USB, then another: the second must be numbered past the first, whose event folder is still there |
+
+`Test/hil/tests/test_log_start_nack.py` holds one more, on both platforms. It sets byte 232 to `0x11` over Bluetooth, so that every log start is refused whatever the dock does, and puts the byte back afterwards:
+
+| Item | Platforms | Checks |
+|---|---|---|
+| `release.log_start_nack` | Both | BT protocol §6.1 and `SET_FEATURE` `FEATURE_LOG_START_NACK`: without the opt-in `START_LOGGING` is ACKed; after it `START_LOGGING` and `START_SDBT` are NACKed; opting out, `FEATURE_NONE` and a new connection each bring the ACK back. Nothing may log or stream. Firmware that NACKs the feature is skipped |
 
 Run release-tier rows with STM32CubeIDE, Consensys and Phone Link closed. The
 suite warns when they, or the Phone Service, are running, and lists them under

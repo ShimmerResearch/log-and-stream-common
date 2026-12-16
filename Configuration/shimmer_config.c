@@ -51,6 +51,7 @@
 #include "log_and_stream_includes.h"
 #include "shimmer_channel_rules.h"
 #include "shimmer_definitions.h"
+#include "shimmer_exg_regs.h"
 
 #if defined(SHIMMER3R)
 /* For the ADXL371 ODR enum. The LIS2DW12, LIS2MDL, LIS3MDL and LSM6DSV enums
@@ -810,7 +811,7 @@ uint8_t ShimConfig_checkAndCorrectConfig(void)
 {
   uint8_t settingCorrected = 0;
   uint8_t i = 0;
-  uint8_t buttonLogMode, userButtonEnable, audioMode;
+  uint8_t buttonLogMode, userButtonEnable, audioMode, exgConfig2;
 
   /* Channels that share an input, and the one channel forced on
    * (docs/SHIMMER3_CONFIGURATION_INFOMEM.md 10.1-10.2) */
@@ -903,11 +904,21 @@ uint8_t ShimConfig_checkAndCorrectConfig(void)
     settingCorrected = 1;
   }
 
-  if (ShimBrd_areADS1292RClockLinesTied() && !(storedConfig.exgADS1292rRegsCh1.config2 & 0x08))
+  /* Each ExG chip's CONFIG2 (Configuration/shimmer_exg_regs.h): the
+   * reference held at 2.42 V on both chips, since 4.033 V needs a 5 V analog
+   * supply that no Shimmer board has (DEV-1692), and on chip 1 bit 3 set
+   * where the clock lines are tied, so that chip 2 is clocked */
+  exgConfig2 = ShimExgRegs_correctConfig2(storedConfig.exgADS1292rRegsCh1.config2,
+      0, ShimBrd_areADS1292RClockLinesTied());
+  if (exgConfig2 != storedConfig.exgADS1292rRegsCh1.config2)
   {
-    /* Amend configuration byte 2 of ADS chip 1 to have bit 3 set to 1.
-     * This ensures clock lines on ADS chip are correct */
-    storedConfig.exgADS1292rRegsCh1.config2 |= 8;
+    storedConfig.exgADS1292rRegsCh1.config2 = exgConfig2;
+    settingCorrected = 1;
+  }
+  exgConfig2 = ShimExgRegs_correctConfig2(storedConfig.exgADS1292rRegsCh2.config2, 1, 0);
+  if (exgConfig2 != storedConfig.exgADS1292rRegsCh2.config2)
+  {
+    storedConfig.exgADS1292rRegsCh2.config2 = exgConfig2;
     settingCorrected = 1;
   }
 

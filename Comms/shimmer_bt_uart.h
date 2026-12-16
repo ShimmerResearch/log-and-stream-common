@@ -351,7 +351,13 @@ enum
    * because a host that does not know the frame would lose sync on it. For
    * this connection only: cleared on connect and disconnect. Firmware without
    * it NACKs the value, which tells a host it is not supported. */
-  FEATURE_EVENT_STREAM = 3
+  FEATURE_EVENT_STREAM = 3,
+  /* NACK a START_LOGGING_COMMAND or START_SDBT_COMMAND that cannot start a log
+   * (ShimSens_isLogStartRefused, DEV-1431), instead of ACKing it and starting
+   * nothing, or only the stream. Opt-in because older host APIs mishandle the
+   * NACK (DEV-1701). For this connection only: cleared on connect and
+   * disconnect. Firmware without it NACKs the value. */
+  FEATURE_LOG_START_NACK = 4
 };
 
 typedef enum
@@ -445,6 +451,8 @@ void ShimBt_instreamStatusRespSend(void);
 void ShimBt_handleBtRfCommStateChange(uint8_t isConnected);
 void ShimBt_setRebootOnDisconnect(uint8_t enable);
 uint8_t ShimBt_isRebootOnDisconnectArmed(void);
+void ShimBt_setLogStartNack(uint8_t enable);
+uint8_t ShimBt_isLogStartNackOn(void);
 volatile uint8_t *ShimBt_getBtActionPtr(void);
 uint8_t *ShimBt_getBtArgsPtr(void);
 
