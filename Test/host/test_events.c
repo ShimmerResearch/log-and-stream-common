@@ -21,7 +21,10 @@
  *   only once arming has pulled it down, and a flood pauses its interrupt
  *   without disarming it;
  * - a record the event file could not keep before it opened is counted as
- *   lost in the file, not on the link that was sent it.
+ *   lost in the file, not on the link that was sent it;
+ * - the dock's GPIO test reads the pin with its pull-up only while the capture
+ *   is disarmed, and never touches it while armed (paused included) or on a
+ *   board without the input.
  *
  * Built against the stub platform as Shimmer3R. Run by
  * .github/workflows/host-tests.yml.
@@ -227,6 +230,29 @@ uint8_t Board_evtTtlLevel(void)
   return ttlArmed ? ttlPin : 1U;
 }
 
+/* The dock's GPIO test. A dock can only pull the pin low, so with the pull-up
+ * on the pin reads low while the dock sinks it and high otherwise. A read
+ * while armed would have put a pull-up against the capture's pull-down. */
+static uint8_t dockSinksPin;
+static uint8_t ttlInputSupported;
+static uint32_t pulledUpReads;
+static uint32_t pulledUpReadsWhileArmed;
+
+uint8_t Board_evtTtlLevelPulledUp(void)
+{
+  pulledUpReads++;
+  if (ttlArmed)
+  {
+    pulledUpReadsWhileArmed++;
+  }
+  return dockSinksPin ? 0U : 1U;
+}
+
+uint8_t ShimBrd_isTtlInputSupported(void)
+{
+  return ttlInputSupported;
+}
+
 /* The Bluetooth TX ring: frames sent, room left, and a held reply */
 #define FAKE_BT_FRAMES 16U
 uint16_t gBtReplyPendingLen;
@@ -311,6 +337,10 @@ static void reset(uint8_t markers)
   ttlPaused = 0;
   ttlArmCalls = 0;
   ttlPin = 0;
+  dockSinksPin = 0;
+  ttlInputSupported = 1;
+  pulledUpReads = 0;
+  pulledUpReadsWhileArmed = 0;
   gBtReplyPendingLen = 0;
   memset(btFrames, 0, sizeof(btFrames));
   btFrameCount = 0;
@@ -1001,6 +1031,80 @@ static void test_kept_record_lost_to_the_file_only(void)
   ShimEvt_onSessionStop();
 }
 
+static void test_dock_gpio_read_while_disarmed(void)
+{
+  testCase("dock GPIO test: disarmed, the pin is read with its pull-up");
+  reset(0);
+  dockSinksPin = 1;
+  expectU("the dock sinks it: low", ShimEvt_readTtlPinPulledUp(), 0);
+  dockSinksPin = 0;
+  expectU("the dock lets go: high", ShimEvt_readTtlPinPulledUp(), 1);
+  expectU("read both times", pulledUpReads, 2);
+  expectFalse("still disarmed", ttlArmed);
+  expectU("arming untouched", ttlArmCalls, 0);
+
+  /* Enabled in byte 232 but nothing records it: still disarmed, still read */
+  ShimConfig_getStoredConfig()->buttonLogMode |= BTN_LOG_MODE_TTL_INPUT;
+  ShimEvt_onConfigChanged();
+  ShimEvt_process();
+  expectFalse("enabled, not armed", ttlArmed);
+  dockSinksPin = 1;
+  expectU("enabled and disarmed: read", ShimEvt_readTtlPinPulledUp(), 0);
+  expectU("arming still untouched", ttlArmCalls, 0);
+}
+
+static void test_dock_gpio_not_read_while_armed(void)
+{
+  uint32_t i, armCalls;
+
+  testCase("dock GPIO test: armed, the pin is left to the capture");
+  reset(0);
+  ShimConfig_getStoredConfig()->buttonLogMode |= BTN_LOG_MODE_TTL_INPUT;
+  btOptIn(500);
+  expectTrue("armed for the host", ttlArmed);
+  armCalls = ttlArmCalls;
+  expectU("not read", ShimEvt_readTtlPinPulledUp(), EVT_TTL_PIN_NOT_READ);
+
+  /* A flood pauses the capture but leaves the pull-down on */
+  for (i = 0; i <= EVT_TTL_MAX_EDGES_PER_TICK; i++)
+  {
+    ttlAt(1000U + i, (uint8_t) ((i & 1U) == 0U), EVT_FLAG_HW_CAPTURE);
+    ShimEvt_process();
+  }
+  expectTrue("paused", ttlPaused);
+  expectU("paused: not read", ShimEvt_readTtlPinPulledUp(), EVT_TTL_PIN_NOT_READ);
+  expectU("never read while armed", pulledUpReads, 0);
+  expectU("the capture's arming untouched", ttlArmCalls, armCalls);
+
+  /* The host opts out: disarmed, so the next request reads it */
+  ShimEvt_setBtStream(0);
+  ShimEvt_process();
+  expectFalse("disarmed", ttlArmed);
+  expectU("read again once disarmed", ShimEvt_readTtlPinPulledUp(), 1);
+
+  /* A session that records the input arms it too */
+  reset(0);
+  ShimConfig_getStoredConfig()->buttonLogMode |= BTN_LOG_MODE_TTL_INPUT;
+  ShimEvt_onSessionStart(rtc(1000));
+  hostStub_setTick(1010);
+  ShimEvt_process();
+  expectTrue("armed for the session", ttlArmed);
+  expectU("logging: not read", ShimEvt_readTtlPinPulledUp(), EVT_TTL_PIN_NOT_READ);
+  ShimEvt_onSessionStop();
+  expectFalse("disarmed at the stop", ttlArmed);
+  expectU("read after the stop", ShimEvt_readTtlPinPulledUp(), 1);
+  expectU("no read was ever made while armed", pulledUpReadsWhileArmed, 0);
+}
+
+static void test_dock_gpio_not_read_without_the_input(void)
+{
+  testCase("dock GPIO test: a board without the TTL input is not read");
+  reset(0);
+  ttlInputSupported = 0;
+  expectU("not read", ShimEvt_readTtlPinPulledUp(), EVT_TTL_PIN_NOT_READ);
+  expectU("the pin untouched", pulledUpReads, 0);
+}
+
 static void test_ttl_enable_in_byte_232(void)
 {
   gConfigBytes *cfg = ShimConfig_getStoredConfig();
@@ -1041,6 +1145,9 @@ int main(void)
   test_ttl_follows_a_config_write();
   test_ttl_level_read_once_pulled_down();
   test_kept_record_lost_to_the_file_only();
+  test_dock_gpio_read_while_disarmed();
+  test_dock_gpio_not_read_while_armed();
+  test_dock_gpio_not_read_without_the_input();
 
   return hostTestReport("test_events");
 }

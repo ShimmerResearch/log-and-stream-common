@@ -884,6 +884,17 @@ uint8_t ShimEvt_isFileError(void)
   return evtFile.error;
 }
 
+uint8_t ShimEvt_readTtlPinPulledUp(void)
+{
+  /* Armed covers a throttled input too: its pull-down stays on through the
+   * pause, and it is re-armed from this same loop */
+  if (ttlArmed || !ShimBrd_isTtlInputSupported())
+  {
+    return EVT_TTL_PIN_NOT_READ;
+  }
+  return Board_evtTtlLevelPulledUp() ? 1U : 0U;
+}
+
 static void putLe16(uint8_t *out, uint16_t v)
 {
   out[0] = (uint8_t) v;
