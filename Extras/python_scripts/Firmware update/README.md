@@ -80,7 +80,7 @@ python test_fw_update.py --list
 | `first-pass` | The ten items that show an option works at all |
 | `automated` | Every G1, G3 and G5 item that needs no operator |
 | `attended` | Every G1, G3 and G5 item that prompts the operator |
-| `option1` | The 37 items that verify option 1's own code (`option1-unattended`: the 24 with no operator; `option1-attended`: the 13 with one) |
+| `option1` | The 38 items that verify option 1's own code (`option1-unattended`: the 25 with no operator; `option1-attended`: the 13 with one) |
 | `verdicts` | `fwu.g1.vos` and `fwu.g1.torn_record` |
 | `bluetooth` | The G4 items, over Classic and over BLE, and the G3 first-pass items again: on an option N + Bluetooth build |
 | `all` | Everything |

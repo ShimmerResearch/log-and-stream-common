@@ -68,7 +68,7 @@ USB_REGRESSION = {"fwu.g3.capability", "fwu.g3.update_both_ways", "fwu.g3.refusa
                   "fwu.g3.bad_images", "fwu.g3.resume"}
 # The cases that verify option 1's own code (boot stage, A/B slots, USB update, recovery):
 # 37, agreed with the user on 10 Dec 2026 as the only ones to run until option 1 is
-# settled. Left out: Bluetooth OTA (G4, parked), and what does not test option 1's code
+# settled; 38 from 16 Dec, when fwu.g3.logging was split and stream_during_update added. Left out: Bluetooth OTA (G4, parked), and what does not test option 1's code
 # (start-up time, factory test, timings, DEV-1316, option 2's busy backup).
 OPTION1 = {
     # G1 boot stage and A/B slots (17)
@@ -76,10 +76,11 @@ OPTION1 = {
     "fwu.g1.trial_reset_twice", "fwu.g1.outside_flash", "fwu.g1.compaction", "fwu.g1.migrate",
     "fwu.g1.cut_download", "fwu.g1.cut_after_end", "fwu.g1.cut_switch", "fwu.g1.cut_trial",
     "fwu.g1.torn_record", "fwu.g1.vos", "fwu.g1.wdg_hang", "fwu.g1.wdg_debug", "fwu.g1.wdg_idle",
-    # G3 USB update (13)
+    # G3 USB update (14)
     "fwu.g3.capability", "fwu.g3.update_both_ways", "fwu.g3.same_version", "fwu.g3.refusals",
     "fwu.g3.bad_images", "fwu.g3.resume", "fwu.g3.repeat_block", "fwu.g3.abort_timeout", "fwu.g3.on_trial",
-    "fwu.g3.logging", "fwu.g3.no_sd", "fwu.g3.dock_and_usb", "fwu.g3.no_sd_stream",
+    "fwu.g3.logging", "fwu.g3.stream_during_update", "fwu.g3.no_sd", "fwu.g3.dock_and_usb",
+    "fwu.g3.no_sd_stream",
     # G5 recovery (7)
     "fwu.g5.cmd_0x09", "fwu.g5.no_image", "fwu.g5.button", "fwu.g5.battery_no_dfu", "fwu.g5.boot_loop",
     "fwu.g5.consensys", "fwu.g5.dock_regression",
@@ -89,6 +90,8 @@ OPTION1 = {
 GET_FW_VERSION, FW_VERSION_RESPONSE = 0x2E, 0x2F
 START_LOGGING, STOP_LOGGING = 0x92, 0x93
 START_STREAMING, STOP_STREAMING = 0x07, 0x20
+GET_STATUS, INSTREAM_RESPONSE, STATUS_RESPONSE = 0x72, 0x8A, 0x71
+STATUS_SENSING, STATUS_SD_LOGGING, STATUS_BT_STREAMING = 0x02, 0x08, 0x10   # status byte 0, section 5.3
 BSL_DELAY_S = 30    # 0x09's delay in battery_no_dfu: time for an operator relayed through a chat
 SD_SYNC_BYTE, SD_SYNC_BIT = 217, 0x04       # infomem: syncEnable (SHIMMER3_CONFIGURATION_INFOMEM.md)
 DOCK_INFOMEM, DOCK_VER, DOCK_TEST = 0x06, 0x03, 0x0B   # dock properties / component (SHIMMER3_DOCK_PROTOCOL.md)
@@ -1050,60 +1053,118 @@ class G3UsbUpdate(BenchCase):
 
     @case("fwu.g3.logging", needs=("classic",))
     def test_logging(self):
-        """A Bluetooth log started mid-download, and one started after End."""
+        """No SD log during a USB update: a log start mid-download is ACKed and starts nothing
+        (a Shimmer3R logs only off USB), and the update carries on to a confirmed image."""
+        # BT_COMMUNICATION_PROTOCOL: while docked or on USB, START_LOGGING is ACKed and
+        # nothing starts (sdlogReady is 0 with usbPluggedIn), so a log can never overlap a
+        # USB update. Unit E, 16 Dec 2026: the earlier version of this case assumed it could.
+        # What does overlap an update, a Bluetooth stream, is fwu.g3.stream_during_update.
         import serial
         b = self.bench
         img = self.newer()
         bt = serial.Serial(b.cfg.bt_classic_port, 1000000, timeout=3.0)
         try:
-            # mid-download
             self.send_no_end(img, stop_after=len(img.data) // 4)
+            bt.reset_input_buffer()
             bt.write(bytes([START_LOGGING]))
-            self.assertEqual(bt.read(1), bytes([fwu.BT_ACK]), "logging did not start")
+            self.assertEqual(bt.read(1), bytes([fwu.BT_ACK]), "no ACK to the log start")
             time.sleep(2.0)
-            st = b.try_status()
-            if st is not None:
-                with b.usb() as d:
-                    st = fwu.FwuLink(d).data(st.next_offset, img.data[st.next_offset:st.next_offset + fb.BLOCK_USB])
-                self.assert_result(st, fwu.REFUSED_SENSING, "data while logging")
-                b.say("USB stayed up while logging: data refused with result 2, session kept")
-                # a69a34b1: Status polled through the log keeps the session past 60 s
-                kept = b.status().next_offset
-                end = time.monotonic() + b.timeouts["session_idle"] + 15
-                while time.monotonic() < end:
-                    time.sleep(10.0)
-                    st = b.status()
-                    self.check((st.session, st.next_offset) == (fwu.SESSION_RECEIVING, kept),
-                               f"Status polled during a log did not keep the session: {st.text()}")
-            else:
-                kept = None
-                b.say("USB dropped when logging started: the session-kept check needs USB")
-            bt.write(bytes([STOP_LOGGING]))
-            bt.read(1)
-            self.assertTrue(b.wait_usb(True), "USB not back after the log stopped")
+            status = self.bt_status(bt)
+            self.assertEqual(status & (STATUS_SD_LOGGING | STATUS_SENSING), 0,
+                             f"an SD log started during a USB update (status {status:#04x})")
+        finally:
+            bt.close()
+        with b.usb() as d:
+            fl = fwu.FwuLink(d)
+            st = fl.status()
+            self.assertEqual((st.version, st.session), (self.st0.version, fwu.SESSION_RECEIVING),
+                             f"the session or the image changed after the log start: {st.text()}")
+            self.assertGreater(st.next_offset, 0, "the session lost its place after the log start")
+            fwu.send_image(fl, img, fb.BLOCK_USB, resume=True)     # carries on, no new Start
+            t_end = time.monotonic()
+        out = b.wait_settled(img.version, t_end)
+        self.assert_settled(out, img.version, fwu.LAST_OK)
+
+    @case("fwu.g3.stream_during_update", needs=("classic",))
+    def test_stream_during_update(self):
+        """A Bluetooth stream during a USB update (it turns USB off): mid-download the session
+        waits through it past the 60 s limit; after End the reset waits until it stops, then
+        the new image is trialled and confirmed."""
+        # shimmer_fwu_session.c: while sensing, a receiving session does not time out, and a
+        # verified one does not reset (ShimFwu_sessionTick1s).
+        import serial
+        b = self.bench
+        img = self.newer()
+        bt = serial.Serial(b.cfg.bt_classic_port, 1000000, timeout=3.0)
+        t_end = None
+        try:
+            # mid-download: USB goes; the session waits past the 60 s limit
+            self.send_no_end(img, stop_after=len(img.data) // 4)
+            kept = b.status().next_offset
+            bt.reset_input_buffer()
+            bt.write(bytes([START_STREAMING]))
+            self.assertEqual(bt.read(1), bytes([fwu.BT_ACK]), "the stream did not start")
+            b.say(f"USB {'went away' if b.wait_usb(False, 10.0) else 'stayed'} when the stream started")
+            self.assertGreater(self.bt_stream_for(bt, b.timeouts["session_idle"] + 10.0), 0, "no stream data")
+            self.assertTrue(self.bt_stop_stream(bt), "the stream did not stop")
+            self.assertTrue(b.wait_usb(True, 30.0), "USB not back after the stream stopped")
+            time.sleep(2.0)
             st = b.status()
             self.assertEqual(st.version, self.st0.version, "the old image must still run")
-            if kept is not None:
-                self.check((st.session, st.next_offset) == (fwu.SESSION_RECEIVING, kept),
-                           f"after the log the session was not where it stopped: {st.text()}")
+            self.assertEqual((st.session, st.next_offset), (fwu.SESSION_RECEIVING, kept),
+                             f"the session did not wait through the stream: {st.text()}")
             with b.usb() as d:
                 fwu.FwuLink(d).abort()
-            # after End
+            time.sleep(2.0)
+            # right after End: the stream holds the reset until it stops
             self.send_no_end(img)
             self.end_usb()
+            bt.reset_input_buffer()
+            bt.write(bytes([START_STREAMING]))
             t_end = time.monotonic()
-            bt.write(bytes([START_LOGGING]))
-            self.assertEqual(bt.read(1), bytes([fwu.BT_ACK]), "logging did not start after End")
-            time.sleep(10.0)
-            st = b.try_status()
-            self.assertIsNotNone(st, "the unit reset while logging")
-            self.assertEqual(st.version, self.st0.version, "the unit reset while logging")
-            bt.write(bytes([STOP_LOGGING]))
-            bt.read(1)
+            self.assertEqual(bt.read(1), bytes([fwu.BT_ACK]), "the stream did not start after End")
+            self.assertGreater(self.bt_stream_for(bt, 20.0, gapless=True), 0,
+                               "the stream after End stopped: the unit reset while streaming")
+            self.assertTrue(self.bt_stop_stream(bt), "the stream did not stop")
         finally:
             bt.close()
         out = b.wait_settled(img.version, t_end)
         self.assert_settled(out, img.version, fwu.LAST_OK)
+
+    @staticmethod
+    def bt_status(bt) -> int:
+        """Status byte 0 over Bluetooth: [ACK][0x8A][0x71][byte 0]... (section 5.3)."""
+        bt.reset_input_buffer()
+        bt.write(bytes([GET_STATUS]))
+        got = b""
+        end = time.monotonic() + 3.0
+        while time.monotonic() < end:
+            got += bt.read(bt.in_waiting or 1)
+            i = got.find(bytes([fwu.BT_ACK, INSTREAM_RESPONSE, STATUS_RESPONSE]))
+            if i >= 0 and len(got) > i + 3:
+                return got[i + 3]
+        raise AssertionError(f"no status reply over Bluetooth ({got.hex()})")
+
+    @staticmethod
+    def bt_stream_for(bt, seconds: float, gapless: bool = False) -> int:
+        """Bytes of stream data in `seconds`; with gapless, 0 when any 2 s went silent."""
+        total, end = 0, time.monotonic() + seconds
+        while time.monotonic() < end:
+            time.sleep(2.0)
+            n = bt.in_waiting
+            if gapless and n == 0:
+                return 0
+            total += n
+            bt.reset_input_buffer()
+        return total
+
+    @staticmethod
+    def bt_stop_stream(bt) -> bool:
+        bt.write(bytes([STOP_STREAMING]))
+        time.sleep(1.5)
+        bt.reset_input_buffer()
+        time.sleep(1.0)
+        return bt.in_waiting == 0
 
     @case("fwu.g3.no_sd", how="P")
     def test_no_sd(self):
@@ -1164,12 +1225,24 @@ class G3UsbUpdate(BenchCase):
         """Dock UART and USB together (a build with DEV-1650): update commands only on USB."""
         b = self.bench
         b.prompt("Put the unit in its dock (dock USB to the PC) AND keep the USB-C cable plugged into the unit.")
-        with fwu.DockSerial(b.cfg.dock_port, dock=True) as d:
-            self.assertIsNone(fwu.FwuLink(d).capability(), "the dock UART answered the update capability")
-            r = d.request(fwu.CMD_GET, 0x01, DOCK_VER)
-            self.assertEqual(r.code, fwu.CMD_RSP, "the dock did not answer as before")
-        self.assertIsNotNone(b.capability(), "USB lost the update commands while docked")
-        b.prompt("Take the unit out of the dock (USB-C stays plugged in).")
+        try:
+            with fwu.DockSerial(b.cfg.dock_port, dock=True) as d:
+                # The unit drops dock commands for a few seconds after it is docked (unit C,
+                # 16 Dec 2026: no reply 2 s after docking, then answers). Wait for the dock's
+                # usual version reply first, so silence below means "refused", not "not ready".
+                r, t_end = None, time.monotonic() + 20.0
+                while r is None:
+                    try:
+                        r = d.request(fwu.CMD_GET, 0x01, DOCK_VER)
+                    except fwu.DockError:
+                        if time.monotonic() > t_end:
+                            raise
+                        time.sleep(1.0)
+                self.assertEqual(r.code, fwu.CMD_RSP, "the dock did not answer as before")
+                self.assertIsNone(fwu.FwuLink(d).capability(), "the dock UART answered the update capability")
+            self.assertIsNotNone(b.capability(), "USB lost the update commands while docked")
+        finally:
+            b.prompt("Take the unit out of the dock (USB-C stays plugged in).")
 
     @case("fwu.g3.timings", start_state=False)
     def test_timings(self):
