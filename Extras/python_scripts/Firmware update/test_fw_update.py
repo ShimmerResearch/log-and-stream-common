@@ -1815,13 +1815,32 @@ class G5Recovery(BenchCase):
     @case("fwu.g5.boot_loop", needs=("test_build:crash_loop",), start_state=False)
     def test_boot_loop(self):
         """Confirmed firmware that crash-loops (test build), on USB power: ST's DFU after 10 starts."""
+        # The start count climbs at every start that never gets healthy; at the 10th the boot
+        # stage enters ST's bootloader and, by design, zeroes the count and sets the
+        # entered-ST's-bootloader marker (boot_main.c enterStBootloader). So the count is
+        # watched while it climbs, and afterwards the marker, with no request, shows it was
+        # the limit (unit E, 16 Dec 2026: the earlier check of a count of 10 after the entry
+        # could never pass). ST's ROM leaves the RTC APB clock off: read clocked.
         b = self.bench
         b.flash_file(b.cfg.test_builds["crash_loop"])
         b.hard_reset()
-        self.assertTrue(b.wait_dfu(True, b.timeouts["boot_loop"]), "no ST's DFU after the crash loop")
-        h = b.handoff()
-        b.say(f"hand-off: {h.text()}")
-        self.assertGreaterEqual(h.failed_starts, fb.BOOT_LOOP_LIMIT)
+        seen, end = [], time.monotonic() + b.timeouts["boot_loop"]
+        while time.monotonic() < end and not b.dfu_present():
+            try:
+                h = b.handoff_clocked()[1]
+                if h.valid:
+                    seen.append(h.failed_starts)
+            except fwu.FwuError:
+                pass
+        self.assertTrue(b.wait_dfu(True, 10.0), "no ST's DFU after the crash loop")
+        raw, h = b.handoff_clocked()
+        b.say(f"start counts seen while looping: {sorted(set(seen))}; after: {h.text()} [{raw}]")
+        self.assertTrue(h.valid, "no hand-off block after the crash loop")
+        self.assertFalse(h.st_requested, "ST's bootloader was requested: not the boot-loop limit")
+        self.assertTrue(h.st_entered_marker, "the boot stage did not record entering ST's bootloader")
+        self.assertEqual(h.failed_starts, 0, "the count was not zeroed on entering ST's bootloader")
+        self.assertGreaterEqual(max(seen, default=0), fb.BOOT_LOOP_LIMIT // 2,
+                                f"the start count was not seen climbing: {sorted(set(seen))}")
 
     @case("fwu.g5.battery_no_dfu", how="P", needs=("battery",))
     def test_battery_no_dfu(self):
