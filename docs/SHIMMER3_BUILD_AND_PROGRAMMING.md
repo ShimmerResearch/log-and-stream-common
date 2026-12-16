@@ -373,17 +373,21 @@ interrupted update no longer boots, so it cannot be sent to DFU.
   - 115200 has been checked on the bench, through a single dock and a Base6
     slot. A 340 KB image takes about 3 minutes. Consensys uses 460800.
   - The STM32U5A5 reports bootloader protocol 3.1 and product ID `0x481`.
-- **Erasing.** A mass erase loses no settings: a Shimmer3R keeps its
-  configuration and calibration in the external EEPROM, and internal flash
-  holds only code.
+- **Erasing.** A mass erase loses the configuration and calibration (infomem,
+  at `0x083F8000` in internal flash bank 2,
+  [SHIMMER3_CONFIGURATION_INFOMEM.md](SHIMMER3_CONFIGURATION_INFOMEM.md)) and
+  the update records. Read infomem out first and write it back after, or erase
+  only the pages being written.
 
 The HIL rig does this in `Test/hil/rig/s3r_uart_bsl.py`, the steps being:
 
-1. mass erase;
-2. write in 256-byte blocks, padded to the STM32U5's 16-byte quad-word;
-3. read every block back;
-4. reset through the pins;
-5. confirm the version over the dock UART.
+1. read infomem out over the bootloader, unless the image writes there itself;
+2. mass erase, which also clears the update records, as a dock flash is meant to;
+3. write in 256-byte blocks, padded to the STM32U5's 16-byte quad-word;
+4. read every block back;
+5. write infomem back, and read it back;
+6. reset through the pins;
+7. confirm the version over the dock UART.
 
 STM32CubeProgrammer can do the same after the entry pulse:
 `-c port=COMn br=115200 P=EVEN noinit=1`.
