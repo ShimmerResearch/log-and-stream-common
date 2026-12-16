@@ -140,6 +140,11 @@ class BenchCase(unittest.TestCase):
         try:
             self.close_links()
             if not self.unit_ok():
+                if not b.usb_present() and not b.dfu_present():
+                    # no USB at all: record where the unit is before recovery changes it
+                    # (DEV-1316 in ST's ROM, a boot-stage reset loop, or something else)
+                    b.capture_stuck("teardown_no_usb")
+                    b.probe_reset_loop()
                 b.say("the unit is not back on the build under test: putting it back")
                 if not self.go_back():
                     b.recover()
@@ -307,8 +312,9 @@ class BenchCase(unittest.TestCase):
         dev1316 = (not b.dfu_present() and gahbcfg == 0 and dctl & 0x2
                    and "did NOT run" in verdict)
         if not dev1316:
+            _, loop = b.probe_reset_loop()
             self.fail(f"{tag}: not back on USB after the DFU Go, and not DEV-1316's signature "
-                      f"(an option 1 failure); {otg}; {verdict} (see capture_not_back_{tag}.txt)")
+                      f"(an option 1 failure); {otg}; {verdict}; {loop} (see capture_not_back_{tag}.txt)")
         event = {"case": tag, "form": "lost jump: no USB, GAHBCFG 0, SDIS set, boot stage not run",
                  "otg": otg, "verdict": verdict, "t": time.time()}
         b.say(f"DEV-1316 (no USB presence after Go) in {tag}: ST-Link reset")
@@ -394,6 +400,7 @@ class G1BootStage(BenchCase):
         b.ev.log("handoff_before_0x09", raw=raw, text=h.text())
         b.enter_st_bootloader(1)
         self.assertTrue(b.wait_dfu(True), "ST's DFU did not appear after 0x09")
+        n1316 = len(b.dev1316)
         b.arm_handoff()
         b.dfu_flash(b.cfg.release_hex)
         self.assert_back_after_dfu("migrate")
@@ -402,6 +409,8 @@ class G1BootStage(BenchCase):
         self.assertIsNotNone(cap, "no capability after migrating")
         self.assertEqual(cap.layout, b.cfg.layout)
         self.assert_settled(out, b.release_version)
+        # option 1: ST's Go jumps into the boot stage, which resets once first (undocked)
+        self.assert_reset_after_jump(n1316)
         self.assert_invariants(out.status, changed={"boot", 1, 2, 3})
         if out.status.route is not None:
             # The old firmware entered ST's bootloader itself, so the boot stage left no marker:
@@ -831,12 +840,16 @@ class G3UsbUpdate(BenchCase):
             fl = fwu.FwuLink(d)
             with self.subTest("too large"):
                 self.assert_result(fl.start_raw(self.cap.max_image + 16, newer.version, newer.crc), fwu.TOO_LARGE, "too large")
-            if older >= fwu.FLOOR:
+            if older >= fwu.FLOORS[self.cap.layout]:
                 with self.subTest("older"):
                     self.assert_result(fl.start_raw(img.length, older, img.crc), fwu.OLDER, "older")
-            with self.subTest("below floor"):
-                self.assert_result(fl.start_raw(img.length, (1, 0, 0), img.crc, fwu.FLAG_ALLOW_OLDER),
-                                   fwu.BELOW_FLOOR, "below the floor, allow-older set")
+            floor = fwu.FLOORS[self.cap.layout]
+            just_below = (floor[0], floor[1], floor[2] - 1) if floor[2] else (floor[0], floor[1] - 1, 255)
+            for what, ver in (("below floor", (1, 0, 0)), ("one below the floor", just_below)):
+                with self.subTest(what):
+                    self.assert_result(fl.start_raw(img.length, ver, img.crc, fwu.FLAG_ALLOW_OLDER),
+                                       fwu.BELOW_FLOOR, f"{fwu.version_text(ver)}, allow-older set "
+                                       f"(floor {fwu.version_text(floor)})")
             with self.subTest("no session"):
                 self.assert_result(fl.data(0, img.data[:fb.BLOCK_USB]), fwu.NO_SESSION, "data with no session")
             with self.subTest("bad length: image length not a multiple of 16"):
@@ -1008,12 +1021,26 @@ class G3UsbUpdate(BenchCase):
 
     @case("fwu.g3.on_trial")
     def test_on_trial(self):
-        """Start while the new image is still on trial: result 7."""
+        """Start or Abort after End: result 1 (busy), nothing changed. Start while the new
+        image is still on trial: result 7."""
         b = self.bench
         img = self.newer()
         self.send_no_end(img)
-        self.end_usb()
-        t_end = time.monotonic()
+        with b.usb() as d:
+            fl = fwu.FwuLink(d)
+            self.assert_result(fl.end(), fwu.OK, "End")
+            t_end = time.monotonic()
+            # option 1 from fw 27414f1a: until the reset after End, Start and Abort answer busy
+            # and leave the recorded install alone. The reset comes about 2 s after End
+            try:
+                after = [("Start", fl.start(img)), ("Abort", fl.abort())]
+            except (fwu.FwuError, fwu.DockError, OSError) as e:
+                after = []
+                b.say(f"the unit reset before Start/Abort after End could be sent: {e}")
+        for what, st in after:
+            b.say(f"{what} after End: {st.text()}")
+            self.check(st.result == fwu.BUSY and st.session == fwu.SESSION_VERIFIED,
+                       f"{what} after End: expected busy (1) with the install kept, got {st.text()}")
         self.wait_on_trial()
         with b.usb() as d:
             st = fwu.FwuLink(d).start(img)

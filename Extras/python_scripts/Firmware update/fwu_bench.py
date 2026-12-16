@@ -1112,6 +1112,40 @@ class Bench:
         raw = self.read(HANDOFF_ADDR, HANDOFF_SIZE)
         return raw.hex(), decode_handoff(raw)
 
+    def probe_reset_loop(self, samples: int = 6, gap_s: float = 1.5) -> tuple[bool, str]:
+        """Is a unit that shows no USB caught in a boot-stage reset loop? (DEV-699 review
+        finding 1: an NMI per flash double-ECC error that resets at every boot.) Samples the
+        PC (halting briefly) and the hand-off block. A loop: most PCs in the boot stage
+        (below slot A), the hand-off cause a software reset, and failedStarts not rising,
+        since only a slot's start counts one."""
+        pcs, causes, counts = [], [], []
+        for _ in range(samples):
+            try:
+                out = self._cli([*self._swd(), "-halt", "-coreReg"])
+                self.run()
+                m = [ln.split("=")[1].strip() for ln in out.splitlines() if ln.strip().startswith("PC")]
+                pcs.append(int(m[0], 16) if m else None)
+                _, h = self.handoff_clocked()
+                causes.append(h.reset_cause if h.valid else None)
+                counts.append(h.failed_starts if h.valid else None)
+            except (fwu.FwuError, ValueError, IndexError):
+                pcs.append(None)
+            time.sleep(gap_s)
+        in_boot = sum(1 for p in pcs if p is not None and fwu.BOOT_ADDR <= p < fwu.SLOT_A_ADDR)
+        seen = [c for c in counts if c is not None]
+        loop = (in_boot * 2 > len(pcs)
+                and any(c is not None and c & SOFTWARE_FLAG for c in causes)
+                and bool(seen) and max(seen) == min(seen))
+        text = ("PCs " + " ".join("?" if p is None else f"{p:#010x}" for p in pcs)
+                + f"; {in_boot}/{len(pcs)} in the boot stage; hand-off causes "
+                + " ".join("?" if c is None else f"{c:#010x}" for c in causes)
+                + f"; failedStarts {counts}")
+        verdict = ("boot-stage reset loop" if loop else "not a boot-stage reset loop") + f" ({text})"
+        self.say(verdict)
+        if self.ev:
+            self.ev.log("reset_loop_probe", loop=loop, pcs=pcs, causes=causes, failed_starts=counts)
+        return loop, verdict
+
     def wait_healthy(self, timeout_s: float = 120.0) -> bool:
         """Until the hand-off says no start is pending (failedStarts 0: the firmware has been
         healthy for 10 s, about 42 s after a reset on unit C). Resets faster than that count

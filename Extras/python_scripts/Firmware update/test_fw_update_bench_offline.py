@@ -409,6 +409,39 @@ class HandoffArming(unittest.TestCase):
         self.assertIn("cleared", self.verdict(b))
 
 
+class ResetLoopProbe(unittest.TestCase):
+    """Review finding 1's signature: PC in the boot stage, software resets, failedStarts flat."""
+
+    def bench(self, pc, cause, failed):
+        b = FakeSwdBench()
+        b.put_handoff(cause, 0, failed)
+        real = b._cli
+
+        def cli(args, timeout_s=120):
+            if "-coreReg" in args:
+                return f"R0       = 0x00000000\nPC       = {pc:#010X}\nSP       = 0x20001000\n"
+            return real(args, timeout_s)
+        b._cli = cli
+        return b
+
+    def probe(self, b):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return b.probe_reset_loop(samples=4, gap_s=0)
+
+    def test_boot_stage_pc_software_cause_flat_count_is_a_loop(self):
+        loop, text = self.probe(self.bench(0x080001A4, fb.SOFTWARE_FLAG, 0))
+        self.assertTrue(loop, text)
+        self.assertIn("boot-stage reset loop", text)
+
+    def test_st_rom_is_not_a_loop(self):
+        loop, _ = self.probe(self.bench(0x0BF924CC, fb.PIN_FLAG | fb.SOFTWARE_FLAG, 0))
+        self.assertFalse(loop, "DEV-1316's PC in ST's ROM is not the boot-stage loop")
+
+    def test_the_app_running_is_not_a_loop(self):
+        loop, _ = self.probe(self.bench(0x0801234C, fb.SOFTWARE_FLAG, 1))
+        self.assertFalse(loop)
+
+
 class InfomemToWrite(unittest.TestCase):
 
     def test_blank_unit_gets_the_master_copy(self):

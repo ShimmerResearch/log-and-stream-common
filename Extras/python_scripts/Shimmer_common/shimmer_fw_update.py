@@ -80,9 +80,10 @@ ROUTE_NAMES = {0: "none known", 1: "USB", 2: "Bluetooth", 3: "ST's bootloader", 
 ROUTE_NONE, ROUTE_USB, ROUTE_BT, ROUTE_ST_BOOTLOADER, ROUTE_DOCK = range(5)
 RUNNING_CONFIRMED, RUNNING_TRIAL, RUNNING_UNKNOWN = 0, 1, 2
 
-# The floor, as shimmer_fwu_session.h has it today (a placeholder until the first
-# boot-stage release). A test reads the real one off a refusal, not from here.
-FLOOR = (1, 1, 28)
+# The floor per layout, as shimmer_fwu_session.h has it (FWU_MIN_IMAGE_VERSION): option 1
+# (A/B) v1.01.030 from fw 5407f7aa / common 6ac6cfc; option 2 (copy-install) still v1.01.028.
+FLOORS = {LAYOUT_AB: (1, 1, 30), LAYOUT_COPY_INSTALL: (1, 1, 28)}
+FLOOR = FLOORS[LAYOUT_AB]
 
 # --- flash layout (shimmer_fwu_layout.h, both layouts) ---------------------------
 
