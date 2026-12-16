@@ -1222,25 +1222,33 @@ class G3UsbUpdate(BenchCase):
 
     @case("fwu.g3.dock_and_usb", how="P", needs=("dock",))
     def test_dock_and_usb(self):
-        """Dock UART and USB together (a build with DEV-1650): update commands only on USB."""
+        """Docked with USB-C already in (DEV-1650): USB-C keeps the link, so the dock UART stays
+        silent and the update commands are on USB only."""
+        # One wired link at a time (LogAndStream_setupDock): USB-C was connected first, so
+        # docking does not take the link, and the dock UART is never brought up. The earlier
+        # version of this case expected the dock to keep answering its version query; with
+        # DEV-1650 it answers nothing (unit C, 16 Dec 2026: COM37 silent for 15 s).
         b = self.bench
+        self.assertIsNotNone(b.capability(), "no update commands on USB before docking")
         b.prompt("Put the unit in its dock (dock USB to the PC) AND keep the USB-C cable plugged into the unit.")
         try:
+            heard = []
             with fwu.DockSerial(b.cfg.dock_port, dock=True) as d:
-                # The unit drops dock commands for a few seconds after it is docked (unit C,
-                # 16 Dec 2026: no reply 2 s after docking, then answers). Wait for the dock's
-                # usual version reply first, so silence below means "refused", not "not ready".
-                r, t_end = None, time.monotonic() + 20.0
-                while r is None:
-                    try:
-                        r = d.request(fwu.CMD_GET, 0x01, DOCK_VER)
-                    except fwu.DockError:
-                        if time.monotonic() > t_end:
-                            raise
-                        time.sleep(1.0)
-                self.assertEqual(r.code, fwu.CMD_RSP, "the dock did not answer as before")
-                self.assertIsNone(fwu.FwuLink(d).capability(), "the dock UART answered the update capability")
+                end = time.monotonic() + 15.0      # past the few seconds docking takes to settle
+                while time.monotonic() < end:
+                    for what, ask in (("its version", lambda: d.request(fwu.CMD_GET, 0x01, DOCK_VER)),
+                                      ("the update capability", lambda: fwu.FwuLink(d).capability())):
+                        try:
+                            heard.append((what, ask()))
+                        except fwu.DockError:
+                            pass
+                    time.sleep(1.0)
+            self.assertEqual(heard, [], f"the dock UART answered while USB-C owns the link: {heard[:2]}")
+            b.say("dock UART silent for 15 s: USB-C keeps the link (DEV-1650)")
             self.assertIsNotNone(b.capability(), "USB lost the update commands while docked")
+            st = b.status()
+            self.assertEqual((st.running, st.session), (fwu.RUNNING_CONFIRMED, fwu.SESSION_IDLE),
+                             f"the unit changed state when docked: {st.text()}")
         finally:
             b.prompt("Take the unit out of the dock (USB-C stays plugged in).")
 
