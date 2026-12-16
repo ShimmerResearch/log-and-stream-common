@@ -25,12 +25,18 @@ addresses go big-endian with an XOR checksum. The STM32U5's bootloader is
 protocol v3.1, product ID 0x481 (AN2606).
 
 What program() does, as Consensys does it:
-  1. mass erase. A Shimmer3R keeps its configuration and calibration in the
-     external EEPROM, not in internal flash, so the erase loses no settings;
-  2. write the image in 256-byte blocks, padded with 0xFF to the 16-byte
+  1. read infomem out (0x083F8000, 32 KB of internal flash: the unit's
+     configuration and calibration), unless the image itself writes there;
+  2. mass erase;
+  3. write the image in 256-byte blocks, padded with 0xFF to the 16-byte
      quad-word the STM32U5 programs in;
-  3. read every block back and compare (the protocol has no CRC command);
-  4. reset into the application through the pins.
+  4. read every block back and compare (the protocol has no CRC command);
+  5. write infomem back and read it back;
+  6. reset into the application through the pins.
+
+The mass erase also clears the firmware-update records (the status pages,
+SHIMMER3R_FIRMWARE_UPDATE.md), as a dock flash is meant to: the boot stage
+then adopts the image as a new one from outside.
 
 A failure leaves the unit in the bootloader with part of an image, which is
 safe: the next program() starts again from the erase.
@@ -61,6 +67,7 @@ BLOCK = 256                     # most bytes one READ_MEMORY or WRITE_MEMORY mov
 QUAD_WORD = 16                  # the STM32U5 programs flash 16 bytes at a time
 STM32U5_PID = 0x481             # STM32U59x/5Ax (AN2606)
 FLASH_START, FLASH_END = 0x08000000, 0x08400000   # 4 MB on the STM32U5A5VJ
+INFOMEM_START, INFOMEM_SIZE = 0x083F8000, 0x8000  # configuration and calibration (internal flash)
 APP_START = FLASH_START
 ERASE_TIMEOUT_S = 60.0          # a 4 MB mass erase; Consensys allows 20 tries of its wait
 BOOT_WAIT_S = 2.0               # after the reset, before the first dock command
@@ -289,9 +296,14 @@ class Bsl:
         self._address(addr, "GO")
 
 
+def _overlaps(segs, start: int, size: int) -> bool:
+    return any(a < start + size and start < a + len(d) for a, d in segs)
+
+
 def program(port: str, image: Path, baud: int = 115200, expect_pid: int | None = STM32U5_PID,
             log=print) -> dict:
-    """Mass-erase, write and read back `image`, then reset into it."""
+    """Keep infomem, mass-erase, write and read back `image`, put infomem back, then reset
+    into it."""
     segs = read_intel_hex(image)
     for addr, data in segs:
         if addr < FLASH_START or addr + len(data) > FLASH_END:
@@ -307,6 +319,14 @@ def program(port: str, image: Path, baud: int = 115200, expect_pid: int | None =
         if expect_pid is not None and pid != expect_pid:
             raise BslError(f"bootloader reports product ID {pid:#05x}, expected {expect_pid:#05x} "
                            "(not a Shimmer3R's STM32U5)")
+        keep = None
+        if not _overlaps(segs, INFOMEM_START, INFOMEM_SIZE):
+            log(f"reading infomem ({INFOMEM_SIZE} bytes at {INFOMEM_START:#010x})")
+            keep = b"".join(b.read(INFOMEM_START + o, BLOCK) for o in range(0, INFOMEM_SIZE, BLOCK))
+            if keep == b"\xff" * INFOMEM_SIZE:
+                keep = None
+                log("infomem is blank: nothing to put back")
+        t_keep = time.monotonic()
         log(f"ST bootloader v{ver >> 4}.{ver & 0xF}, product ID {pid:#05x}: mass erase")
         b.mass_erase()
         t_erase = time.monotonic()
@@ -321,9 +341,20 @@ def program(port: str, image: Path, baud: int = 115200, expect_pid: int | None =
                 raise BslError(f"verify failed at {addr + off:#010x}: flash {got[off]:#04x}, "
                                f"image {data[off]:#04x}")
         t_verify = time.monotonic()
+        if keep is not None:
+            log("writing infomem back")
+            for o in range(0, INFOMEM_SIZE, BLOCK):
+                chunk = keep[o:o + BLOCK]
+                if chunk != b"\xff" * BLOCK:
+                    b.write(INFOMEM_START + o, chunk)
+            for o in range(0, INFOMEM_SIZE, BLOCK):
+                if b.read(INFOMEM_START + o, BLOCK) != keep[o:o + BLOCK]:
+                    raise BslError(f"infomem did not read back as written at {INFOMEM_START + o:#010x}")
+        t_info = time.monotonic()
         b.exit_to_app()
     return {"bytes": total, "blocks": len(writes), "bsl_version": f"{ver >> 4}.{ver & 0xF}",
-            "pid": f"{pid:#05x}", "erase_s": round(t_erase - t0, 1),
+            "pid": f"{pid:#05x}", "infomem_kept": keep is not None,
+            "infomem_s": round((t_keep - t0) + (t_info - t_verify), 1), "erase_s": round(t_erase - t_keep, 1),
             "write_s": round(t_write - t_erase, 1), "verify_s": round(t_verify - t_write, 1),
             "seconds": round(time.monotonic() - t0, 1)}
 
