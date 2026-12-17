@@ -1974,6 +1974,11 @@ void ShimBt_updateCalibDumpFile(void)
   {
     if (!shimmerStatus.docked)
     {
+      /* The card may be off here: a Shimmer3R's SD file transfer switches it
+       * off on a BT disconnect if it was the one that switched it on, and it
+       * stays off until something powers it. Writing to it as it is stalls in
+       * the card driver for minutes, with Bluetooth unanswered (DEV-1742).
+       * ShimCalib_ram2File() holds the card, which powers it (DEV-1746). */
       ShimCalib_ram2File();
     }
     else
@@ -2892,8 +2897,10 @@ void ShimBt_handleBtRfCommStateChange(uint8_t isConnected)
 
     ShimBt_setDataRateTestState(0);
 
-    /* Drop any SD file transfer silently - there is no link to report on */
-    ShimSdFileTransfer_reset();
+    /* Drop any SD file transfer silently - there is no link to report on. This
+     * can be the CYW20820 UART ISR, so it only asks for the release, and the
+     * task loop closes the file and powers the card down (DEV-1746). */
+    ShimSdFileTransfer_onBtDisconnect();
 
     ShimBt_clearBtTxBuf(0);
 

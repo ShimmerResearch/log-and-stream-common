@@ -366,9 +366,33 @@ FRESULT f_stat(const TCHAR *path, FILINFO *fno)
 
 SENSINGTypeDef sensing;
 
+/* How the card was powered: by the rail alone, or by the full bring-up */
+static uint32_t sdRailOns;
+static uint32_t sdBringUps;
+
 void Board_setSdPower(uint8_t state)
 {
+  if (state)
+  {
+    sdRailOns++;
+  }
   shimmerStatus.sdPowerOn = state;
+}
+
+/* As the Shimmer3R's: it ends with the card powered */
+void Board_sd2Mcu(void)
+{
+  sdBringUps++;
+  shimmerStatus.sdPowerOn = 1;
+}
+
+/* log_and_stream_common.c's, which the suite does not link */
+static uint32_t sdPowerOffs;
+
+void LogAndStream_sdPowerOffForMcu(void)
+{
+  sdPowerOffs++;
+  shimmerStatus.sdPowerOn = 0;
 }
 
 static uint32_t tasksSet;
@@ -535,6 +559,7 @@ static void session_start(Session *s, uint32_t baseTs, uint32_t fileCrTs)
   card_reset();
   card.recBaseTs = baseTs;
   hostStub_reset();
+  ShimSdPower_init();
   memset(&sensing, 0, sizeof(sensing));
   sensing.dataLen = (uint8_t) (REC_LEN + 1U);
   shimmerStatus.sdSyncEnabled = 0;
@@ -1117,6 +1142,60 @@ static void test_session_number_skips_audio_folders(void)
   audioSessions = 0;
 }
 
+/* DEV-1742. A Shimmer3R's SD file transfer cuts the card's power when the
+ * Bluetooth link drops, with the SDMMC peripheral and FatFs still holding the
+ * card as mounted. A log started after that powered the rail alone, and its
+ * first writes stalled the main loop for minutes. A card that is off gets the
+ * full bring-up; a card that is on is left alone. */
+static void test_log_start_brings_an_off_card_up_fully(void)
+{
+  Session s;
+
+  testCase("a log start with the card off does the full bring-up, not the rail "
+           "alone");
+  rng = 37;
+
+  sdRailOns = 0;
+  sdBringUps = 0;
+  sdPowerOffs = 0;
+  session_start(&s, 0, 0); /* leaves the card off before ShimSdDataFile_fileInit() */
+  expectU("one full bring-up", sdBringUps, 1);
+  expectU("the rail was not switched on by itself", sdRailOns, 0);
+  expectU("the card is on", shimmerStatus.sdPowerOn, 1);
+  expectU("the log holds the card", ShimSdPower_holds(), SD_HOLD_LOGGING);
+  session_stop(&s);
+
+  /* The close gives the hold back. The stop is still under way then, so
+   * nothing is switched off: the card stays on for whatever runs after the
+   * stop - the sdlog.cfg and calibration sync among them - and the next
+   * release that finds no holds, or the dock, deals with it. */
+  shimmerStatus.sensing = 1;
+  ShimSdDataFile_close();
+  expectU("the close gave the hold back", ShimSdPower_holds(), 0);
+  expectU("while sensing: not switched off", sdPowerOffs, 0);
+  expectU("the card is still on", shimmerStatus.sdPowerOn, 1);
+  shimmerStatus.sensing = 0;
+
+  sdRailOns = 0;
+  sdBringUps = 0;
+  shimmerStatus.sdPowerOn = 1;
+  LogAndStream_sdPowerOnForMcu();
+  expectU("a card already on gets no bring-up", sdBringUps, 0);
+  expectU("and no rail switch", sdRailOns, 0);
+
+  /* Docked or on USB-C the card is the host's: the bring-up would take it */
+  shimmerStatus.sdPowerOn = 0;
+  shimmerStatus.docked = 1;
+  LogAndStream_sdPowerOnForMcu();
+  shimmerStatus.docked = 0;
+  shimmerStatus.usbPluggedIn = 1;
+  LogAndStream_sdPowerOnForMcu();
+  shimmerStatus.usbPluggedIn = 0;
+  expectU("docked or on USB: no bring-up", sdBringUps, 0);
+  expectU("docked or on USB: no rail switch", sdRailOns, 0);
+  expectU("docked or on USB: the card stays off", shimmerStatus.sdPowerOn, 0);
+}
+
 int main(void)
 {
   printf("SD writer (Shimmer3R), NUM_SDWRBUF = %u, record %u B\n\n",
@@ -1137,6 +1216,7 @@ int main(void)
   test_dock_change_outranks_the_data_path();
   test_session_number_skips_event_folders();
   test_session_number_skips_audio_folders();
+  test_log_start_brings_an_off_card_up_fully();
 
   card_reset();
   return hostTestReport("sd_data_file");
