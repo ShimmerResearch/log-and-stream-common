@@ -163,27 +163,49 @@ Shimmer3 ([SHIMMER3_BUILD_AND_PROGRAMMING.md](SHIMMER3_BUILD_AND_PROGRAMMING.md)
 
 ### 4.1 SD card
 
-Powered on demand rather than continuously:
+**Every user of the card holds it while it uses it.** `SDCard/shimmer_sd_power.h`
+keeps one bit per user. `ShimSdPower_acquire(hold)` takes the bit and switches
+a card that is off on; `ShimSdPower_release(hold)` gives the bit back and
+switches the card off once no bit is left. Both are for task context only.
 
-| Call site | Action |
-|---|---|
-| `ShimSdDataFile_fileInit` | On, if it was off |
-| `ShimConfig_loadSensorConfigAndCalib` | On, if it was off, to read configuration |
-| `ShimSdCfgFile_generate` | On if it was off. Shimmer3: then back to how it was. Shimmer3R: left on |
-| `ShimSdCfgFile_readSdConfiguration` | On, if it was off, and left on |
-| `ShimBt_updateCalibDumpFile` | On, if it was off, and left on, to write the calibration file after a Bluetooth calibration command |
-| SD file transfer access check (Shimmer3R) | On, if it was off |
-| `LogAndStream_setupUndock` | Off, as a power cycle before the card is handed back to the MCU |
-| SD file transfer release (Shimmer3R) | Off, only if the transfer's access check switched it on |
+| Hold | Taken | Given back |
+|---|---|---|
+| `SD_HOLD_UNDOCKED` | `LogAndStream_setupUndock`, after its bring-up | Only when the dock or USB-C takes the card |
+| `SD_HOLD_LOGGING` | `ShimSdDataFile_fileInit` | `ShimSdDataFile_close` |
+| `SD_HOLD_FILE_TRANSFER` (Shimmer3R) | The SD file transfer's access check, every command | The transfer's release, in the task loop after a Bluetooth disconnect |
+| `SD_HOLD_INFO_SYNC` | `LogAndStream_syncConfigAndCalibOnSd`, and the boot-time block in `ShimConfig_loadSensorConfigAndCalib` | At the end of either, so the file holds inside it do not switch the card on and off for each file |
+| `SD_HOLD_CFG_WRITE` | `ShimSdCfgFile_generate` | At the end of the write |
+| `SD_HOLD_CFG_READ` | `ShimSdCfgFile_readSdConfiguration` | After the read, which can itself write the file (its own bit) |
+| `SD_HOLD_CALIB_FILE` | `ShimCalib_file2Ram`, `ShimCalib_ram2File` (and so `ShimBt_updateCalibDumpFile` after a Bluetooth calibration command) | At the end of the read or write |
 
-Every "on" row goes through `LogAndStream_sdPowerOnForMcu()`
-(`log_and_stream_externs.h`). It does nothing when the card is already on, or
-on a Shimmer3R that is docked or on USB-C, where the card is the host's.
+**A hold is a bit, not a count.** Taking a hold already held, or giving back one
+not held, changes nothing, so a repeated or missed call can never leave a count
+that switches the card off under another user. Code that calls another user's
+code takes a bit of its own, as the sync does.
 
-**A Shimmer3R keeps the card on while undocked.** `LogAndStream_setupUndock()`
-ends in a full bring-up and nothing switches the card off afterwards, except a
-file transfer that found it off and powered it itself. So on a Shimmer3R the
-"on" rows normally find the card on already.
+**A release switches nothing off** while the unit is sensing or logging, or
+while the card is not the MCU's: docked, and on a Shimmer3R on USB-C or with
+`sdOwner` not the MCU. The dock and USB-C hand-overs drop every hold
+(`ShimSdPower_dropAll()`) and drive the card themselves.
+
+**Powering on** goes through `LogAndStream_sdPowerOnForMcu()`
+(`log_and_stream_externs.h`). It does nothing when the card is already on, or on
+a Shimmer3R that is docked or on USB-C, where the card is the host's.
+
+**Powering off** goes through `LogAndStream_sdPowerOffForMcu()`
+(`log_and_stream_common.c`), its inverse. On a Shimmer3R: unmount, abort and
+de-initialise SDMMC1, then the rail, so whatever powers the card next starts
+from a known state. On a Shimmer3: the rail alone, as the rail alone powers it
+there, with the volume left registered.
+
+**The card stays on while undocked, as it always has.** `SD_HOLD_UNDOCKED` is
+held from the undock's bring-up until the dock or USB-C takes the card, so in
+normal use no release switches the card off. It is off while undocked only for
+a card inserted after the undock, which nothing held at the undock. Each user
+then switches it on for its own use, and the last one off again; a log's close
+leaves it on, because the stop is still under way, and the next release that
+finds no holds switches it off. Powering the card on demand while undocked, for
+the idle current, would mean the undock not taking `SD_HOLD_UNDOCKED`.
 
 > **On a Shimmer3R, a card that is off needs the full bring-up, not the rail
 > alone.** The SDMMC peripheral and FatFs keep their state from before the card
@@ -191,21 +213,35 @@ file transfer that found it off and powered it itself. So on a Shimmer3R the
 > and mounted, and the next write stalls in the card driver with the main loop
 > stuck behind it.
 >
-> - **The helper** calls `Board_sd2Mcu()` on a Shimmer3R: unmount, peripheral
->   reset, power cycle, identify, mount. It blocks for a few hundred
->   milliseconds, so it is for task context only. A Shimmer3 keeps the rail
->   alone.
-> - **The file-transfer release** on a Bluetooth disconnect runs in the UART
->   interrupt, so it switches the card off without unmounting it. It is the one
->   thing that leaves the card off, and still mounted, while undocked, and it
->   does so only for a card the transfer powered. See
+> - **The power-on** calls `Board_sd2Mcu()` on a Shimmer3R: unmount, peripheral
+>   reset, power cycle, identify, mount. It blocks for about half a second
+>   (below), so it is for task context only. A Shimmer3 keeps the rail alone.
+> - **What it costs**, measured on two units (DEV-1746): a command that finds
+>   the card off answers about 0.47 s later than one that finds it on. Of that,
+>   292 ms is fixed waits in `Board_sd2Mcu()`: 120 ms before the rail goes off,
+>   120 ms off, `SD_MCU_STABILIZE_MS` (50 ms) after, and a 2 ms peripheral
+>   reset. The card's own identification and the mount take the other 175 ms
+>   or so.
+> - **The waits are not what makes it work for a card that answers.** Cut to
+>   20/20/10 ms, then 0/1/0 ms, every bring-up still succeeded (22 per setting
+>   over the two units), in 0.28 s and 0.23 s. Such a card is reset by its
+>   first command, CMD0, whether or not the rail fell. Only a real power cycle
+>   recovers a card that no longer answers, and the SD specification asks for
+>   the supply below 0.5 V for at least 1 ms for one. Nobody has measured how
+>   long this rail takes to get there, so shortening the off time needs a
+>   scope on the card's supply first.
+> - **The power-off unmounts and de-initialises first**, so nothing is left
+>   unpowered and still mounted. The SD file transfer's release used to switch
+>   the card off from the UART interrupt, where it could not unmount; it now
+>   runs in the task loop. See
 >   [SHIMMER3R_SD_FILE_TRANSFER.md](SHIMMER3R_SD_FILE_TRANSFER.md) §2.1.
-> - **`ShimSdCfgFile_generate` leaves the card on** on a Shimmer3R. Switching it
->   back off would recreate that unpowered, still-mounted card for the next
->   user, and the calibration file reads power nothing.
 > - **What it looked like:** a device that appeared dead after a second
 >   file-transfer connection, and a logging start after a transfer that left
 >   the unit unanswering for minutes with the SD error set (DEV-1742).
+> - **A card that stops answering** is bounded by the Shimmer3R card driver:
+>   each wait gives up after 5 s, and once one has, every later access fails at
+>   once until the next bring-up (`shimmer3r-firmware`,
+>   `FATFS/Target/sd_diskio.c`, DEV-1746).
 
 ### 4.2 Expansion board
 
@@ -289,6 +325,10 @@ A caution from experience rather than from the source:
 > device in an unexpected state rather than falling back to defaults.
 
 ## Still unverified / not found in code
+
+- **How fast the Shimmer3R's SD rail falls** when `Board_sdPowerCycle()`
+  switches it off, and so how long the off time must be for a real power cycle
+  (§4.1). Needs a scope on the card's supply.
 
 - ~~The actual low-power modes used~~ — resolved. **Shimmer3**:
   `__bis_SR_register(LPM3_bits + GIE)` — LPM3, ACLK (32 kHz) running, so the

@@ -78,22 +78,24 @@ static char xferFilPath[SD_FT_MAX_PATH_LEN + 1];
  * path re-arms TASK_SD_FILE_TRANSFER when space frees up */
 static volatile uint8_t waitingForTxSpace;
 
-/* Set once this module has switched the SD card on, so ShimSdFileTransfer_reset()
- * knows to switch it off again when the device is otherwise idle. Never set for
- * a card that was already on: the release puts back the state the transfer
- * found, as ShimSdCfgFile_generate() does, and does not switch off a card that
- * the undock left powered and mounted for everything else. volatile because
- * the release CAN run in ISR context - a BT disconnect reaches
- * ShimSdFileTransfer_reset() from the CYW20820 UART DMA RX-complete callback -
- * while the acquire always runs in task context, and the compiler must not
- * cache the flag across the two. Same reasoning as waitingForTxSpace below.
+/* Set by ShimSdFileTransfer_onBtDisconnect(), and cleared by the task loop when
+ * it does the release the disconnect asked for (DEV-1746).
  *
- * The release is not ISR-only. ShimSdFileTransfer_run() also resets, from the
- * task loop, whenever it is scheduled with the link already gone. Only the ISR
- * caller constrains what the release may do, so the comments on the release
- * path are written for that case; they describe the tightest caller, not the
- * only one. */
-static volatile uint8_t sdPowerRequested;
+ * The disconnect arrives in an ISR - the CYW20820 UART DMA RX-complete
+ * callback, through ShimBt_handleBtRfCommStateChange() - and the release must
+ * not run there. Closing the read handle is a FatFs call, and switching the
+ * card off cleanly means an unmount and an SDMMC1 de-init. FatFs is not
+ * reentrant (_FS_REENTRANT is 0) and the ISR can land in the middle of the task
+ * loop's own FatFs call. That would be this module's f_read() today, and the
+ * logging file's f_write() once a transfer may run while recording (DEV-968).
+ * Releasing from the ISR also meant cutting the rail with no unmount, leaving
+ * FatFs and SDMMC1 holding an unpowered card as mounted (DEV-1742).
+ *
+ * So the ISR sets this and schedules TASK_SD_FILE_TRANSFER, and every
+ * task-context entry point below completes a waiting release before it does
+ * anything else. Its last state then never leaks into the next session's.
+ * volatile: written in the ISR, read in the task loop. */
+static volatile uint8_t releasePending;
 
 /* Worst case two frames are owed at once: SUPERSEDED for an in-flight
  * window plus the verdict for the READ that displaced it */
@@ -173,11 +175,52 @@ static void sdFtCloseXferFil(void)
   }
 }
 
-/* Gate every SD access on card ownership and the v1 idle-only policy.
- * Powers the card up if it is off, and only then takes the rail, so the release
- * puts back what the transfer found (as the sdlog.cfg write does). */
+/* Silent teardown: close the cached file, drop any active window and pending
+ * status frames without emitting anything, and switch off a card this module
+ * switched on, if nothing else could be using it.
+ *
+ * Task context only - see releasePending. Being there is what lets the card go
+ * off cleanly: unmounted, SDMMC1 de-initialised, then the rail. Whatever powers
+ * it next starts from a known state, and anything that reaches FatFs without
+ * powering it first fails at once rather than waiting out the card driver's
+ * timeout. */
+static void sdFtRelease(void)
+{
+  sdFtCloseXferFil();
+  sdFtState = SD_FT_STATE_IDLE;
+  pendingStatusCount = 0;
+  waitingForTxSpace = 0;
+
+  /* Switches the card off only if nothing else holds it, so a card the undock
+   * left on (SD_HOLD_UNDOCKED) stays on, and one this session switched on goes
+   * off. Never while sensing or logging - sdLogging as well as sensing, so a
+   * transfer's teardown can never take the card from under a recording,
+   * whichever flag a future start sequence sets first (DEV-968 item 6) - nor
+   * while the card is the dock's or USB's (SDCard/shimmer_sd_power.c). */
+  ShimSdPower_release(SD_HOLD_FILE_TRANSFER);
+}
+
+/* Task context only: do the release a BT disconnect asked for, if one is
+ * waiting. Every task-context entry point calls this before it touches the
+ * module's state, so a release the task loop has not got to yet can never
+ * act on the next session's window or card. */
+static void sdFtCompletePendingRelease(void)
+{
+  if (releasePending)
+  {
+    releasePending = 0;
+    sdFtRelease();
+  }
+}
+
+/* Gate every SD access on card ownership and the v1 idle-only policy, and hold
+ * the card for the session, powering it up if it is off. */
 static uint8_t sdFtAccessCheck(void)
 {
+  uint8_t cardWasOff;
+
+  sdFtCompletePendingRelease();
+
   LogAndStream_checkSdInSlot();
 
   if (shimmerStatus.docked || shimmerStatus.usbPluggedIn || shimmerStatus.sdOwner != SD_OWNER_MCU
@@ -189,47 +232,37 @@ static uint8_t sdFtAccessCheck(void)
   {
     return SD_FT_STATUS_BUSY;
   }
-  /* Only a card that is off is this module's to power, and so to release.
+  /* The session holds the card from its first command to the release
+   * (SDCard/shimmer_sd_power.h). Taking a hold already held changes nothing,
+   * so every command takes it.
    *
-   * A Shimmer3R keeps the card powered and mounted from the undock onwards
-   * (LogAndStream_setupUndock() ends in Board_sd2Mcu()), so it is normally on
-   * here, and then this module leaves its power alone. This used to take the
-   * rail whatever it found, so every transfer session ended with the card
-   * switched off on the BT disconnect - with FatFs and SDMMC1 still holding it
-   * as mounted, because the release cannot unmount from the ISR. The next user
-   * that restored only the rail, the log start among them, then stalled in the
-   * card driver for minutes with Bluetooth unanswered (DEV-1742).
+   * A Shimmer3R keeps the card powered and mounted from the undock onwards,
+   * under the undock's own hold, so it is normally on here, and the release
+   * then leaves it on. The transfer used to switch the card off at every
+   * disconnect whatever it found - with FatFs and SDMMC1 still holding it as
+   * mounted, because that release ran in the ISR. The next user that restored
+   * only the rail, the log start among them, then stalled in the card driver
+   * for minutes with Bluetooth unanswered (DEV-1742).
    *
-   * A card that is off - one inserted after the undock, or one this module
-   * released at the end of an earlier session - gets the full bring-up, not the
-   * rail back and a re-mount: LogAndStream_sdPowerOnForMcu() says why. That
-   * blocks for a few hundred ms, so it is for task context only, which the
-   * command path is. The release is not, which is why it stays a bare
-   * Board_setSdPower(0) - see the comment there, and DEV-966 for hoisting it
-   * out of the ISR path entirely. */
-  if (!shimmerStatus.sdPowerOn)
+   * A card that is off - one inserted after the undock, or one an earlier
+   * session switched off - gets the full bring-up, not the rail back and a
+   * re-mount: LogAndStream_sdPowerOnForMcu() says why. That blocks for a few
+   * hundred ms, so it is for task context only, which the command path is. So
+   * is the release, which unmounts and de-initialises the card before
+   * switching it off (sdFtRelease()). */
+  cardWasOff = !shimmerStatus.sdPowerOn;
+  ShimSdPower_acquire(SD_HOLD_FILE_TRANSFER);
+  if (cardWasOff)
   {
-    LogAndStream_sdPowerOnForMcu();
-
-    /* We own the rail from here, whatever the bring-up returned - so the
-     * release on disconnect has to know about it before anything below can
-     * bail out.
-     *
-     * Set after the bring-up and not before, deliberately: with the flag
-     * already up, a disconnect ISR landing mid-bring-up would call
-     * Board_setSdPower(0) and cut power to a card the task loop is still
-     * initialising. */
-    sdPowerRequested = 1;
-
-    /* The bring-up blocks for a few hundred ms, so a disconnect can land in the
-     * middle of it - and that disconnect's ShimSdFileTransfer_reset() saw the
-     * flag still 0 and left the rail alone. If this command now returns a
-     * status instead of scheduling TASK_SD_FILE_TRANSFER, nothing comes back
-     * for the rail and the card stays powered until the next BT session ends.
-     * Release it here, in task context, where doing so is unambiguously safe. */
-    if (!shimmerStatus.btConnected)
+    /* The bring-up blocks for a few hundred ms, so the link can drop in the
+     * middle of it. The disconnect only flagged the release; do it now, in task
+     * context, rather than read a card nobody is waiting for - and rather than
+     * carry the old link's release into a command that a fast reconnect might
+     * send next. */
+    if (releasePending || !shimmerStatus.btConnected)
     {
-      ShimSdFileTransfer_reset();
+      releasePending = 0;
+      sdFtRelease();
       return SD_FT_STATUS_SD_UNAVAILABLE;
     }
 
@@ -392,60 +425,24 @@ void ShimSdFileTransfer_init(void)
   xferFilPath[0] = '\0';
 
   waitingForTxSpace = 0;
-  sdPowerRequested = 0;
+  releasePending = 0;
   pendingStatusCount = 0;
 }
 
-void ShimSdFileTransfer_reset(void)
+void ShimSdFileTransfer_onBtDisconnect(void)
 {
-  sdFtCloseXferFil();
-  sdFtState = SD_FT_STATE_IDLE;
-  pendingStatusCount = 0;
-  waitingForTxSpace = 0;
-
-  if (sdPowerRequested)
-  {
-    sdPowerRequested = 0;
-    /* Only actively power the card down when nothing else could be using
-     * it; the dock/USB paths manage card power themselves */
-    if (!shimmerStatus.sensing && !shimmerStatus.docked
-        && !shimmerStatus.usbPluggedIn && shimmerStatus.sdOwner == SD_OWNER_MCU)
-    {
-      /* Deliberately no unmount and no settle delay here. This function has
-       * two callers and one of them is an ISR: a BT disconnect arrives via the
-       * CYW20820 UART DMA RX-complete callback, where a blocking delay could
-       * stall or deadlock against SysTick. The other caller,
-       * ShimSdFileTransfer_run() finding the link already gone, is the task
-       * loop and could afford one - but the code here has to hold for the
-       * tighter of the two, so it is written for the ISR. The card comes off
-       * here still mounted as far as FatFs and SDMMC1 know, and is wrong for
-       * anything that only restores the rail: whatever powers it next must
-       * use LogAndStream_sdPowerOnForMcu(), the full bring-up. FatFs syncs
-       * the volume itself after the read/delete operations this module
-       * performs, so there is no dirty state to flush.
-       *
-       * Reached only when this module switched the card on (see
-       * sdFtAccessCheck()), so a card the undock left on stays on.
-       *
-       * Note this function ALREADY calls FatFs from the ISR path, via
-       * sdFtCloseXferFil() -> f_close() at the top of this function -
-       * pre-existing, not introduced here, and left alone to keep this fix
-       * minimal. Hoisting the whole release into task context (which fixes
-       * that too) is DEV-966. */
-      Board_setSdPower(0);
-    }
-  }
+  /* ISR context: flag it and leave it to the task loop - see releasePending */
+  releasePending = 1;
+  ShimTask_set(TASK_SD_FILE_TRANSFER);
 }
 
 void ShimSdFileTransfer_abort(uint8_t xferStatus)
 {
+  sdFtCompletePendingRelease();
   sdFtCloseXferFil();
 
-  if (xferStatus == SD_FT_XFER_SD_LOST)
-  {
-    /* Card is being handed to the dock/USB which power-cycles it itself */
-    sdPowerRequested = 0;
-  }
+  /* For SD_FT_XFER_SD_LOST the card is being handed to the dock or USB, which
+   * power-cycles it itself and drops every hold (ShimSdPower_dropAll()) */
 
   if (sdFtState == SD_FT_STATE_STREAMING)
   {
@@ -486,6 +483,8 @@ void ShimSdFileTransfer_startRead(uint8_t *argsPtr)
   uint16_t blockLen = u16FromLe(&argsPtr[8]);
   uint8_t pathLen = argsPtr[10];
   uint8_t access;
+
+  sdFtCompletePendingRelease();
 
   sessionIdCounter++;
 
@@ -544,9 +543,12 @@ void ShimSdFileTransfer_run(void)
   uint8_t blocksThisPass = 0;
   FRESULT res;
 
-  if (!shimmerStatus.btConnected)
+  /* The disconnect scheduled this task to do its release; a link found gone
+   * with no release asked for is released all the same */
+  if (releasePending || !shimmerStatus.btConnected)
   {
-    ShimSdFileTransfer_reset();
+    releasePending = 0;
+    sdFtRelease();
     return;
   }
 
@@ -643,6 +645,15 @@ void ShimSdFileTransfer_run(void)
       sdFtState = SD_FT_STATE_IDLE;
       sdFtQueueStatus(windowSessionId, SD_FT_XFER_FS_ERROR, readOffset);
       sdFtEmitPendingStatusFrames();
+      return;
+    }
+
+    /* The link dropped during this pass - most likely during the read, the
+     * longest step. The disconnect has scheduled this task again, and the
+     * release runs there; push nothing more for a host that has gone. The
+     * block is not lost: readOffset has not moved. */
+    if (releasePending)
+    {
       return;
     }
 
@@ -900,7 +911,7 @@ void ShimSdFileTransfer_init(void)
 {
 }
 
-void ShimSdFileTransfer_reset(void)
+void ShimSdFileTransfer_onBtDisconnect(void)
 {
 }
 

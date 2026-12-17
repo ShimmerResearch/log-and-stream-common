@@ -386,6 +386,15 @@ void Board_sd2Mcu(void)
   shimmerStatus.sdPowerOn = 1;
 }
 
+/* log_and_stream_common.c's, which the suite does not link */
+static uint32_t sdPowerOffs;
+
+void LogAndStream_sdPowerOffForMcu(void)
+{
+  sdPowerOffs++;
+  shimmerStatus.sdPowerOn = 0;
+}
+
 static uint32_t tasksSet;
 
 uint8_t ShimTask_NORM_set(TaskId_t task_id)
@@ -550,6 +559,7 @@ static void session_start(Session *s, uint32_t baseTs, uint32_t fileCrTs)
   card_reset();
   card.recBaseTs = baseTs;
   hostStub_reset();
+  ShimSdPower_init();
   memset(&sensing, 0, sizeof(sensing));
   sensing.dataLen = (uint8_t) (REC_LEN + 1U);
   shimmerStatus.sdSyncEnabled = 0;
@@ -1147,11 +1157,24 @@ static void test_log_start_brings_an_off_card_up_fully(void)
 
   sdRailOns = 0;
   sdBringUps = 0;
+  sdPowerOffs = 0;
   session_start(&s, 0, 0); /* leaves the card off before ShimSdDataFile_fileInit() */
   expectU("one full bring-up", sdBringUps, 1);
   expectU("the rail was not switched on by itself", sdRailOns, 0);
   expectU("the card is on", shimmerStatus.sdPowerOn, 1);
+  expectU("the log holds the card", ShimSdPower_holds(), SD_HOLD_LOGGING);
   session_stop(&s);
+
+  /* The close gives the hold back. The stop is still under way then, so
+   * nothing is switched off: the card stays on for whatever runs after the
+   * stop - the sdlog.cfg and calibration sync among them - and the next
+   * release that finds no holds, or the dock, deals with it. */
+  shimmerStatus.sensing = 1;
+  ShimSdDataFile_close();
+  expectU("the close gave the hold back", ShimSdPower_holds(), 0);
+  expectU("while sensing: not switched off", sdPowerOffs, 0);
+  expectU("the card is still on", shimmerStatus.sdPowerOn, 1);
+  shimmerStatus.sensing = 0;
 
   sdRailOns = 0;
   sdBringUps = 0;

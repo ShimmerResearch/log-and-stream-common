@@ -69,9 +69,12 @@
 
 void ShimSdFileTransfer_init(void);
 
-/* Silent teardown: close the cached file, drop any active window and pending
- * status frames without emitting anything (BT link gone or power policy). */
-void ShimSdFileTransfer_reset(void);
+/* The BT link has dropped. ISR-safe, and does no teardown itself: it flags
+ * the release and schedules TASK_SD_FILE_TRANSFER, and the task loop does the
+ * rest - close the cached file, drop any active window and pending status
+ * frames without emitting anything, and switch off a card this module powered
+ * (DEV-1746). Called from the CYW20820 UART DMA RX-complete callback. */
+void ShimSdFileTransfer_onBtDisconnect(void);
 
 /* Teardown + queue an SD_FILE_STATUS_RESPONSE frame carrying the given
  * SD_FT_XFER_* code (link still up: host abort, dock/USB preemption). Safe

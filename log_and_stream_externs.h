@@ -119,7 +119,9 @@ extern void manageReadBatt(uint8_t isBlockingRead);
 extern float samplingClockFreqGet(void);
 extern void Board_setSdPower(uint8_t state);
 
-/* Powers the SD card for the MCU when it is off. Task context only.
+/* Powers the SD card for the MCU when it is off. Task context only. Users of
+ * the card call ShimSdPower_acquire() (SDCard/shimmer_sd_power.h), which calls
+ * this; LogAndStream_sdPowerOffForMcu() is its inverse.
  *
  * On a Shimmer3R the rail alone is not enough. The SDMMC peripheral and FatFs
  * keep their state while the card is off, so they go on treating a card that
@@ -137,7 +139,8 @@ extern void Board_setSdPower(uint8_t state);
  * way.
  *
  * A Shimmer3 keeps the rail alone, as before. It has no SD file transfer to
- * cut the card's power between Bluetooth connections.
+ * cut the card's power between Bluetooth connections, and its card is off
+ * while undocked only when it was inserted after the undock.
  *
  * LANDMINE, safe only because _VOLUMES == 1: Board_sd2Mcu() calls
  * MX_FATFS_Init() -> FATFS_LinkDriver(), whose body is guarded by
