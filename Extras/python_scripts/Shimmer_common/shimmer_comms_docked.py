@@ -50,6 +50,7 @@ class UartProperty:
         # DEVICE_BOOT = 0x08  # Not in use
         # CALIBRATION = 0x07
         ENTER_BOOTLOADER = 0x09
+        GPIO_EXTERNAL = 0x0A  # GET only: dock connector pin 10, read with its pull-up
 
     class Bat:
         # ENABLE = 0x00  # Not in use
@@ -171,6 +172,19 @@ class ShimmerUart:
         else:
             self.shimmer_device.parse_hw_fw_ver_bytes(response)
             return True
+
+    def read_gpio_external(self):
+        """The level of the dock connector's pin 10 (the TTL input), read with its
+        pull-up on: 0 low, 1 high, 2 not read (the TTL capture is armed, or the
+        board has no TTL input). None if the firmware has no such request
+        (BAD_CMD) or the reply is not one byte."""
+        tx_buf = assemble_tx_packet(UartPacketCmd.READ, UartComponent.MAIN_PROCESSOR,
+                                    UartProperty.MainProcessor.GPIO_EXTERNAL, None)
+        response = self.send_uart(tx_buf)
+
+        if isinstance(response, list) and len(response) == 1:
+            return response[0]
+        return None
 
     def read_bluetooth_ver(self):
         tx_buf = assemble_tx_packet(UartPacketCmd.READ, UartComponent.RADIO_BLUETOOTH,

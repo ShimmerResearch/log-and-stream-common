@@ -63,6 +63,11 @@ extern void Board_evtTtlArm(uint8_t enable);
  * Board_evtTtlArm(1), changing nothing but the capture interrupt's enable */
 extern void Board_evtTtlPause(void);
 extern uint8_t Board_evtTtlLevel(void);
+/* Main loop, and only while disarmed: the input's level with its pull-up on,
+ * given time to settle, and its pull then put back exactly as it was. Changes
+ * nothing else about the pin. For the dock's GPIO test
+ * (ShimEvt_readTtlPinPulledUp). */
+extern uint8_t Board_evtTtlLevelPulledUp(void);
 extern void Board_sd2Pc(void);
 extern void Board_sd2Mcu(void);
 extern void Board_dockDetectN(uint8_t state);

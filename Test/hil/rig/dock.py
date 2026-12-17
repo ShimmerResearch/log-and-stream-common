@@ -39,6 +39,8 @@ COMP_D_ACCEL, COMP_GSR, COMP_TEST = 0x04, 0x05, 0x0B     # declared; only TEST i
 PROP_MAC, PROP_VER, PROP_RWC_CFG_TIME, PROP_CURR_TIME, PROP_INFOMEM = 0x02, 0x03, 0x04, 0x05, 0x06
 PROP_LED0_STATE = 0x07          # ShimmerGQ only
 PROP_ENTER_BOOTLOADER = 0x09    # Shimmer3R only
+PROP_GPIO_EXTERNAL = 0x0A       # GET only: the dock connector's pin 10, read with its pull-up
+GPIO_EXT_LOW, GPIO_EXT_HIGH, GPIO_EXT_NOT_READ = 0, 1, 2
 PROP_BAT_VALUE = 0x02
 PROP_BT_VER = 0x03
 PROP_CARD_ID = 0x02             # COMP_DAUGHTER_CARD: the 16-byte expansion-board ID page
@@ -269,6 +271,17 @@ class DockLink:
             chunk, data = data[:INFOMEM_CHUNK], data[INFOMEM_CHUNK:]
             self.set(COMP_SHIMMER, PROP_INFOMEM, struct.pack("<BH", len(chunk), offset) + chunk)
             offset += len(chunk)
+
+    def gpio_external(self) -> int:
+        """The level of the dock connector's pin 10, the TTL input: GPIO_EXT_LOW
+        or GPIO_EXT_HIGH, read with the pin's pull-up on, so a line nothing
+        drives reads high. GPIO_EXT_NOT_READ while the TTL capture is armed, or
+        on a board without the input. Firmware without the request answers
+        BAD_CMD, which raises."""
+        b = self.get(COMP_SHIMMER, PROP_GPIO_EXTERNAL)
+        if len(b) != 1:
+            raise DockError(f"GPIO_EXTERNAL gave {len(b)} bytes, expected 1")
+        return b[0]
 
     def enter_bootloader(self, seconds: int = 1) -> None:
         """Shimmer3R: reboot into ST's system bootloader (USB DFU) after this
