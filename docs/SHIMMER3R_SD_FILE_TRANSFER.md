@@ -124,7 +124,9 @@ card is the dock's or USB's, whatever the holds say.
 > take the card's power whatever it found, and switch it off at every
 > disconnect, and the log start restored only the rail. Anything touching this
 > path needs testing across repeated connect/disconnect cycles, with a transfer
-> in each and a log start after.
+> in each and a log start after. The HIL rig's `smoke.sd_log_after_transfer`
+> does that on every Shimmer3R release candidate
+> ([SHIMMER3_TEST_PROCEDURE.md](SHIMMER3_TEST_PROCEDURE.md) §10.4).
 
 ## 3. Reading a file
 
