@@ -39,6 +39,11 @@ document is about consumption.
 >   `main.c`; the watchdog item, `MX_IWDG_Init` in shimmer3r-firmware's
 >   `Core/Src/main.c`. Each was already so at the pins above. Only those claims
 >   were checked at these revisions.
+> - **The SD card's clock (§4.5)** was read from `shimmer3r-firmware`'s
+>   `Core/Src/sdmmc.c` and `.ioc` as changed by
+>   ShimmerResearch/shimmer3r-firmware#355, and from `shimmer3-firmware` @
+>   `ab81b33`, `5xx_HAL/hal_SDCard.c`. The current figures in §4.5 and §7 were
+>   measured in December 2026 (DEV-1404).
 
 > **Scope.** The shared module decides *when* rails go on and off and when the
 > part may sleep; the actual low-power modes are platform code. This document
@@ -163,23 +168,85 @@ Shimmer3 ([SHIMMER3_BUILD_AND_PROGRAMMING.md](SHIMMER3_BUILD_AND_PROGRAMMING.md)
 
 ### 4.1 SD card
 
-Powered on demand rather than continuously:
+**Every user of the card holds it while it uses it.** `SDCard/shimmer_sd_power.h`
+keeps one bit per user. `ShimSdPower_acquire(hold)` takes the bit and switches
+a card that is off on; `ShimSdPower_release(hold)` gives the bit back and
+switches the card off once no bit is left. Both are for task context only.
 
-| Call site | Action |
-|---|---|
-| `ShimSdDataFile_fileInit` | On, if not already |
-| `ShimConfig_loadSensorConfigAndCalib` | On, to read configuration |
-| `ShimSdCfgFile_generate` | On if it was off, then back to how it was |
-| `ShimSdCfgFile_readSdConfiguration` | On, and left on |
-| `LogAndStream_setupUndock` | Off, as a power cycle before the card is handed back to the MCU |
-| SD file transfer release | Off |
+| Hold | Taken | Given back |
+|---|---|---|
+| `SD_HOLD_UNDOCKED` | `LogAndStream_setupUndock`, after its bring-up | Only when the dock or USB-C takes the card |
+| `SD_HOLD_LOGGING` | `ShimSdDataFile_fileInit` | `ShimSdDataFile_close` |
+| `SD_HOLD_FILE_TRANSFER` (Shimmer3R) | The SD file transfer's access check, every command | The transfer's release, in the task loop after a Bluetooth disconnect |
+| `SD_HOLD_INFO_SYNC` | `LogAndStream_syncConfigAndCalibOnSd`, and the boot-time block in `ShimConfig_loadSensorConfigAndCalib` | At the end of either, so the file holds inside it do not switch the card on and off for each file |
+| `SD_HOLD_CFG_WRITE` | `ShimSdCfgFile_generate` | At the end of the write |
+| `SD_HOLD_CFG_READ` | `ShimSdCfgFile_readSdConfiguration` | After the read, which can itself write the file (its own bit) |
+| `SD_HOLD_CALIB_FILE` | `ShimCalib_file2Ram`, `ShimCalib_ram2File` (and so `ShimBt_updateCalibDumpFile` after a Bluetooth calibration command) | At the end of the read or write |
 
-> **The card being powered down is a state the file-transfer path has to
-> recover from explicitly.** A bare rail restore is not enough — the SDMMC
-> peripheral retains state from before the card lost power, so a full bring-up
-> is needed. See
-> [SHIMMER3R_SD_FILE_TRANSFER.md](SHIMMER3R_SD_FILE_TRANSFER.md) §2.1. This is the
-> mechanism behind a device that appeared dead after a second connection.
+**A hold is a bit, not a count.** Taking a hold already held, or giving back one
+not held, changes nothing, so a repeated or missed call can never leave a count
+that switches the card off under another user. Code that calls another user's
+code takes a bit of its own, as the sync does.
+
+**A release switches nothing off** while the unit is sensing or logging, or
+while the card is not the MCU's: docked, and on a Shimmer3R on USB-C or with
+`sdOwner` not the MCU. The dock and USB-C hand-overs drop every hold
+(`ShimSdPower_dropAll()`) and drive the card themselves.
+
+**Powering on** goes through `LogAndStream_sdPowerOnForMcu()`
+(`log_and_stream_externs.h`). It does nothing when the card is already on, or on
+a Shimmer3R that is docked or on USB-C, where the card is the host's.
+
+**Powering off** goes through `LogAndStream_sdPowerOffForMcu()`
+(`log_and_stream_common.c`), its inverse. On a Shimmer3R: unmount, abort and
+de-initialise SDMMC1, then the rail, so whatever powers the card next starts
+from a known state. On a Shimmer3: the rail alone, as the rail alone powers it
+there, with the volume left registered.
+
+**The card stays on while undocked, as it always has.** `SD_HOLD_UNDOCKED` is
+held from the undock's bring-up until the dock or USB-C takes the card, so in
+normal use no release switches the card off. It is off while undocked only for
+a card inserted after the undock, which nothing held at the undock. Each user
+then switches it on for its own use, and the last one off again; a log's close
+leaves it on, because the stop is still under way, and the next release that
+finds no holds switches it off. Powering the card on demand while undocked, for
+the idle current, would mean the undock not taking `SD_HOLD_UNDOCKED`.
+
+> **On a Shimmer3R, a card that is off needs the full bring-up, not the rail
+> alone.** The SDMMC peripheral and FatFs keep their state from before the card
+> lost power. With only the rail restored, they treat the card as identified
+> and mounted, and the next write stalls in the card driver with the main loop
+> stuck behind it.
+>
+> - **The power-on** calls `Board_sd2Mcu()` on a Shimmer3R: unmount, peripheral
+>   reset, power cycle, identify, mount. It blocks for about half a second
+>   (below), so it is for task context only. A Shimmer3 keeps the rail alone.
+> - **What it costs**, measured on two units (DEV-1746): a command that finds
+>   the card off answers about 0.47 s later than one that finds it on. Of that,
+>   292 ms is fixed waits in `Board_sd2Mcu()`: 120 ms before the rail goes off,
+>   120 ms off, `SD_MCU_STABILIZE_MS` (50 ms) after, and a 2 ms peripheral
+>   reset. The card's own identification and the mount take the other 175 ms
+>   or so.
+> - **The waits are not what makes it work for a card that answers.** Cut to
+>   20/20/10 ms, then 0/1/0 ms, every bring-up still succeeded (22 per setting
+>   over the two units), in 0.28 s and 0.23 s. Such a card is reset by its
+>   first command, CMD0, whether or not the rail fell. Only a real power cycle
+>   recovers a card that no longer answers, and the SD specification asks for
+>   the supply below 0.5 V for at least 1 ms for one. Nobody has measured how
+>   long this rail takes to get there, so shortening the off time needs a
+>   scope on the card's supply first.
+> - **The power-off unmounts and de-initialises first**, so nothing is left
+>   unpowered and still mounted. The SD file transfer's release used to switch
+>   the card off from the UART interrupt, where it could not unmount; it now
+>   runs in the task loop. See
+>   [SHIMMER3R_SD_FILE_TRANSFER.md](SHIMMER3R_SD_FILE_TRANSFER.md) §2.1.
+> - **What it looked like:** a device that appeared dead after a second
+>   file-transfer connection, and a logging start after a transfer that left
+>   the unit unanswering for minutes with the SD error set (DEV-1742).
+> - **A card that stops answering** is bounded by the Shimmer3R card driver:
+>   each wait gives up after 5 s, and once one has, every later access fails at
+>   once until the next bring-up (`shimmer3r-firmware`,
+>   `FATFS/Target/sd_diskio.c`, DEV-1746).
 
 ### 4.2 Expansion board
 
@@ -215,6 +282,36 @@ more reason the firmware does not use one. In the fingerprint modes the CPU also
 analyses the audio, about 0.9 s of work every 4 s at 48 MHz, and the main loop
 does not idle while it does. The current it costs is not measured yet.
 
+### 4.5 SD card clock
+
+**On a Shimmer3R the card's clock runs only while the bus is busy.** SDMMC1
+has clock power-save on (`ClockPowerSave`, the `PWRSAV` bit of
+`SDMMC_CLKCR`, in `shimmer3r-firmware`'s `Core/Src/sdmmc.c` and `.ioc`), so
+`SDMMC1_CK` stops whenever no command or data is moving. Until DEV-1404 it ran
+continuously while the card was initialised, at 48 MHz once the card had
+switched to High Speed. That was the largest single part of a Shimmer3R's
+current. Measured on one unit, with the battery connector supplied at 3.8 V
+and Bluetooth on but not connected, the mean of two to five runs of 90-120 s
+each:
+
+| State | Clock always running | Clock power-save | Card switched off |
+|---|---|---|---|
+| Undocked, idle | 19.6 mA | 9.9 mA | 9.4 mA |
+| Logging to SD at 512 Hz | 23.5 mA | 14.2 mA | (a log holds the card) |
+
+- **About 0.5 mA of the card's cost is left** with power-save on (9.9 against
+  9.4 mA): the card's own idle current and the SDMMC peripheral. Switching the
+  card off between uses would save only that, and every first access after a
+  switch-off would wait for the card's full bring-up, about half a second.
+- **A Shimmer3 never had this cost.** It drives its card over SPI (USCI_B1,
+  `5xx_HAL/hal_SDCard.c` in `shimmer3-firmware`), and an SPI master drives
+  the clock only while a byte is shifting, so its card is unclocked between
+  accesses. Its card's idle current has not been measured.
+- **A build that loses the setting** costs about 10 mA again with nothing else
+  to show for it. The `.ioc` carries it, so CubeMX regeneration keeps it, and
+  `shimmer3r-firmware`'s `scripts/check_cubemx_guards.sh` fails if
+  `sdmmc.c` loses it.
+
 ## 5. Low-battery protection
 
 Gated on `lowBatteryAutoStop` (byte 218 bit 0), which is **off by default**.
@@ -240,7 +337,8 @@ sample is gathered inside the timer interrupt and no task is queued
 - **Buffer size** (byte 2) sets how many samples accumulate before a Bluetooth
   packet. Raising it reduces radio wake-ups at the cost of latency.
 - **SD writes** happen when a 512-byte buffer fills, so a higher rate or more
-  channels means more frequent writes.
+  channels means more frequent writes. On a Shimmer3R the card's clock runs
+  only for the writes themselves (§4.5).
 
 > **Enabled channel count matters as much as rate.** A part that is enabled is
 > powered and read every sample period, so disabling unused channels reduces
@@ -262,7 +360,25 @@ A caution from experience rather than from the source:
 > §11.1), so a partially erased configuration can pass validation and leave the
 > device in an unexpected state rather than falling back to defaults.
 
+**What a Shimmer3R draws undocked** (DEV-1404, December 2026), with the
+battery connector supplied at 3.8 V, Bluetooth on and not connected, on a unit
+not on SWD since its last power cycle:
+
+- **19.6 mA on v1.01.030**, the release firmware. An earlier 20.0 mA, taken on
+  the same unit left on SWD, was close to this, so it showed little of the
+  debugger inflation above.
+- **9.9 mA with the SD card's clock stopped while idle** (§4.5).
+- **The rest is not broken down yet.** The draw alternates between two levels
+  about 5.5 mA apart: short steps of about 3 ms some 19 times a second, and
+  longer stretches at the upper level. The pattern is the same with the card's
+  clock running, stopped, or the card switched off, so the card is not the
+  cause.
+
 ## Still unverified / not found in code
+
+- **How fast the Shimmer3R's SD rail falls** when `Board_sdPowerCycle()`
+  switches it off, and so how long the off time must be for a real power cycle
+  (§4.1). Needs a scope on the card's supply.
 
 - ~~The actual low-power modes used~~ — resolved. **Shimmer3**:
   `__bis_SR_register(LPM3_bits + GIE)` — LPM3, ACLK (32 kHz) running, so the
@@ -299,8 +415,10 @@ A caution from experience rather than from the source:
   The sleep-on-exit path used to call
   `Power_SleepUntilInterrupt()`, which is the same three calls, with
   interrupts unmasked.
-- **Current consumption figures.** No numbers appear in the firmware. Nothing
-  in this document quantifies consumption, only what drives it.
+- **Current consumption figures.** No numbers appear in the firmware. The only
+  measured figures here are the Shimmer3R's SD clock (§4.5) and its undocked
+  idle current (§7). Nothing else in this document quantifies consumption,
+  only what drives it.
 - ~~The other `SENSE_PWR_*` domains~~ — resolved (`sense_pwr_flg_t`,
   `hal_Board.h`): `SENSE_PWR_VBATT` bit 0, `SENSE_PWR_SENSING` bit 1,
   `SENSE_PWR_EEPROM` bit 2, `SENSE_PWR_FACTORY_TEST` bit 3. They are

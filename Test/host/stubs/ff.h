@@ -27,6 +27,7 @@
 
 typedef unsigned int UINT;
 typedef unsigned char BYTE;
+typedef unsigned short WORD; /* 16 bits on both MCUs and on the host */
 /* unsigned long on both MCUs, where it is 32 bits; a 64-bit host's is wider. */
 typedef uint32_t DWORD;
 typedef char TCHAR;
@@ -79,17 +80,23 @@ typedef struct
 typedef struct
 {
   FSIZE_t fsize;             /* File size */
+  WORD fdate;                /* Modified date */
+  WORD ftime;                /* Modified time */
   BYTE fattrib;              /* File attribute */
   TCHAR fname[_MAX_LFN + 1]; /* Primary file name (_USE_LFN 2) */
 } FILINFO;
 
-/* The file system object - only declared, as the SD module's extern. */
+/* The file system object - declared as the SD module's extern, and handed back
+ * by f_getfree(), whose caller reads the cluster geometry. */
 typedef struct
 {
-  BYTE fs_type; /* File system type (0:N/A) */
+  BYTE fs_type;   /* File system type (0:N/A) */
+  WORD csize;     /* Cluster size [sectors] */
+  DWORD n_fatent; /* Number of FAT entries (number of clusters + 2) */
 } FATFS;
 
 #define f_size(fp) ((fp)->obj.objsize)
+#define f_tell(fp) ((fp)->fptr)
 #define AM_DIR     0x10 /* Directory */
 
 #endif
@@ -142,6 +149,8 @@ FRESULT f_closedir(DIR *dp);
 FRESULT f_readdir(DIR *dp, FILINFO *fno);
 FRESULT f_lseek(FIL *fp, FSIZE_t ofs);
 FRESULT f_sync(FIL *fp);
+FRESULT f_unlink(const TCHAR *path);
+FRESULT f_getfree(const TCHAR *path, DWORD *nclst, FATFS **fatfs);
 #endif
 FRESULT f_mkdir(const TCHAR *path);
 FRESULT f_stat(const TCHAR *path, FILINFO *fno);

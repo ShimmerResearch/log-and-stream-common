@@ -122,6 +122,33 @@ def test_dock_protocol(unit, docklink, candidate, hil_note):
     assert not failures, "; ".join(failures)
 
 
+@pytest.mark.hil("fleet.dock_gpio_external", needs=["shimmer3", "dock"])
+def test_dock_gpio_external(base6, docklink, hil_note):
+    """GET GPIO_EXTERNAL follows what the Base6 does to pin 10: low while it pulls
+    the pin low (SDG,O0$), high once it lets go (SDG,O1$ and SDG,I$), when the
+    unit's own pull-up takes the pin high (DOCK_PROTOCOL §4.4). The Base6 is left
+    with pin 10 as an input, as it boots.
+
+    not_covered on firmware without the request (BAD_CMD), and while the unit's
+    TTL capture is armed (2): then its pull-down holds the pin low and the Base6
+    can make no edge on it."""
+    r = docklink.request(dock.CMD_GET, dock.COMP_SHIMMER, dock.PROP_GPIO_EXTERNAL)
+    if r.code == dock.BAD_CMD:
+        pytest.skip("the firmware has no GPIO_EXTERNAL request (BAD_CMD)")
+    got = {}
+    try:
+        for mode in ("O0", "O1", "O0", "I"):
+            base6.drive_pin10(mode)
+            got.setdefault(mode, []).append(docklink.gpio_external())
+    finally:
+        base6.drive_pin10("I")
+    hil_note(", ".join(f"{m} {'/'.join(map(str, v))}" for m, v in got.items()))
+    if dock.GPIO_EXT_NOT_READ in sum(got.values(), []):
+        pytest.skip(f"the TTL capture is armed, so pin 10 was not read: {got}")
+    want = {"O0": [dock.GPIO_EXT_LOW] * 2, "O1": [dock.GPIO_EXT_HIGH], "I": [dock.GPIO_EXT_HIGH]}
+    assert got == want, f"pin 10 read {got}, expected {want}"
+
+
 ALT_BLOCKS = {"alt_accel": 133, "alt_mag": 154}     # NV_ALT_ACCEL/MAG_CALIBRATION: InfoMem offsets
 
 

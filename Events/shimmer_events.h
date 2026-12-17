@@ -109,4 +109,15 @@ void ShimEvt_btTxSpaceAvailable(void);
 /* GET_EVENT_CHANNEL_STATUS_COMMAND: writes EVT_STATUS_LEN bytes, returns it */
 uint8_t ShimEvt_buildStatus(uint8_t *out);
 
+/* The dock's GPIO test (UART_PROP_GPIO_EXTERNAL). Main loop only. Reads the TTL
+ * input pin with its pull-up on for the read, so a line nothing drives reads
+ * 1, then puts the pull back as it was: 0 or 1. The docks can only pull the
+ * pin low, through a diode, and while the capture is disarmed the pin has no
+ * pull, so without the pull-up a released line reads as anything.
+ * EVT_TTL_PIN_NOT_READ, touching nothing, while the capture is armed (its
+ * pull-down holds the pin, and a pull-up would make an edge) or on a board
+ * without the TTL input. */
+#define EVT_TTL_PIN_NOT_READ 2U
+uint8_t ShimEvt_readTtlPinPulledUp(void);
+
 #endif /* SHIMMER_EVENTS_H_ */

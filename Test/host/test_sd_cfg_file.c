@@ -135,9 +135,39 @@ void LogAndStream_infomemUpdate(void)
 {
 }
 
+/* How generate() powered the card: by the rail, or by the Shimmer3R's full
+ * bring-up (LogAndStream_sdPowerOnForMcu), and whether it switched it off */
+static uint32_t sdRailOns;
+static uint32_t sdRailOffs;
+static uint32_t sdBringUps;
+
 void Board_setSdPower(uint8_t state)
 {
-  (void) state;
+  if (state)
+  {
+    sdRailOns++;
+  }
+  else
+  {
+    sdRailOffs++;
+  }
+  shimmerStatus.sdPowerOn = state;
+}
+
+void Board_sd2Mcu(void)
+{
+  sdBringUps++;
+  shimmerStatus.sdPowerOn = 1;
+}
+
+/* log_and_stream_common.c's, which the suite does not link. On a Shimmer3 it is
+ * the rail alone, so it counts as a rail switch there. */
+static uint32_t sdPowerOffs;
+
+void LogAndStream_sdPowerOffForMcu(void)
+{
+  sdPowerOffs++;
+  shimmerStatus.sdPowerOn = 0;
 }
 
 void ShimTask_clear(TaskId_t task_id)
@@ -409,6 +439,55 @@ static void test_range_and_rate_keys_are_not_enables(void)
   expectU("alt mag stays off", cfg()->chEnAltMag, 0);
 }
 
+/* generate() with the card off, and with nothing else holding it (DEV-1746).
+ * The write holds the card while it uses it (SDCard/shimmer_sd_power.h): a
+ * Shimmer3R's card gets the full bring-up, a Shimmer3's the rail alone, and on
+ * both the card goes back off once the write is done, through the inverse of
+ * the power-on, which on a Shimmer3R unmounts and de-initialises it first. That
+ * is what a card inserted after the undock sees. A card the undock left on is
+ * held by the undock, and stays on. */
+static void test_generate_powers_a_card_that_is_off(void)
+{
+  testCase("test_generate_powers_a_card_that_is_off");
+  configure(0, 0);
+  memset(&card, 0, sizeof(card));
+  ShimSdPower_init();
+  shimmerStatus.docked = 0;
+  shimmerStatus.sdBadFile = 0;
+  shimmerStatus.sdPowerOn = 0;
+  sdRailOns = 0;
+  sdRailOffs = 0;
+  sdBringUps = 0;
+  sdPowerOffs = 0;
+
+  expectU("generate() wrote the file", ShimSdCfgFile_generate(), 1);
+#if defined(SHIMMER3R)
+  expectU("one full bring-up", sdBringUps, 1);
+  expectU("not the rail alone", sdRailOns, 0);
+#else
+  expectU("no bring-up", sdBringUps, 0);
+  expectU("the rail on", sdRailOns, 1);
+#endif
+  expectU("switched back off once", sdPowerOffs, 1);
+  expectU("the card is off as it was", shimmerStatus.sdPowerOn, 0);
+  expectU("no hold left", ShimSdPower_holds(), 0);
+
+  /* A card the undock holds is left alone, on both */
+  sdRailOns = 0;
+  sdRailOffs = 0;
+  sdBringUps = 0;
+  sdPowerOffs = 0;
+  shimmerStatus.sdPowerOn = 1;
+  ShimSdPower_acquire(SD_HOLD_UNDOCKED);
+  expectU("generate() wrote the file again", ShimSdCfgFile_generate(), 1);
+  expectU("a card that is on: no bring-up", sdBringUps, 0);
+  expectU("a card that is on: no rail switched", sdRailOns + sdRailOffs, 0);
+  expectU("a card the undock holds: not switched off", sdPowerOffs, 0);
+  expectU("a card that is on stays on", shimmerStatus.sdPowerOn, 1);
+  expectU("the undock's hold is kept", ShimSdPower_holds(), SD_HOLD_UNDOCKED);
+  ShimSdPower_init();
+}
+
 int main(void)
 {
   printf("shimmer_sd_cfg_file host tests (" PLATFORM_NAME ")\n\n");
@@ -418,6 +497,7 @@ int main(void)
   test_round_trip_keeps_them_off();
   test_the_older_shimmer3_names();
   test_range_and_rate_keys_are_not_enables();
+  test_generate_powers_a_card_that_is_off();
 
   return hostTestReport("shimmer_sd_cfg_file (" PLATFORM_NAME ")");
 }

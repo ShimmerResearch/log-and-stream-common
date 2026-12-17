@@ -37,8 +37,8 @@ volatile uint8_t uartSteps, uartArgSize, uartArg2Wait, uartCrc2Wait, uartAction;
 volatile uint8_t dockRxBuf[UART_DATA_LEN_MAX];
 volatile uint8_t uartSendRspMac, uartSendRspVer, uartSendRspBat,
     uartSendRspRtcConfigTime, uartSendRspCurrentTime, uartSendRspGdi,
-    uartSendRspGdm, uartSendRspGim, uartSendRspBtVer, uartSendRspAck,
-    uartSendRspBadCmd, uartSendRspBadArg, uartSendRspBadCrc;
+    uartSendRspGdm, uartSendRspGim, uartSendRspBtVer, uartSendRspGpioExt,
+    uartSendRspAck, uartSendRspBadCmd, uartSendRspBadArg, uartSendRspBadCrc;
 #if EN_CALIB_DUMP_RSP
 uint8_t uartSendRspCalibDump;
 #endif
@@ -131,6 +131,7 @@ void ShimDock_resetVariables(void)
   uartSendRspCalibDump = 0;
 #endif
   uartSendRspBtVer = 0;
+  uartSendRspGpioExt = 0;
 
   uartTimeStart = 0;
 }
@@ -309,6 +310,16 @@ void ShimDock_processCmd(void)
               if (dockRxBuf[UART_RXBUF_LEN] == 2)
               {
                 uartSendRspCurrentTime = 1;
+              }
+              else
+              {
+                uartSendRspBadArg = 1;
+              }
+              break;
+            case UART_PROP_GPIO_EXTERNAL:
+              if (dockRxBuf[UART_RXBUF_LEN] == 2)
+              {
+                uartSendRspGpioExt = 1;
               }
               else
               {
@@ -771,6 +782,22 @@ void ShimDock_sendRsp(void)
 
     memcpy(uartRespBuf + uart_resp_len, ShimBt_getBtVerStrPtr(), btVerStrLen);
     uart_resp_len += btVerStrLen;
+  }
+  else if (uartSendRspGpioExt)
+  {
+    uartSendRspGpioExt = 0;
+    /* Main loop, so the read's settling time holds up nothing but this reply */
+    uint8_t level = ShimEvt_readTtlPinPulledUp();
+
+    *(uartRespBuf + uart_resp_len++) = '$';
+    *(uartRespBuf + uart_resp_len++) = UART_RESPONSE;
+    *(uartRespBuf + uart_resp_len++) = 3;
+    *(uartRespBuf + uart_resp_len++) = UART_COMP_SHIMMER;
+    *(uartRespBuf + uart_resp_len++) = UART_PROP_GPIO_EXTERNAL;
+    *(uartRespBuf + uart_resp_len++) = (level == EVT_TTL_PIN_NOT_READ) ?
+        UART_GPIO_EXT_NOT_READ :
+        level ? UART_GPIO_EXT_HIGH :
+                UART_GPIO_EXT_LOW;
   }
 
   uartRespCrc = (uint16_t) platform_crcData(uartRespBuf, uart_resp_len);

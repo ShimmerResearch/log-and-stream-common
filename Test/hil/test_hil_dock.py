@@ -64,6 +64,7 @@ class FirmwareModel:
     clears_rtc_set_by_bt = True     # SET RWC_CFG_TIME clears InfoMem byte 217 bit 7
     honours_cancel = True           # ENTER_BOOTLOADER 0 cancels a pending reboot
     checks_arg_len = True           # the LEN check before dispatch (Comms/shimmer_dock_args.c, DEV-1279)
+    has_gpio_external = True        # GET GPIO_EXTERNAL, pin 10 (firmware before it answers BAD_CMD)
 
     def __init__(self, clock: FakeTime, platform: str = "shimmer3r", card=(48, 6, 0)):
         self.clock = clock
@@ -85,6 +86,7 @@ class FirmwareModel:
         self.gone = False
         self.silent_after = None                        # stop answering after this many frames
         self.frames = []                                # (cmd, comp, prop) of each one processed
+        self.pin10 = bytes([1])                         # nothing sinks pin 10: high with the pull-up
 
     # --- the serial side -----------------------------------------------------
 
@@ -204,6 +206,11 @@ class FirmwareModel:
     def _get_01_05(self, c, p, n, d):
         self._fixed(n, 2, c, p, struct.pack("<Q", self.ticks()))
 
+    def _get_01_0a(self, c, p, n, d):
+        if not self.has_gpio_external:
+            return self._reply(self.unknown_code)
+        self._fixed(n, 2, c, p, self.pin10)
+
     def _get_01_06(self, c, p, n, d):
         length, offset = d[0], d[1] | d[2] << 8
         if length <= 0x80 and offset <= 0x1FF and length + offset <= 0x200:
@@ -298,7 +305,7 @@ class Walks(unittest.TestCase):
         infomem, eeprom = bytes(m.infomem), bytes(m.eeprom)
         note, failures = self.run_walk(m)
         self.assertEqual(failures, [])
-        self.assertIn("USB CDC: 9 GETs, 4 SETs, 56 errors, 4 framing", note)
+        self.assertIn("USB CDC: 10 GETs, 4 SETs, 58 errors, 4 framing", note)
         self.assertIn("card SR48-6-0", note)
         self.assertIn("clock -3.2 s", note)
         self.assertIn("pipelined: VER+MAC", note)
@@ -313,9 +320,36 @@ class Walks(unittest.TestCase):
         m.version = (3, 3, 1, 1, 22)
         note, failures = self.run_walk(m)
         self.assertEqual(failures, [])
-        self.assertIn("9 GETs, 3 SETs, 57 errors", note)
+        self.assertIn("10 GETs, 3 SETs, 59 errors", note)
         sets = [f for f in m.frames if f and f[0] == dock.CMD_SET and f[2] == dock.PROP_ENTER_BOOTLOADER]
         self.assertEqual(len(sets), 1, "a Shimmer3 should be sent ENTER_BOOTLOADER once, to be refused")
+
+    def test_firmware_without_the_pin_10_request_passes_with_a_get_fewer(self):
+        note, failures = self.run_walk(self.model(has_gpio_external=False))
+        self.assertEqual(failures, [])
+        self.assertIn("9 GETs, 4 SETs, 58 errors", note)
+
+    def test_each_pin_10_value_passes_and_anything_else_is_caught(self):
+        for value in (0, 1, 2):
+            m = self.model()
+            m.pin10 = bytes([value])
+            note, failures = self.run_walk(m)
+            self.assertEqual(failures, [], value)
+            self.assertIn("10 GETs", note)
+        m = self.model()
+        m.pin10 = bytes([3])
+        _, failures = self.run_walk(m)
+        self.assertIn("GPIO_EXTERNAL gave 03, expected one byte 0-2", failures)
+        m = self.model()
+        m.pin10 = b"\x01\x00"
+        _, failures = self.run_walk(m)
+        self.assertIn("GPIO_EXTERNAL gave 0100, expected one byte 0-2", failures)
+
+    def test_a_pin_10_read_that_ignores_its_len_is_caught(self):
+        m = self.model()
+        m._get_01_0a = lambda c, p, n, d: m._reply(dock.CMD_RSP, c, p, m.pin10)
+        _, failures = self.run_walk(m)
+        self.assertIn("GET GPIO_EXTERNAL with a byte too many: RSP, expected BAD_ARG", failures)
 
     def test_the_doc_s_old_claim_bad_arg_for_an_unknown_property_is_caught(self):
         _, failures = self.run_walk(self.model(unknown_code=BAD_ARG))
@@ -416,6 +450,10 @@ class Replies(unittest.TestCase):
         self.assertEqual(len(d.read_card_mem(0, dock.CARD_MEM_SIZE)), 2032)
         d.write_card_mem(b"\x01\x02", 100)
         self.assertEqual(d.read_card_mem(100, 2), b"\x01\x02")
+        self.assertEqual(d.gpio_external(), dock.GPIO_EXT_HIGH)
+        m.has_gpio_external = False
+        with self.assertRaisesRegex(dock.DockError, "bad command"):
+            d.gpio_external()
 
 
 if __name__ == "__main__":

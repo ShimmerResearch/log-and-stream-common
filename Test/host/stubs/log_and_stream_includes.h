@@ -81,6 +81,7 @@
 #include "SDCard/shimmer_sd_companion.h"
 #include "SDCard/shimmer_sd_data_file.h"
 #include "SDCard/shimmer_sd_header.h"
+#include "SDCard/shimmer_sd_power.h"
 #include "SDCard/shimmer_sd_write_buf.h"
 #include "SDSync/shimmer_sd_sync.h"
 #include "Sensing/shimmer_packet_ring.h"

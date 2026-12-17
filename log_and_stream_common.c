@@ -36,6 +36,7 @@ void LogAndStream_init(void)
   ShimBatt_init();
   ShimConfig_reset();
   ShimSd_init();
+  ShimSdPower_init();
   ShimSdDataFile_init();
   ShimSdCfgFile_init();
   ShimSdHead_reset();
@@ -75,6 +76,9 @@ boot_stage_t LogAndStream_getBootStage(void)
 void LogAndStream_syncConfigAndCalibOnSd(void)
 {
   LogAndStream_setSdInfoSyncDelayed(0);
+  /* Held across the whole sync, so the files' own holds below do not switch
+   * a card that was off on and off for each (SDCard/shimmer_sd_power.h) */
+  ShimSdPower_acquire(SD_HOLD_INFO_SYNC);
   if (ShimConfig_getFlagWriteCfgToSd())
   { //info > sdcard
     ShimConfig_readRam();
@@ -112,6 +116,7 @@ void LogAndStream_syncConfigAndCalibOnSd(void)
       ShimCalib_calibDumpToConfigBytesAndSdHeaderAll(1);
     }
   }
+  ShimSdPower_release(SD_HOLD_INFO_SYNC);
 
   ShimSens_configureChannels();
 }
@@ -398,6 +403,8 @@ static void LogAndStream_assignSdToUsb(void)
 {
   /* Close out any BT file transfer before the card changes hands */
   ShimSdFileTransfer_abort(SD_FT_XFER_SD_LOST);
+  /* The card is USB's from here: no MCU user holds it */
+  ShimSdPower_dropAll();
 
   /* Tear down dock if it had ownership */
   DockUart_deinit();
@@ -424,6 +431,47 @@ static void LogAndStream_assignSdToUsb(void)
 #endif /* SHIMMER3R – USB-only helpers */
 
 /**
+ * @brief Switch off a card the MCU owns, leaving nothing holding it as mounted.
+ *
+ * The inverse of LogAndStream_sdPowerOnForMcu(). On a Shimmer3R: unmount, abort
+ * and de-initialise SDMMC1, then switch the rail off. Whatever powers the card
+ * next starts from a known state - FatFs has no volume, and hsd1.Instance is
+ * NULL, so an access that skips the power-on fails at once instead of waiting
+ * out the card driver's timeout - and the power-on's full bring-up
+ * (Board_sd2Mcu()) finds nothing to tear down first.
+ *
+ * Task context only: FatFs and the SDMMC HAL are not reentrant (_FS_REENTRANT
+ * is 0), and an interrupt can land in the middle of either. An ISR that wants
+ * the card released has to flag it and let the task loop call this - as the
+ * SD file transfer's BT-disconnect release does (DEV-1746).
+ *
+ * On a Shimmer3 it is the rail alone, the inverse of the rail alone that
+ * powers the card there: the volume stays registered with FatFs, as it did
+ * when ShimSdCfgFile_generate() put the rail back by hand. A Shimmer3 has the
+ * card off while undocked only for a card inserted after the undock.
+ *
+ * Callers own the policy: this switches the card off whatever else is using
+ * it. ShimSdPower_release() is the caller, and it checks the holds, sensing,
+ * docked, USB-C and sdOwner first.
+ */
+void LogAndStream_sdPowerOffForMcu(void)
+{
+#if defined(SHIMMER3R)
+  ShimSd_mount(SD_UNMOUNT);
+
+  /* As Board_sd2Pc() does before it hands the card to the dock */
+  if (hsd1.Instance != NULL)
+  {
+    HAL_SD_Abort(&hsd1);
+    mmc1DeInit(); /* HAL_SD_DeInit(), and clears sdPeripheralInit */
+    hsd1.Instance = NULL;
+  }
+#endif
+
+  Board_setSdPower(0);
+}
+
+/**
  * @brief Hand SD card to the physical dock's USB-SD bridge.
  *
  * Shared by both Shimmer3 and Shimmer3R.  On Shimmer3R the USB device stack
@@ -431,6 +479,9 @@ static void LogAndStream_assignSdToUsb(void)
  */
 void LogAndStream_assignSdToDock(void)
 {
+  /* The card is the dock's from here: no MCU user holds it */
+  ShimSdPower_dropAll();
+
 #if defined(SHIMMER3R)
   /* Close out any BT file transfer before the card changes hands */
   ShimSdFileTransfer_abort(SD_FT_XFER_SD_LOST);
@@ -577,13 +628,18 @@ void LogAndStream_setupUndock(void)
 
   /* Set dock detect high to let dock know SD card is not available and kill
    * power to SD card. It will get turned back on as part of power cycle if
-   * SD is still inserted */
+   * SD is still inserted. Nothing holds it across that: the dock or USB-C
+   * dropped every hold when it took the card (SDCard/shimmer_sd_power.h). */
   Board_dockDetectN(1);
+  ShimSdPower_dropAll();
   Board_setSdPower(0);
 
   if (LogAndStream_checkSdInSlot())
   {
     Board_sd2Mcu();
+    /* The card stays on from here until the dock or USB-C takes it. Not
+     * taking this hold is what would power the card on demand (DEV-966). */
+    ShimSdPower_acquire(SD_HOLD_UNDOCKED);
 
     //Set sdlogReady flag if SD card is present and no bad file
     shimmerStatus.sdlogReady = !shimmerStatus.sdBadFile;

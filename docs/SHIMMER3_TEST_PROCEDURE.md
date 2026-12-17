@@ -207,12 +207,14 @@ What the suites cover today:
 | `test_leds_phase` | `LEDs/shimmer_leds_phase.c` | ×1 | The LED frame arithmetic, and the phase lock run closed loop against a blink timer 3% slow to 3% fast: each whole-second tick comes once a second (DEV-1417) |
 | `test_leds` | `LEDs/shimmer_leds.c` | ×2 | The lower LED's priority order (button, host override, SD-card error, battery or charging), drawn through a recording LED driver; the SD-card error shown only out of the dock and off USB |
 | `test_util` | `Util/shimmer_util.c` | ×1 | SD directory naming, config-file 64-bit values, config-file sample rate round trip (every divider), BT response lengths, MAC byte order |
-| `test_sd_cfg_file` | `SDCard/shimmer_sd_cfg_file.c` | ×2 | `sdlog.cfg` written and read back through a fake card: the alternative accel and mag enables survive the round trip; the older `accel_mpu`/`mag_mpu` names still load on Shimmer3 and are ignored on Shimmer3R; range and rate keys are not taken for enables (DEV-1326) |
+| `test_sd_cfg_file` | `SDCard/shimmer_sd_cfg_file.c` | ×2 | `sdlog.cfg` written and read back through a fake card: the alternative accel and mag enables survive the round trip; the older `accel_mpu`/`mag_mpu` names still load on Shimmer3 and are ignored on Shimmer3R; range and rate keys are not taken for enables (DEV-1326); a card that is off when the file is written is powered for the write (the full bring-up on Shimmer3R, the rail on Shimmer3) and switched back off, and one the undock holds is left on (DEV-1742, DEV-1746) |
+| `test_sd_file_transfer` | `Comms/shimmer_sd_file_transfer.c` | ×1 | Who owns the card's power across a Bluetooth file-transfer session, on Shimmer3R: a card found on is left on at the disconnect; a card found off gets the full bring-up and is switched off again; a disconnect during the bring-up and a card that does not come up are both released; docked, on USB-C or sensing, the power is not touched; the disconnect, from the UART interrupt, only flags the release, which the task loop completes before anything else - the file closed, the card unmounted and de-initialised before it goes off; no frame after a disconnect mid-read; a recording keeps the card (DEV-1742, DEV-1746) |
+| `test_sd_power` | `SDCard/shimmer_sd_power.c` | ×2 | Who holds the SD card: a card that is off is switched on by the first hold (the full bring-up on Shimmer3R, the rail on Shimmer3) and off by the last release; another hold keeps it on; holds are bits, not counts, and giving back one not held switches nothing; never off while sensing or logging, docked, or on Shimmer3R on USB-C or with another owner; the dock or USB-C hand-over drops every hold and switches nothing (DEV-1746) |
 | `test_channel_rules` | `Configuration/shimmer_channel_rules.c` | ×2 | The sensor-enable rules of the correction pass, at every combination of the eleven bits they read: no shared input left with two owners, the skin-temperature force-on yields to GSR and ExG, the return value says exactly whether a bit changed, and one pass settles (DEV-997) |
 | `test_rtc` | `RTC/shimmer_rtc.c` | ×2 | Every day from 2000 to 2099 round-trips; leap years; date validation |
 | `test_battery` | `Battery/shimmer_battery.c` | ×2 | Charge-band hysteresis, charger states, LED colours, low-battery auto-stop |
 | `test_boards` | `Boards/shimmer_boards.c` | ×2 | Every revision gate, across 25 board revisions |
-| `test_calibration` | `Calibration/shimmer_calibration.c` | ×2 | The length and offset bounds on the calibration dump: Bluetooth chunk reads and writes, record copies against the caller's slot, the dump's declared end and the RAM end, the SD calibration file's size, and a card that stops answering; the Shimmer3R gyro seed at every configuration range code, keyed on 0-5 rather than the chip's 0x0C for 4000 dps (DEV-999) |
+| `test_calibration` | `Calibration/shimmer_calibration.c` | ×2 | The length and offset bounds on the calibration dump: Bluetooth chunk reads and writes, record copies against the caller's slot, the dump's declared end and the RAM end, the SD calibration file's size, and a card that stops answering; the Shimmer3R gyro seed at every configuration range code, keyed on 0-5 rather than the chip's 0x0C for 4000 dps (DEV-999); the calibration file's read and write power a card that is off, and switch it back off unless another user holds it (DEV-1746) |
 | `test_cat24c16` | `EEPROM/cat24c16.c` | ×1 | The CAT24C16 driver against a fake part that NACKs during its 5 ms write cycle: page and block splitting, that every write returns with the part idle, the bounds, a failed read reading as `0xFF`; and the factory self-test under injected faults, which must put bytes 16-143 back whatever fails (DEV-1494, DEV-1495) |
 | `test_platform_seam` | `Platform/platform_api.c`, `Boards/shimmer_boards.c` | ×2 | A platform's override of a weak hook beats the default even when the default links first; `log_and_stream_globals.h` declares its globals rather than defining them |
 
@@ -1018,7 +1020,7 @@ steps are all by hand.
 |---|---|---|---|
 | 5.12.1 | Write byte 232 values of every kind, with `userButtonEnable` on and off, and read them back | Kept or corrected as §8.3 says; `userButtonEnable` held at the mode's equivalent; `singleTouchStart` cleared | `release.evt_config` |
 | 5.12.2 | Log with an input recorded (`0x24`, `0x20`, `0x05`) and nobody touching anything | SD header byte 225 is byte 232; an event file at the data file's path under `events/`, paired with it, opening and closing with it, a heartbeat at least every two minutes, no edges. With nothing recorded, no event file | Shimmer3R: the matrix's `events_*` rows. Shimmer3: by hand |
-| 5.12.3 | `0x11`: undock, then send `START_LOGGING` | Nothing logs; the command is ACKed (NACKed only in a build with `LOG_START_REFUSAL_NACK` set) | Shimmer3R: `release.evt_log_triggers`. Shimmer3: by hand |
+| 5.12.3 | `0x11`: undock, then send `START_LOGGING` | Nothing logs; the command is ACKed (NACKed only for a host that opted in with `FEATURE_LOG_START_NACK`) | Shimmer3R: `release.evt_log_triggers`. Shimmer3: by hand |
 | 5.12.4 | `0x09` and `0x01`: undock | `0x09` starts a log; `0x01` does not, but `START_LOGGING` does | As 5.12.3 |
 | 5.12.5 | Delete only `data/` from a card (as Consensys' Clear SD does), then log | The new session is numbered past the event file still on the card | Shimmer3R: `release.evt_session_number`. Shimmer3: by hand |
 | 5.12.6 | Over Bluetooth, set `0x24` with a one-byte `SET_INFOMEM`, opt in, opt out, reconnect | The initial state as one frame at sequence 0; the status agrees and the TTL input is armed; nothing more while nothing is connected; the opt-out disarms it; a new connection starts opted out | `release.evt_bt_stream` |
@@ -1198,6 +1200,8 @@ case earns a permanent place here.
 | SD error on USB | A Shimmer3R on USB-C, out of the dock and with no card, flashed the SD-card error instead of its charging colour: the error was gated on the dock alone | `test_leds` |
 | DEV-1494, DEV-1495 | A factory EEPROM self-test that failed part-way left test data in daughter-card bytes 0-127, which a host may have stored data in | `test_cat24c16` |
 | DEV-1326 | A Shimmer3 reading back its own `sdlog.cfg` turned the alternative accel and mag off: the file says `accel_alt`/`mag_alt`, and the Shimmer3 parser read only `accel_mpu`/`mag_mpu`. Seen on a unit on 20 Nov 2026 | `test_sd_cfg_file` |
+| DEV-1742 | A Shimmer3R that had run any SD file-transfer command over Bluetooth went silent for about 2 minutes on the next SD log start, then logged with the SD error set: the transfer switched the card off on the disconnect, still mounted, and the log start restored only the rail | `test_sd_file_transfer`, `test_sd_data_file`, `test_sd_cfg_file` — plus a transfer, disconnect and log start on a unit |
+| DEV-1746 | The SD file transfer's release ran in the UART interrupt on a Bluetooth disconnect: its `f_close()` could land inside the task loop's own FatFs call, and it switched the card off still mounted. Found in review of DEV-1742 | `test_sd_file_transfer`, `test_sd_power` — plus repeated transfer, disconnect and log start on a unit |
 | DEV-997 | Skin temperature's force-on undid the GSR and ExG exclusions: both bits stored, a correction reported on every pass, and on Shimmer3 GSR and `INTERNAL_ADC_1` packed together with the GSR input never converted | `test_channel_rules` — plus 5.4.4f |
 
 **When a fault escapes, add its case here and a test for it in the same PR.** A
@@ -1343,6 +1347,7 @@ build-release-firmware.yml ──► pre-release (candidate)
                                    │  build-info.json: commit, version, submodule commit
                                    │
          testers / the rig ──────► │  hil-report*.json attached
+           whoever triages ──────► │  hil-disposition*.json attached, if any (§10.2)
                                    │
 promote-release.yml ──► hil_gate.py ──► public release, Jira version released,
                                         test summary appended to the notes
@@ -1402,7 +1407,8 @@ reports from different benches told apart:
 
 The gate does not read `run`.
 
-- **An unwaived `fail` blocks** wherever it appears (rule 3).
+- **An unwaived `fail` blocks** wherever it appears, unless a disposition clears
+  it (rule 3).
 - **An unwaived `not_covered` is a gap, not a failure.** It covers nothing, so a
   required item still blocks unless another report passes it (rule 4). A gap in
   an item that is not required is listed, and does not block. A bench that cannot
@@ -1417,10 +1423,61 @@ The gate does not read `run`.
    they did not.
 3. **A failure blocks, wherever it is.** That includes items that are not
    required. A pass on one bench does not cancel a failure on another; a waiver
-   does.
+   does. So does a disposition, for a failure the firmware did not cause that a
+   later run on the same bench passed (below).
 4. **Every required item is covered** — passed in some report, or waived.
    Coverage can be split across reports, so different people or benches can each
    take a share of the list.
+
+**Dispositions.** A first run can fail for reasons that are not the
+firmware's: the PC's Bluetooth state, a slow first write after a flash, a
+serial timeout on the dock. The run that follows on the same bench passes. A
+waiver is the wrong tool for that, because it accepts a failure, and leaving
+the failing report out drops the evidence. A disposition keeps the report and
+says why the failure does not count. It goes in a file named
+`hil-disposition*.json`, attached to the pre-release beside the reports:
+
+```json
+{
+  "schema": "shimmer-hil-disposition/1",
+  "platform": "shimmer3r",
+  "commit": "<the full 40-character SHA the tag points at>",
+  "firmware_version": "1.01.022",
+  "operator": "<who triaged it>",
+  "created": "2026-10-12T12:00:00Z",
+  "dispositions": [
+    {"report": "hil-report-bench-1.json", "id": "smoke.ble_throughput",
+     "class": "host", "reason": "host LE connection state; A/B showed both builds alike",
+     "issue": "ABC-123"}
+  ]
+}
+```
+
+Each entry names one failed result, by the report's file name and the item id,
+its cause class (`bench`, `host`, `harness` or `firmware`), and a reason.
+`issue` is optional. The failure is cleared only when all of these hold:
+
+- the class is `bench`, `host` or `harness`. A `firmware` failure can be
+  recorded, but it still blocks, because accepting one is a waiver's job;
+- a report from the same bench, `created` later, passes what failed. If the
+  result lists its `units`, each unit that did not pass must be seen passing
+  in a later report, so a re-run of one unit does not clear another. If the
+  result names no units, the item itself must pass later. A failure in that
+  later report blocks in its own right, and needs its own disposition;
+- the item is still covered as rule 4 asks. A disposition clears a failure,
+  and covers nothing.
+
+A cleared failure does not block, and it is not hidden. The summary, and so the
+release notes, list it under **Failed, then passed** with its class, reason and
+who wrote the disposition, and the required item's row says
+`failed, then passed: <class> (<reason>)`. A disposition the gate cannot match
+rejects the set, as a stale report does: an unknown report, an item that did not
+fail there or is already waived, an unknown class or field, a missing reason, a
+second disposition for the same failure, or another platform, commit or version.
+A disposition that is well formed but cannot clear its failure (no later pass,
+or class `firmware`) is shown beside that failure in the reasons it is blocked.
+
+The gate takes disposition files with `--disposition FILE`, repeated for each.
 
 ### 10.3 Changing what is required
 
@@ -1595,13 +1652,14 @@ raised, since the fleet items judge the firmware's clock handling themselves.
 | `fleet.boot_identity` | Hardware 3, LogAndStream identifier, the candidate's version, and a radio banner on the shipped list |
 | `fleet.config_roundtrip` | The configuration reads back exactly as written |
 | `fleet.dock_protocol` | `smoke.dock_protocol` over the Base6's UART, on each unit. `ENTER_BOOTLOADER` is Shimmer3R only, so a Shimmer3 must answer it `BAD_CMD` |
+| `fleet.dock_gpio_external` | `GET GPIO_EXTERNAL` follows the Base6's `SDG` on pin 10: `0` while it pulls the pin low (`SDG,O0$`), `1` once it lets go (`SDG,O1$`, `SDG,I$`), each unit read with its own pull-up ([dock protocol](SHIMMER3_DOCK_PROTOCOL.md) §4.4). Leaves the Base6 with pin 10 an input. `not_covered` on firmware without the request (`BAD_CMD`), or while the unit's TTL capture is armed (`2`) |
 | `fleet.mag_seeds` | The calibration dump holds an LSM303 mag record for every range, 0 to 7, and each default among them (zero timestamp, not the range in use) holds its part's values: the LSM303AH's at 0, the LSM303DLHC's at 1-7. Range 0 in use, as on every LSM303AH board, may hold any block but the default up to v1.01.009 gave it, which the boot replaces ([calibration](SHIMMER3_CALIBRATION.md) §6.1). Resets the unit through its slot first, so the dump is the one a docked boot builds; writes nothing |
 | `fleet.wr_accel_seeds` | The calibration dump holds an LSM303 wide-range accel record for every range, 0 to 3, and each default among them (zero timestamp, not the range in use) holds the fitted part's values: the LSM303AH's (codes ±2/16/4/8 g) or the LSM303DLHC's ([calibration](SHIMMER3_CALIBRATION.md) §6.1). The part is the one the firmware found: the inquiry's mag channel order when the mag is enabled (X, Z, Y on an LSM303DLHC), else the mag range, which the firmware moves to 0 on any board without an LSM303DLHC. Range 0 with the mag off is not proof, and a failure then says so. Resets the unit through its slot first, because an updated unit that booted undocked holds its SD card's old records; writes nothing |
 | `fleet.reboot` | Five resets through the RST line; every boot answers the dock with the same radio banner (§5.1.5) |
 | `fleet.bt_stream` | At 51.2 Hz, set by the test, with the unit's own channels: no lost or duplicate samples over 10 s |
 | `fleet.bt_throughput` | As `smoke.bt_throughput`, per radio. The 1024 Hz load outruns every one of them, so the stream figure is what the link delivers when saturated |
 | `fleet.ble_throughput` | As `fleet.bt_throughput`, over BLE (the RN4678's transparent UART service), on the units with an RN4678. `not_covered` on an RN41 or RN42, or when the EEPROM has BLE off |
-| `fleet.sd_start_midstream` | `smoke.sd_clock_set_midstream`'s commands at 51.2 Hz. A Shimmer3's stamps do not step on a clock set, so they stay in here. A Shimmer3 starts logging only undocked, and a Base6 cannot undock one slot, so the log starts are refused: ACKed and ignored, or NACKed by a build with `LOG_START_REFUSAL_NACK` set ([BT protocol §6.1](SHIMMER3_BT_COMMUNICATION_PROTOCOL.md#61-the-six-startstop-commands)). Each command must get one reply, an ACK or, for a log start only, a NACK. The clock sets still arrive mid-stream, so the stream is judged the same way, and the clock is checked after the stop as `smoke.sd_clock_set_midstream` checks it, which is how this item sees the set wait for the stop. A disturbed stream or a wrong clock fails; a clean one is `not_covered`, because no log started, and says how many starts were NACKed |
+| `fleet.sd_start_midstream` | `smoke.sd_clock_set_midstream`'s commands at 51.2 Hz. A Shimmer3's stamps do not step on a clock set, so they stay in here. A Shimmer3 starts logging only undocked, and a Base6 cannot undock one slot, so the log starts are refused: ACKed and ignored, or NACKed for a host that opted in with `FEATURE_LOG_START_NACK` ([BT protocol §6.1](SHIMMER3_BT_COMMUNICATION_PROTOCOL.md#61-the-six-startstop-commands)), which this item does not. Each command must get one reply, an ACK or, for a log start only, a NACK. The clock sets still arrive mid-stream, so the stream is judged the same way, and the clock is checked after the stop as `smoke.sd_clock_set_midstream` checks it, which is how this item sees the set wait for the stop. A disturbed stream or a wrong clock fails; a clean one is `not_covered`, because no log started, and says how many starts were NACKed |
 | `fleet.reads_midstream` | A minute at 256 Hz, LN accel only, 1-byte CRC, set by the test and put back, with a battery read every 0.5 s and a status read between them, about 115 of each. Every read is answered, no sample is lost and every packet frames. A gap is attributed to the reply beside it, if any. Firmware up to v1.01.011 lost one sample at about 5% of these replies on an RN4678 v1.00.5 ([BT protocol §6.3](SHIMMER3_BT_COMMUNICATION_PROTOCOL.md#63-interleaving)) |
 | `fleet.ble_reads_midstream` | `fleet.reads_midstream` over BLE, on the units with an RN4678, after the settling wait `fleet.ble_throughput` uses. Every RN4678 takes the grouped write path over BLE, so this covers v1.23 too; firmware up to v1.01.011 lost a sample at about two replies in three. `not_covered` on an RN41 or RN42, or when the EEPROM has BLE off |
 
@@ -1852,8 +1910,14 @@ leave no event file. Four items of their own are in
 |---|---|---|
 | `release.evt_config` | Both | 19 values of byte 232, each written with `singleTouchStart` set: kept, reserved, invalid and legacy, with `userButtonEnable` on and off. Each must read back as §8.3 keeps it, `userButtonEnable` held at the mode's equivalent and `singleTouchStart` cleared. Shimmer3R writes the whole image over the USB dock; Shimmer3 writes one byte at a time over Bluetooth, as §8.3 tells a host to. SR48-6-0's rules apply on that board |
 | `release.evt_bt_stream` | Both | `0x24` written with a one-byte `SET_INFOMEM`, then BT protocol §7.15: the opt-out probe is ACKed and brings nothing; the opt-in brings the initial state as one CRC-checked frame at sequence 0; the status shows the stream on, the TTL input armed and nothing lost; nothing more arrives in 10 s; the opt-out disarms; a second opt-in starts at sequence 0 again; a new connection starts opted out. The initial state must show the input low on Shimmer3R. In a Base6 the input is the dock's pin 10, so there its level is noted, and an edge fails with that named |
-| `release.evt_log_triggers` | Shimmer3R | Undocked by the hub port: `0x11` ACKs `START_LOGGING` (NACKs it in a build with `LOG_START_REFUSAL_NACK` set) and puts no session on the card; `0x09` starts a log on the undock; `0x01` does not, and `START_LOGGING` then does |
+| `release.evt_log_triggers` | Shimmer3R | Undocked by the hub port: `0x11` ACKs `START_LOGGING` (the item does not opt in to the NACK) and puts no session on the card; `0x09` starts a log on the undock; `0x01` does not, and `START_LOGGING` then does |
 | `release.evt_session_number` | Shimmer3R | A short log with presses recorded, its `data/` session folder deleted over USB, then another: the second must be numbered past the first, whose event folder is still there |
+
+`Test/hil/tests/test_log_start_nack.py` holds one more, on both platforms. It sets byte 232 to `0x11` over Bluetooth, so that every log start is refused whatever the dock does, and puts the byte back afterwards:
+
+| Item | Platforms | Checks |
+|---|---|---|
+| `release.log_start_nack` | Both | BT protocol §6.1 and `SET_FEATURE` `FEATURE_LOG_START_NACK`: without the opt-in `START_LOGGING` is ACKed; after it `START_LOGGING` and `START_SDBT` are NACKed; opting out, `FEATURE_NONE` and a new connection each bring the ACK back. Nothing may log or stream. Firmware that NACKs the feature is skipped |
 
 Run release-tier rows with STM32CubeIDE, Consensys and Phone Link closed. The
 suite warns when they, or the Phone Service, are running, and lists them under
