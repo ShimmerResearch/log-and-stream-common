@@ -317,6 +317,8 @@ each:
 Gated on `lowBatteryAutoStop` (byte 218 bit 0), which is **off by default**.
 Three low readings — not necessarily consecutive — below
 `BATT_CUTOFF_3_65VOLTS` (2500 counts) latch a critical state and stop sensing.
+Readings taken while docked or on USB-C neither count nor stop anything: the
+battery cannot run out there.
 
 At the undocked 60 s battery interval that takes at least two minutes to
 trigger. Full detail in

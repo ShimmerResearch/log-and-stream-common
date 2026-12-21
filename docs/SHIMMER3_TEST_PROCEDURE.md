@@ -214,7 +214,7 @@ What the suites cover today:
 | `test_sd_power` | `SDCard/shimmer_sd_power.c` | ×2 | Who holds the SD card: a card that is off is switched on by the first hold (the full bring-up on Shimmer3R, the rail on Shimmer3) and off by the last release; another hold keeps it on; holds are bits, not counts, and giving back one not held switches nothing; never off while sensing or logging, docked, or on Shimmer3R on USB-C or with another owner; the dock or USB-C hand-over drops every hold and switches nothing (DEV-1746) |
 | `test_channel_rules` | `Configuration/shimmer_channel_rules.c` | ×2 | The sensor-enable rules of the correction pass, at every combination of the eleven bits they read: no shared input left with two owners, the skin-temperature force-on yields to GSR and ExG, the return value says exactly whether a bit changed, and one pass settles (DEV-997) |
 | `test_rtc` | `RTC/shimmer_rtc.c` | ×2 | Every day from 2000 to 2099 round-trips; leap years; date validation |
-| `test_battery` | `Battery/shimmer_battery.c` | ×2 | Charge-band hysteresis, charger states, LED colours, low-battery auto-stop |
+| `test_battery` | `Battery/shimmer_battery.c` | ×2 | Charge-band hysteresis, charger states, LED colours, low-battery auto-stop; docked or on USB-C, no reading counts towards it and no recording is stopped, a latch from before the dock included (DEV-1825) |
 | `test_boards` | `Boards/shimmer_boards.c` | ×2 | Every revision gate, across 25 board revisions |
 | `test_calibration` | `Calibration/shimmer_calibration.c` | ×2 | The length and offset bounds on the calibration dump: Bluetooth chunk reads and writes, record copies against the caller's slot, the dump's declared end and the RAM end, the SD calibration file's size, and a card that stops answering; the Shimmer3R gyro seed at every configuration range code, keyed on 0-5 rather than the chip's 0x0C for 4000 dps (DEV-999); the calibration file's read and write power a card that is off, and switch it back off unless another user holds it (DEV-1746) |
 | `test_cat24c16` | `EEPROM/cat24c16.c` | ×1 | The CAT24C16 driver against a fake part that NACKs during its 5 ms write cycle: page and block splitting, that every write returns with the part idle, the bounds, a failed read reading as `0xFF`; and the factory self-test under injected faults, which must put bytes 16-143 back whatever fails (DEV-1494, DEV-1495) |
@@ -938,6 +938,7 @@ is confirm the ADC actually reads what the cell is doing.
 | 5.7.2 | Undock at each charge band | LED colour matches the band |
 | 5.7.3 | Run to the auto-stop threshold with the option enabled | Logging stops; the card is readable |
 | 5.7.4 | The same with it disabled | Logging continues |
+| 5.7.5 | With it enabled, stream for a minute from a unit whose battery reads under the threshold, on the dock or (Shimmer3R) on USB-C. A Shimmer3R with no battery will do | Streaming continues |
 
 ### 5.8 Bluetooth link behaviour
 
