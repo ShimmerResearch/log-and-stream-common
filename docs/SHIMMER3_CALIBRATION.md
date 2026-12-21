@@ -936,6 +936,13 @@ handle that:
 - it reads the RAM image, with a count of changes to it;
 - it clears the flag once the host has written the file.
 
+**Not on USB-C.** The deferral tests `docked`, which is the cradle's
+dock-detect pin. A Shimmer3R on USB-C with no cradle is not docked by that
+test, though the PC has its card. A calibration written over Bluetooth then
+goes straight to the card's file, through the unit's own mount of the card,
+and the flag stays clear (DEV-1829). A Shimmer3R on USB-C showed this on the
+bench on 21 Dec 2026.
+
 ## 9. Host SDK mapping
 
 | Concept | Java (`Shimmer-Java-Android-API`) | TypeScript (`shimmer-web-sdk`) |

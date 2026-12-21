@@ -296,6 +296,18 @@ configures a docked unit from the card's file, as Consensys does, could not
 see this. It would show calibrations that are already out of date, and
 undocking would overwrite whatever it wrote to the file.
 
+**Only in a cradle.** "Docked" here is the cradle's dock-detect pin
+(`Board_isDocked()`). A Shimmer3R on USB-C with no cradle has `docked` = 0
+while the PC has its card over USB mass storage. There
+`ShimBt_updateCalibDumpFile` writes the card's file at once
+(`ShimCalib_ram2File()`), through the unit's own mount of the card rather than
+the PC's, and the flag stays clear (DEV-1829). The GET still answers, and the
+count still moves on each Bluetooth write. On the bench (21 Dec 2026), a
+Bluetooth calibration write to a Shimmer3R on USB-C left the flag clear and
+the count moved. The card's file held the new record when the card was next
+read after the unit left USB, though Windows went on showing the file's old
+contents while the card stayed mounted.
+
 ```
 request, the two bytes alone    24 03 05 01 0D 00 00 00  57 42
 request, 128 bytes from 0       24 03 05 01 0D 80 00 00  0D 79
@@ -313,7 +325,7 @@ is 1024 bytes on both platforms. The reply's `LEN` is `length + 4`:
 
 | Byte | Meaning |
 |---:|---|
-| 0 | Flags. Bit 0, `UART_CALIB_RAM_NEWER`: the image in RAM is newer than the card's file, and undocking will write it there. The other bits are 0 |
+| 0 | Flags. Bit 0, `UART_CALIB_RAM_NEWER`: the image in RAM is newer than the card's file, and undocking will write it there. Set only in a cradle (above). The other bits are 0 |
 | 1 | A count of changes to the image since boot. It is 8 bits and wraps, so only whether it moved between two replies means anything |
 | 2 on | `length` bytes of the image from `offset`: its 2-byte length field, the 8-byte version header, then the records ([calibration](SHIMMER3_CALIBRATION.md) §2) |
 
@@ -502,8 +514,9 @@ otherwise to the dock UART; on Shimmer3 always to the dock UART.
   `fleet.dock_protocol`) passed on a Shimmer3R over USB and a Shimmer3 in a
   Base6 slot (21 Dec 2026, an experiment run with no report). It read the
   flags, the count and the whole image, sent the refused requests, and
-  cleared the flag. On both units the flag was clear, so the path where a
-  Bluetooth calibration written while docked sets it has not run on a unit.
+  cleared the flag. A Bluetooth calibration write to the Shimmer3R on USB-C
+  moved the count and left the flag clear, as §4.5 describes for USB-C. The
+  flag being set, which needs a unit in a cradle, has not run on a unit.
   **Move under Verified against** once the change is on `main` and the pin is
   bumped.
 - **`GPIO_EXTERNAL` (§4.4).** The property is in a change later than the pin
