@@ -498,10 +498,14 @@ otherwise to the dock UART; on Shimmer3 always to the dock UART.
   the handlers were compiled out. Covered by the host tests
   `test_ram_change_count` (`Test/host/test_calibration.c`) and `test_calib_dump`
   (`Test/host/test_dock_args.c`), and by the dock walk's model
-  (`Test/hil/test_hil_dock.py`). The walk (`smoke.dock_protocol`,
-  `fleet.dock_protocol`) reads it but has not been run with it. **Move under
-  Verified against** once the change is on `main`, the pin is bumped and the
-  walk has run.
+  (`Test/hil/test_hil_dock.py`). On the bench, the walk (`smoke.dock_protocol`,
+  `fleet.dock_protocol`) passed on a Shimmer3R over USB and a Shimmer3 in a
+  Base6 slot (21 Dec 2026, an experiment run with no report). It read the
+  flags, the count and the whole image, sent the refused requests, and
+  cleared the flag. On both units the flag was clear, so the path where a
+  Bluetooth calibration written while docked sets it has not run on a unit.
+  **Move under Verified against** once the change is on `main` and the pin is
+  bumped.
 - **`GPIO_EXTERNAL` (§4.4).** The property is in a change later than the pin
   in **Verified against**; at the pin a GET of `0x0A` is `BAD_CMD`. Covered by
   the host tests `test_dock_gpio_read_while_disarmed`,
