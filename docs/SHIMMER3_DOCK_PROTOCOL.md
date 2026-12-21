@@ -518,8 +518,11 @@ otherwise to the dock UART; on Shimmer3 always to the dock UART.
   moved the count and left the flag clear, as §4.5 describes for USB-C. On
   the Shimmer3 in the Base6, the same write set the flag and moved the count.
   The walk then passed without clearing the flag, and a SET of `0` cleared it
-  without moving the count. Undocking with the flag set, or after clearing it,
-  has not run in a cradle: the bench cannot take a unit out of the Base6.
+  without moving the count. Lifted out of the Base6 with the flag set, it
+  wrote the RAM image over the card's file. Then, as a host does (§4.5), a
+  second Bluetooth write set the flag, the host wrote the card's file and
+  sent a SET of `0`. Lifted out again, the unit loaded that file into RAM and
+  rebuilt InfoMem from it. A Shimmer3R in a cradle has not been tried.
   **Move under Verified against** once the change is on `main` and the pin is
   bumped.
 - **`GPIO_EXTERNAL` (§4.4).** The property is in a change later than the pin
