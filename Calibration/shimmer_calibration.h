@@ -189,6 +189,11 @@ void ShimCalib_ramTempInit(void);
 
 uint8_t ShimCalib_ramWrite(const uint8_t *buf, uint8_t length, uint16_t offset);
 uint8_t ShimCalib_ramRead(uint8_t *buf, uint8_t length, uint16_t offset);
+/* A count of changes to the calibration image in RAM since boot, wrapping at
+ * 8 bits: a record written, a dump committed, the card's file loaded. Only
+ * whether it moved means anything. The dock's CALIB_DUMP reply carries it
+ * (docs/SHIMMER3_DOCK_PROTOCOL.md section 4.5). */
+uint8_t ShimCalib_getRamChangeCount(void);
 
 void ShimCalib_defaultAll(void);
 void ShimCalib_setDefaultForSensor(uint8_t sensor);

@@ -918,6 +918,24 @@ and [SHIMMER3_BT_COMMUNICATION_PROTOCOL.md](SHIMMER3_BT_COMMUNICATION_PROTOCOL.m
 §7.6. A `SET_CALIB_DUMP` accepted while docked still updates RAM, configuration
 bytes and InfoMem immediately; only the SD file lags.
 
+**The flag, and what a host sees.** The deferral is
+`ShimConfig_setRamCalibFlag(1)`. At undock, `LogAndStream_syncConfigAndCalibOnSd`
+checks the flag:
+
+- **Set:** it writes the RAM image over the card's file and clears the flag.
+  InfoMem is not rebuilt from the file; it took the calibration when Bluetooth
+  wrote it.
+- **Clear:** it loads the file into RAM and rebuilds InfoMem from it.
+
+So while the unit is docked, a host that has the card reads a file that
+undocking is about to overwrite. The dock's `UART_PROP_CALIB_DUMP` (DEV-1826,
+[SHIMMER3_DOCK_PROTOCOL.md](SHIMMER3_DOCK_PROTOCOL.md) §4.5) lets the host
+handle that:
+
+- it reports the flag;
+- it reads the RAM image, with a count of changes to it;
+- it clears the flag once the host has written the file.
+
 ## 9. Host SDK mapping
 
 | Concept | Java (`Shimmer-Java-Android-API`) | TypeScript (`shimmer-web-sdk`) |
