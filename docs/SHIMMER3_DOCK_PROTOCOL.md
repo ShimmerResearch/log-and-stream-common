@@ -515,8 +515,11 @@ otherwise to the dock UART; on Shimmer3 always to the dock UART.
   Base6 slot (21 Dec 2026, an experiment run with no report). It read the
   flags, the count and the whole image, sent the refused requests, and
   cleared the flag. A Bluetooth calibration write to the Shimmer3R on USB-C
-  moved the count and left the flag clear, as §4.5 describes for USB-C. The
-  flag being set, which needs a unit in a cradle, has not run on a unit.
+  moved the count and left the flag clear, as §4.5 describes for USB-C. On
+  the Shimmer3 in the Base6, the same write set the flag and moved the count.
+  The walk then passed without clearing the flag, and a SET of `0` cleared it
+  without moving the count. Undocking with the flag set, or after clearing it,
+  has not run in a cradle: the bench cannot take a unit out of the Base6.
   **Move under Verified against** once the change is on `main` and the pin is
   bumped.
 - **`GPIO_EXTERNAL` (§4.4).** The property is in a change later than the pin
