@@ -50,6 +50,8 @@ and — as importantly — what each layer of testing cannot tell you.
 | Host-test CI | `.github/workflows/host-tests.yml` |
 | Formatting gate | `clang-format-check.yml`, all three repositories |
 | Documentation gate | `.github/workflows/docs-in-step.yml` |
+| Docs impact gate | `.github/workflows/docs-impact.yml`, the organization's check that a PR description answers its Docs impact section |
+| Doc links gate | `.github/workflows/doc-links.yml`, the organization's check that links between docs still resolve |
 | CubeMX guard (S3R) | `shimmer3r-firmware` `scripts/check_cubemx_guards.sh` |
 | On-device suites | `Extras/python_scripts/` |
 | Factory self-test | [SHIMMER3R_FACTORY_TEST_REPORT.md](SHIMMER3R_FACTORY_TEST_REPORT.md) |
