@@ -936,9 +936,9 @@ handle that:
 - it reads the RAM image, with a count of changes to it;
 - it clears the flag once the host has written the file.
 
-**Not on USB-C.** The deferral tests `docked`, which is the cradle's
-dock-detect pin. A Shimmer3R on USB-C with no cradle is not docked by that
-test, though the PC has its card. A calibration written over Bluetooth then
+**Not on USB-C.** The deferral tests `docked`, which is the dock-detect pin
+that a dock or a Base6 or Base15 slot drives. A Shimmer3R on a USB-C cable, in
+neither, is not docked by that test, though the PC has its card. A calibration written over Bluetooth then
 goes straight to the card's file, through the unit's own mount of the card,
 and the flag stays clear (DEV-1829). A Shimmer3R on USB-C showed this on the
 bench on 21 Dec 2026.

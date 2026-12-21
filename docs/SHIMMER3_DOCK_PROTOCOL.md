@@ -296,9 +296,10 @@ configures a docked unit from the card's file, as Consensys does, could not
 see this. It would show calibrations that are already out of date, and
 undocking would overwrite whatever it wrote to the file.
 
-**Only in a cradle.** "Docked" here is the cradle's dock-detect pin
-(`Board_isDocked()`). A Shimmer3R on USB-C with no cradle has `docked` = 0
-while the PC has its card over USB mass storage. There
+**Only in a dock or a Base.** "Docked" here is the dock-detect pin
+(`Board_isDocked()`), which a dock or a Base6 or Base15 slot drives. A
+Shimmer3R on a USB-C cable, in neither, has `docked` = 0 while the PC has its
+card over USB mass storage. There
 `ShimBt_updateCalibDumpFile` writes the card's file at once
 (`ShimCalib_ram2File()`), through the unit's own mount of the card rather than
 the PC's, and the flag stays clear (DEV-1829). The GET still answers, and the
@@ -325,7 +326,7 @@ is 1024 bytes on both platforms. The reply's `LEN` is `length + 4`:
 
 | Byte | Meaning |
 |---:|---|
-| 0 | Flags. Bit 0, `UART_CALIB_RAM_NEWER`: the image in RAM is newer than the card's file, and undocking will write it there. Set only in a cradle (above). The other bits are 0 |
+| 0 | Flags. Bit 0, `UART_CALIB_RAM_NEWER`: the image in RAM is newer than the card's file, and undocking will write it there. Set only in a dock or a Base (above). The other bits are 0 |
 | 1 | A count of changes to the image since boot. It is 8 bits and wraps, so only whether it moved between two replies means anything |
 | 2 on | `length` bytes of the image from `offset`: its 2-byte length field, the 8-byte version header, then the records ([calibration](SHIMMER3_CALIBRATION.md) §2) |
 
@@ -522,7 +523,8 @@ otherwise to the dock UART; on Shimmer3 always to the dock UART.
   wrote the RAM image over the card's file. Then, as a host does (§4.5), a
   second Bluetooth write set the flag, the host wrote the card's file and
   sent a SET of `0`. Lifted out again, the unit loaded that file into RAM and
-  rebuilt InfoMem from it. A Shimmer3R in a cradle has not been tried.
+  rebuilt InfoMem from it. A Shimmer3R in a dock or a Base has not been
+  tried.
   **Move under Verified against** once the change is on `main` and the pin is
   bumped.
 - **`GPIO_EXTERNAL` (§4.4).** The property is in a change later than the pin
