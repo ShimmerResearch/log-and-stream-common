@@ -682,7 +682,7 @@ Three things matter when writing configuration bytes directly:
 |---:|---|---|
 | 7 | `singleTouchStart` | One button press starts a synchronised trial |
 | 4 | `tcxo` | Use the temperature-compensated oscillator |
-| 0 | `lowBatteryAutoStop` | Stop logging on low battery |
+| 0 | `lowBatteryAutoStop` | Stop logging and streaming on low battery, undocked and off USB-C only ([SHIMMER3_BATTERY_AND_CHARGING.md](SHIMMER3_BATTERY_AND_CHARGING.md) §4) |
 
 Bits 6, 5, 3, 2 and 1 are unused. Both `tcxo` and `singleTouchStart` are forced
 off at validation on hardware that does not support them (§10).

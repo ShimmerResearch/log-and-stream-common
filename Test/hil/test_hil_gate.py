@@ -119,6 +119,231 @@ class Rules(unittest.TestCase):
                 self.assertFalse(v.ok)
 
 
+def fail(rid, units=None, note=None):
+    r = {"id": rid, "status": "fail"}
+    if units is not None:
+        r["units"] = units
+    if note:
+        r["note"] = note
+    return r
+
+
+def disposition(entries, **over):
+    d = {
+        "schema": hil_gate.DISPOSITION_SCHEMA,
+        "platform": "shimmer3r",
+        "commit": SHA,
+        "firmware_version": "1.01.022",
+        "operator": "tester",
+        "created": "2026-10-12T12:00:00Z",
+        "dispositions": entries,
+    }
+    d.update(over)
+    return d
+
+
+def entry(report_name, rid, cls="host", reason="LE connection parameters stale", **over):
+    e = {"report": report_name, "id": rid, "class": cls, "reason": reason}
+    e.update(over)
+    return e
+
+
+# A first run that fails a.two, and a re-run on the same bench an hour later
+# that passes it.
+FIRST = report([ok("a.one"), fail("a.two", note="slow")], created="2026-10-12T10:00:00Z")
+RERUN = report([ok("a.two")], created="2026-10-12T11:00:00Z")
+
+
+def gate_d(reports, dispositions):
+    return hil_gate.evaluate("shimmer3r", SHA, "1.01.022", reports, REQUIRED, dispositions)
+
+
+class Dispositions(unittest.TestCase):
+    """Rule 3's disposition: a failure the bench, host or harness caused, which
+    a later run on the same bench passed, does not block - and is not hidden."""
+
+    def test_without_a_disposition_a_failure_that_later_passed_still_blocks(self):
+        v = gate({"first.json": FIRST, "rerun.json": RERUN})
+        self.assertFalse(v.ok)
+
+    def test_disposition_and_later_pass_clear_the_failure(self):
+        v = gate_d({"first.json": FIRST, "rerun.json": RERUN},
+                   {"d.json": disposition([entry("first.json", "a.two", issue="DEV-9")])})
+        self.assertTrue(v.ok, v.problems)
+        self.assertEqual(len(v.cleared), 1)
+        self.assertIn("first.json (slow)", v.cleared[0])
+        self.assertIn("then passed in rerun.json", v.cleared[0])
+        self.assertIn("host (LE connection parameters stale; DEV-9)", v.cleared[0])
+        self.assertIn("failed, then passed: host", v.covered["a.two"])
+
+    def test_cleared_failure_reaches_the_summary(self):
+        reports = {"first.json": FIRST, "rerun.json": RERUN}
+        disps = {"d.json": disposition([entry("first.json", "a.two", cls="bench", reason="dock reseated")])}
+        v = gate_d(reports, disps)
+        out = hil_gate.summary_markdown("shimmer3r", SHA, "1.01.022", reports, REQUIRED, v, disps)
+        self.assertIn("PASSED", out)
+        self.assertIn("**Failed, then passed**", out)
+        self.assertIn("bench (dock reseated)", out)
+        self.assertIn("| d.json | tester |", out)
+
+    def test_every_clearing_class_clears(self):
+        for cls in hil_gate.CLEARING_CLASSES:
+            with self.subTest(cls=cls):
+                v = gate_d({"first.json": FIRST, "rerun.json": RERUN},
+                           {"d.json": disposition([entry("first.json", "a.two", cls=cls)])})
+                self.assertTrue(v.ok, v.problems)
+
+    def test_firmware_class_still_blocks(self):
+        v = gate_d({"first.json": FIRST, "rerun.json": RERUN},
+                   {"d.json": disposition([entry("first.json", "a.two", cls="firmware")])})
+        self.assertFalse(v.ok)
+        self.assertTrue(any("needs a waiver" in p for p in v.problems), v.problems)
+        self.assertEqual(v.cleared, [])
+
+    def test_no_later_pass_still_blocks(self):
+        v = gate_d({"first.json": FIRST,
+                    "earlier.json": report([ok("a.two")], created="2026-10-12T09:00:00Z")},
+                   {"d.json": disposition([entry("first.json", "a.two")])})
+        self.assertFalse(v.ok)
+        self.assertTrue(any("no later report" in p for p in v.problems), v.problems)
+
+    def test_a_pass_at_the_same_time_is_not_later(self):
+        v = gate_d({"first.json": FIRST, "rerun.json": report([ok("a.two")], created=FIRST["created"])},
+                   {"d.json": disposition([entry("first.json", "a.two")])})
+        self.assertFalse(v.ok)
+
+    def test_a_later_pass_on_another_bench_does_not_clear(self):
+        v = gate_d({"first.json": FIRST, "rerun.json": dict(RERUN, bench="bench-2")},
+                   {"d.json": disposition([entry("first.json", "a.two")])})
+        self.assertFalse(v.ok)
+
+    def test_a_later_failure_is_not_a_pass(self):
+        v = gate_d({"first.json": FIRST,
+                    "rerun.json": report([fail("a.two")], created="2026-10-12T11:00:00Z")},
+                   {"d.json": disposition([entry("first.json", "a.two")])})
+        self.assertFalse(v.ok)
+
+    def test_a_failure_after_the_pass_blocks_on_its_own(self):
+        # fail, pass, fail: the first is cleared, the last has no later pass.
+        last = report([fail("a.two")], created="2026-10-12T12:00:00Z")
+        v = gate_d({"first.json": FIRST, "rerun.json": RERUN, "last.json": last},
+                   {"d.json": disposition([entry("first.json", "a.two"), entry("last.json", "a.two")])})
+        self.assertFalse(v.ok)
+        self.assertEqual(len(v.cleared), 1)
+        self.assertTrue(any("last.json" in p and "no later report" in p for p in v.problems), v.problems)
+
+    def test_each_failed_unit_must_pass_later(self):
+        first = report([ok("a.one"), fail("a.two", units={"u1": "fail", "u2": "fail", "u3": "pass"})],
+                       created="2026-10-12T10:00:00Z")
+        only_u1 = report([dict(ok("a.two"), units={"u1": "pass"})], created="2026-10-12T11:00:00Z")
+        d = {"d.json": disposition([entry("first.json", "a.two")])}
+        v = gate_d({"first.json": first, "r1.json": only_u1}, d)
+        self.assertFalse(v.ok, "u2 was never seen passing again")
+        self.assertEqual(v.cleared, [])
+
+        # u2 passes in a later run whose item failed on u1: u2's pass counts,
+        # and that run's own failure is what then blocks.
+        u2_pass_u1_fail = report([fail("a.two", units={"u1": "fail", "u2": "pass"})],
+                                 created="2026-10-12T12:00:00Z")
+        v = gate_d({"first.json": first, "r1.json": only_u1, "r2.json": u2_pass_u1_fail}, d)
+        self.assertEqual(len(v.cleared), 1, v.problems)
+        self.assertIn("then passed in r1.json, r2.json", v.cleared[0])
+        self.assertFalse(v.ok)
+        self.assertTrue(any("FAILED in r2.json" in p for p in v.problems), v.problems)
+
+    def test_a_later_pass_naming_no_units_does_not_show_a_unit_passing(self):
+        first = report([ok("a.one"), fail("a.two", units={"u1": "fail"})], created="2026-10-12T10:00:00Z")
+        v = gate_d({"first.json": first, "rerun.json": RERUN},
+                   {"d.json": disposition([entry("first.json", "a.two")])})
+        self.assertFalse(v.ok)
+
+    def test_a_disposition_does_not_cover_a_required_item_on_its_own(self):
+        # Coverage still needs a pass; the disposition only speaks for the failure.
+        v = gate_d({"first.json": FIRST}, {"d.json": disposition([entry("first.json", "a.two")])})
+        self.assertFalse(v.ok)
+        self.assertNotIn("a.two", v.covered)
+
+    def test_a_created_time_without_a_zone_cannot_be_ordered(self):
+        v = gate_d({"first.json": dict(FIRST, created="2026-10-12T10:00:00"), "rerun.json": RERUN},
+                   {"d.json": disposition([entry("first.json", "a.two")])})
+        self.assertFalse(v.ok)
+
+
+class DispositionStructure(unittest.TestCase):
+    """A disposition naming something the gate does not know rejects the set."""
+
+    REPORTS = {"first.json": FIRST, "rerun.json": RERUN}
+
+    def assertRejected(self, disps, words, reports=None):
+        v = gate_d(reports or self.REPORTS, disps)
+        self.assertFalse(v.ok)
+        self.assertEqual(v.cleared, [])
+        self.assertTrue(any(words in p for p in v.problems), v.problems)
+
+    def test_unknown_report(self):
+        self.assertRejected({"d.json": disposition([entry("nope.json", "a.two")])}, "not one of the reports")
+
+    def test_unknown_item(self):
+        self.assertRejected({"d.json": disposition([entry("first.json", "a.nine")])}, "has no result a.nine")
+
+    def test_item_that_did_not_fail(self):
+        self.assertRejected({"d.json": disposition([entry("first.json", "a.one")])}, "did not fail")
+
+    def test_unknown_class(self):
+        self.assertRejected({"d.json": disposition([entry("first.json", "a.two", cls="weather")])},
+                            "class must be")
+
+    def test_missing_reason(self):
+        for reason in ("", "  ", None):
+            with self.subTest(reason=reason):
+                self.assertRejected({"d.json": disposition([entry("first.json", "a.two", reason=reason)])},
+                                    "missing reason")
+
+    def test_issue_must_be_an_issue_key(self):
+        for issue in ("soon", "DEV-1\n", 7):
+            with self.subTest(issue=issue):
+                self.assertRejected({"d.json": disposition([entry("first.json", "a.two", issue=issue)])},
+                                    "issue must be")
+
+    def test_unknown_field(self):
+        self.assertRejected({"d.json": disposition([entry("first.json", "a.two", clas="host")])},
+                            "unknown field")
+
+    def test_already_waived(self):
+        first = report([ok("a.one"), {"id": "a.two", "status": "fail", "waiver": "DEV-1"}],
+                       created="2026-10-12T10:00:00Z")
+        self.assertRejected({"d.json": disposition([entry("first.json", "a.two")])}, "already waived",
+                            reports={"first.json": first, "rerun.json": RERUN})
+
+    def test_two_dispositions_for_one_failure(self):
+        self.assertRejected({"d1.json": disposition([entry("first.json", "a.two")]),
+                             "d2.json": disposition([entry("first.json", "a.two", cls="bench")])},
+                            "already has a disposition")
+
+    def test_empty_list(self):
+        self.assertRejected({"d.json": disposition([])}, "non-empty list")
+
+    def test_wrong_build(self):
+        for over, words in (({"commit": OTHER_SHA}, "commit"), ({"firmware_version": "1.01.021"}, "version"),
+                            ({"platform": "shimmer3"}, "shimmer3,"), ({"schema": "x/1"}, "schema"),
+                            ({"commit": SHA[:12]}, "40-character")):
+            with self.subTest(over=over):
+                self.assertRejected({"d.json": disposition([entry("first.json", "a.two")], **over)}, words)
+
+    def test_missing_operator(self):
+        d = disposition([entry("first.json", "a.two")])
+        del d["operator"]
+        self.assertRejected({"d.json": d}, "missing operator")
+
+    def test_summary_escapes_the_reason(self):
+        disps = {"d.json": disposition([entry("first.json", "a.two", reason="x\n## injected | <b>")])}
+        v = gate_d(self.REPORTS, disps)
+        self.assertTrue(v.ok, v.problems)
+        out = hil_gate.summary_markdown("shimmer3r", SHA, "1.01.022", self.REPORTS, REQUIRED, v, disps)
+        self.assertNotIn("\n## injected", out)
+        self.assertNotRegex(out, r"(?<!\\)<b>")
+
+
 class Binding(unittest.TestCase):
     """A report is evidence about one build only."""
 
@@ -246,6 +471,29 @@ class Files(unittest.TestCase):
             Path(d, "broken.json").write_text("{", encoding="utf-8")
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(hil_gate.main(args + [str(Path(d, "broken.json"))]), 2)
+                self.assertEqual(hil_gate.main(args + ["--disposition", str(Path(d, "broken.json")),
+                                                       str(good)]), 2)
+
+    def test_cli_disposition_clears_a_failure_that_later_passed(self):
+        with tempfile.TemporaryDirectory() as d:
+            reqs = hil_gate.load_required("shimmer3r")
+            first = report([ok(i["id"]) for i in reqs[1:]] + [fail(reqs[0]["id"])],
+                           created="2026-10-12T10:00:00Z")
+            rerun = report([ok(reqs[0]["id"])], created="2026-10-12T11:00:00Z")
+            Path(d, "hil-report-1.json").write_text(json.dumps(first), encoding="utf-8")
+            Path(d, "hil-report-2.json").write_text(json.dumps(rerun), encoding="utf-8")
+            Path(d, "hil-disposition-1.json").write_text(json.dumps(disposition(
+                [entry("hil-report-1.json", reqs[0]["id"], cls="harness", reason="stale port")])),
+                encoding="utf-8")
+            args = ["--platform", "shimmer3r", "--commit", SHA, "--version", "1.01.022",
+                    str(Path(d, "hil-report-1.json")), str(Path(d, "hil-report-2.json"))]
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(hil_gate.main(args), 1)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(hil_gate.main(args + ["--disposition",
+                                                       str(Path(d, "hil-disposition-1.json"))]), 0)
+            self.assertIn("harness (stale port)", buf.getvalue())
 
     def test_signoff_refuses_a_report_name_the_gate_would_not_read(self):
         import hil_signoff

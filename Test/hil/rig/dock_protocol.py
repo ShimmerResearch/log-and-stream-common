@@ -25,7 +25,8 @@ from rig import dock
 from rig.dock import (BAD_ARG, BAD_CMD, BAD_CRC, CMD_GET, CMD_SET, COMP_BAT, COMP_BLUETOOTH,
                       COMP_D_ACCEL, COMP_DAUGHTER_CARD, COMP_GSR, COMP_SHIMMER, COMP_TEST, PROP_BAT_VALUE,
                       PROP_BT_VER, PROP_CARD_ID, PROP_CARD_MEM, PROP_CURR_TIME, PROP_ENTER_BOOTLOADER,
-                      PROP_INFOMEM, PROP_LED0_STATE, PROP_MAC, PROP_RWC_CFG_TIME, PROP_VER, TICKS_PER_S, frame)
+                      PROP_GPIO_EXTERNAL, PROP_INFOMEM, PROP_LED0_STATE, PROP_MAC, PROP_RWC_CFG_TIME, PROP_VER,
+                      TICKS_PER_S, frame)
 
 S3R, S3 = "shimmer3r", "shimmer3"
 HW_VERSION = {S3R: 10, S3: 3}
@@ -181,6 +182,19 @@ def gets(w: Walk, mac: str | None, version: str | None) -> dict:
         w.check(d.get(COMP_SHIMMER, PROP_INFOMEM, struct.pack("<BH", 0, 0)) == b"",
                 "INFOMEM of length 0 returned data")
     seen["infomem"] = im
+
+    # Pin 10 of the dock connector. What drives it depends on the dock and on
+    # whether the TTL capture is armed, so only the reply's shape is judged;
+    # fleet.dock_gpio_external drives it. Firmware from before the request
+    # answers BAD_CMD, and the note's GET count is then one fewer.
+    r = d.request(CMD_GET, COMP_SHIMMER, PROP_GPIO_EXTERNAL)
+    seen["gpio_external"] = r.code == dock.CMD_RSP
+    if r.code != BAD_CMD and w.check(
+            r.code == dock.CMD_RSP and (r.comp, r.prop) == (COMP_SHIMMER, PROP_GPIO_EXTERNAL),
+            f"GPIO_EXTERNAL gave {r.name} {r.comp:#x}/{r.prop:#x}"):
+        w.got.add("GPIO_EXTERNAL")
+        w.check(len(r.data) == 1 and r.data[0] <= dock.GPIO_EXT_NOT_READ,
+                f"GPIO_EXTERNAL gave {r.data.hex()}, expected one byte 0-2")
     return seen
 
 
@@ -219,6 +233,7 @@ def errors(w: Walk, seen: dict) -> None:
         (S, COMP_SHIMMER, PROP_MAC, "SET MAC"),
         (S, COMP_SHIMMER, PROP_VER, "SET VER"),
         (S, COMP_SHIMMER, PROP_CURR_TIME, "SET CURR_LOCAL_TIME"),
+        (S, COMP_SHIMMER, PROP_GPIO_EXTERNAL, "SET GPIO_EXTERNAL (GET only)"),
         (S, COMP_BAT, PROP_BAT_VALUE, "SET BAT VALUE"),
         (S, COMP_BLUETOOTH, PROP_BT_VER, "SET BT VER"),
         (S, COMP_TEST, dock.FACTORY_TEST_COUNT, "SET TEST suite 4 (past the last)"),
@@ -238,6 +253,9 @@ def errors(w: Walk, seen: dict) -> None:
                               (COMP_SHIMMER, PROP_CURR_TIME, "CURR_LOCAL_TIME"),
                               (COMP_BAT, PROP_BAT_VALUE, "BAT"), (COMP_BLUETOOTH, PROP_BT_VER, "BT VER")]:
         w.expect(f"GET {label} with a byte too many", frame(G, comp, prop, b"\x00"), BAD_ARG)
+    # Firmware without the request never gets as far as its LEN.
+    w.expect("GET GPIO_EXTERNAL with a byte too many", frame(G, COMP_SHIMMER, PROP_GPIO_EXTERNAL, b"\x00"),
+             BAD_ARG if seen.get("gpio_external") else BAD_CMD)
     w.expect("SET RWC_CFG_TIME with 7 bytes", frame(S, COMP_SHIMMER, PROP_RWC_CFG_TIME, bytes(7)), BAD_ARG)
     w.expect("SET RWC_CFG_TIME with 9 bytes", frame(S, COMP_SHIMMER, PROP_RWC_CFG_TIME, bytes(9)), BAD_ARG)
 

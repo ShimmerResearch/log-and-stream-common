@@ -1279,11 +1279,10 @@ void ShimConfig_loadSensorConfigAndCalib(void)
   //Read storedConfig from SD cfg file or update it from RAM if RAM is newer
   if (!shimmerStatus.docked && LogAndStream_checkSdInSlot())
   { //sd card ready to access
-    if (!shimmerStatus.sdPowerOn)
-    {
-      //Hits here when undocked
-      Board_setSdPower(1);
-    }
+    //Hits here when undocked
+    /* Held across the whole sync, so the files' own holds below do not switch
+     * a card that was off on and off for each (SDCard/shimmer_sd_power.h) */
+    ShimSdPower_acquire(SD_HOLD_INFO_SYNC);
     if (ShimConfig_getFlagWriteCfgToSd())
     { //info > sdcard
       if (ShimSdCfgFile_generate())
@@ -1315,6 +1314,7 @@ void ShimConfig_loadSensorConfigAndCalib(void)
       ShimCalib_ram2File();
     }
 #endif
+    ShimSdPower_release(SD_HOLD_INFO_SYNC);
   }
 
   //TODO should this only be called if calib dump file is available?

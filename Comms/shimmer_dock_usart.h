@@ -78,25 +78,34 @@
 #if defined(SHIMMER3R)
 #define UART_PROP_ENTER_BOOTLOADER 0x09
 #endif
+/* GET only: the level of the dock connector's pin 10, the TTL input (P1.5 on
+ * Shimmer3, PE9 on Shimmer3R), read with the input's pull-up on. One byte,
+ * UART_GPIO_EXT_*. */
+#define UART_PROP_GPIO_EXTERNAL 0x0A
+#define UART_GPIO_EXT_LOW       0x00
+#define UART_GPIO_EXT_HIGH      0x01
+/* Not read: the TTL capture is armed and owns the input's pull, or the board
+ * has no TTL input on pin 10 */
+#define UART_GPIO_EXT_NOT_READ  0x02
 
 //component == UART_COMP_BAT:
 //#define UART_PROP_SAMPLE_RATE       0x01
-#define UART_PROP_VALUE        0x02
+#define UART_PROP_VALUE         0x02
 //#define UART_PROP_DIVIDER           0x05
 
 //component == UART_COMP_DAUGHTER_CARD:
-#define UART_PROP_CARD_ID      0x02
-#define UART_PROP_CARD_MEM     0x03
+#define UART_PROP_CARD_ID       0x02
+#define UART_PROP_CARD_MEM      0x03
 
 //component == UART_COMP_D_ACCEL:
 //#define UART_PROP_ENABLE            0x00
 //#define UART_PROP_SAMPLE_RATE       0x01
-#define UART_PROP_DATA_RATE    0x02
-#define UART_PROP_RANGE        0x03
-#define UART_PROP_LP_MODE      0x04
-#define UART_PROP_HR_MODE      0x05
-#define UART_PROP_FREQ_DIVIDER 0x06
-#define UART_PROP_CALIBRATION  0x07
+#define UART_PROP_DATA_RATE     0x02
+#define UART_PROP_RANGE         0x03
+#define UART_PROP_LP_MODE       0x04
+#define UART_PROP_HR_MODE       0x05
+#define UART_PROP_FREQ_DIVIDER  0x06
+#define UART_PROP_CALIBRATION   0x07
 
 //component == UART_COMP_GSR:
 //#define UART_PROP_ENABLE            0x00

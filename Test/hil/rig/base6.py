@@ -148,6 +148,21 @@ class Base6:
             raise RigError(f"Base6 refused to {'unmask' if connected else 'mask'} the BSL lines: "
                            f"{r!r} after {TRIES} tries")
 
+    def drive_pin10(self, mode: str) -> None:
+        """Drive the slots' pin 10 (SDG): "O0" pulls it low, "O1" and "I" let it go.
+
+        The Base6's own MCU drives one line, which reaches every slot's pin 10
+        through a diode, so it can only pull pin 10 low, in all slots at once.
+        "O1" and "I" (an input, as the Base6 boots) both leave pin 10 to the
+        Shimmer. Put it back to "I" when done.
+        """
+        mode = mode.upper()
+        if mode not in ("O0", "O1", "I"):
+            raise ValueError(mode)
+        done, r = self._cmd_until(f"SDG,{mode}$", lambda r: r.startswith(f"G,{mode}"))
+        if not done:
+            raise RigError(f"Base6 SDG,{mode}$ answered {r!r} after {TRIES} tries")
+
     def disconnect(self) -> bool:
         """Disconnect every slot (SDD$). Returns whether the Base6 said it did.
         A refusal does not raise: close() runs this on the way out of a failure."""
