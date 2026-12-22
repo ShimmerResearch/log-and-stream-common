@@ -60,7 +60,8 @@ The three `*_offline.py` files need no unit, and `make -C Test/host test` runs t
 - `baseline_hex`, a release from before the boot stage;
 - `debug_hex`;
 - `test_builds` (`hang_after_start`, `crash_loop`, `fault_injection`);
-- `bt_classic_port`, `ble_mac` and `dock_port`.
+- `bt_classic_port`, `ble_mac` and `dock_port`;
+- `usb_drive`, the unit's drive letter, for `drive_busy`. Only needed when the PC has more than one removable drive.
 
 `battery` says what cuts the unit's power: `none` (no battery: unplugging USB-C cuts it), `wired` (the battery cannot be pulled, so the power-cut cases skip) or `removable` (the default). Cases that run on the battery skip on `none`.
 
@@ -80,8 +81,8 @@ python test_fw_update.py --list
 | `first-pass` | The ten items that show an option works at all |
 | `automated` | Every G1, G3 and G5 item that needs no operator |
 | `attended` | Every G1, G3 and G5 item that prompts the operator |
-| `option1` | The 42 items that verify option 1's own code (`option1-unattended`: the 29 with no operator; `option1-attended`: the 13 with one) |
-| `option2` | The same 42 and `fwu.g3.busy_backup`, 43 items, on an option 2 (copy-install) build with `layout` 2 (`option2-unattended`: 30; `option2-attended`: 13) |
+| `option1` | The 48 items that verify option 1's own code (`option1-unattended`: the 34 with no operator; `option1-attended`: the 14 with one) |
+| `option2` | The same 48 and the four only copy-install has (`busy_backup`, `reset_mid_copy`, `bt_reconnect`, `cdc_stall`), 52 items, on an option 2 build with `layout` 2 (`option2-unattended`: 38; `option2-attended`: 14) |
 | `verdicts` | `fwu.g1.vos` and `fwu.g1.torn_record` |
 | `bluetooth` | The G4 items, over Classic and over BLE, and the G3 first-pass items again: on an option N + Bluetooth build |
 | `all` | Everything |
@@ -98,21 +99,28 @@ python test_fw_update.py --list
 
 If none of these brings the unit back, the run stops and reports it out of service.
 
-**The `fault_injection` test build** is the release with three faults the suite sets at run time, by writing `0xEC<mode:4><block:8><delay:12>` to TAMP_BKP16R through the ST-Link; the firmware clears it when the fault strikes. It is never committed to the firmware.
+**The `fault_injection` test build** is the release with five faults the suite sets at run time, by writing `0xEC<mode:4><block:8><delay:12>` to TAMP_BKP16R through the ST-Link. When the fault strikes, the firmware changes the top byte to `0xED`; the suite requires that mark, because a word that reads 0 only shows that the backup registers were lost. It is never committed to the firmware.
 
 | Mode | What the firmware does | Used by |
 |---|---|---|
 | 1 | The flagged read of that 16-byte block of the settings page fails, until the page is erased | `settings_bad_block` |
 | 2 | Resets `delay` x 4 loop passes after a settings save starts programming that block (from RAM) | `settings_cut` |
 | 3 | Pulses the Bluetooth module's reset, so the module restarts unasked | `bt_module_restart` |
+| 4 | The next update record fails to write, once | `record_failed` |
+| 5 | Pulses the module's reset at every start, before it advertises; stays armed | `bt_module_limit` |
 
-TAMP_BKP17R counts the settings reads that really failed the flash error check, so `settings_cut` also shows whether a reset can tear a write. `settings_bad_block`, `settings_cut`, `bt_reboot` and `bt_module_restart` cover two faults found by review on 22 Dec 2026. `settings_cut` also covers a page written only part-way: the blocks after the cut read blank, with no flash error.
+TAMP_BKP17R counts the settings reads that failed the flash error check (in modes 3 and 5, the pulses), so `settings_cut` also shows whether a reset can tear a write. `settings_bad_block`, `settings_cut`, `bt_reboot` and `bt_module_restart` cover two faults found by review on 22 Dec 2026. `settings_cut` also covers a page written only part-way: the blocks after the cut read blank, with no flash error. Both options write blocks 1 to 31 and then block 0, so a cut leaves the defaults or the whole new settings.
+
+**The boot model** (`replay` and `predict` in `fwu_bench.py`) follows the frozen builds of 22 Dec 2026, option 1 common `ec59ec6` and option 2 common `4154781`, one record and one decision at a time. It was compared with their C code, built for the PC, on random record histories with records lost.
+
+**What the suite does not test:** a very slow SD card, a flash error interrupt that arrives late (unless `settings_cut`'s sweep provokes one), a power loss within microseconds of a trial start, and the option bytes (watchdog and write protection), which it never changes.
 
 **What the bench taught (option 1, unit C, 10-11 Dec 2026).** The suite has run on a unit. These are how it behaves now, and why:
 
 - **ST's bootloader can lose the jump after a DFU Go (DEV-1316).** ST's ROM stops its USB for the leave, an SOF can overwrite its "jump" state, and it then idles with no USB presence at all; none of our code runs. Before each DFU Go the suite arms the hand-off block (resetCause 0, re-sealed; word 7 = `0xA5A5A5A5`; the entered-ST's-bootloader marker kept, since it gives route 3). If the unit does not come back, it captures the state first (VTOR, PC and R0-R3, RCC_CSR, FLASH_OPTR, the clock enables, the OTG_HS registers, the hand-off block and PH3 with their clocks on). It is scored DEV-1316 only with no USB presence, OTG `GAHBCFG` 0 with `DCTL.SDIS` set, and the armed block untouched: then an ST-Link reset, and the case's own checks assert the written image was adopted. Any other miss fails as a firmware fault. A designed entry into ST's bootloader has `GAHBCFG` 1, `SDIS` clear, and ST's DFU listed.
 - **A third kind of 'no USB': a boot-stage reset loop** (review finding 1: an NMI per flash double-ECC error that resets at every boot). The PC sits in the boot stage (below slot A), the hand-off cause is a software reset and `failedStarts` does not rise. Whenever a unit has no USB at all, after a DFU Go or at the end of any case, the suite samples the PC and the hand-off (`probe_reset_loop`) before recovering it, and names the class in the report.
-- **The update floor is per layout** (`FLOORS`): option 1 v1.01.030, option 2 v1.01.032 (from fw 0d046394). `refusals` checks a version one below it.
+- **The update floor** (`FLOORS`) is v1.01.031 for both options. `refusals` checks a version one below it.
+- **The reset after End waits for the USB drive.** It comes about 2 s after End, or once the PC has left the unit's drive alone for 10 s, and at most about 62 s after End. A restart held for Bluetooth waits for the drive with no limit.
 - **The boot-loop limit.** Ten starts in a row that never reach healthy (about 42 s after a reset on unit C) send the unit to ST's bootloader, as designed. Every case therefore ends by waiting until the hand-off's `failedStarts` is 0.
 - **Flash is written with the core held in reset** (`mode=UR`). A hot-plug write races the running code, and some files (the Debug combined hex) failed every time with "failed to download Sector[0]".
 - **The dock's FTDI port is opened with DTR and RTS low** (`DockSerial(dock=True)`): they drive the unit's NRST and BOOT0. The USB-C CDC port must keep pyserial's default, DTR high, or the firmware does not answer.

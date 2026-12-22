@@ -70,26 +70,30 @@ USB_REGRESSION = {"fwu.g3.capability", "fwu.g3.update_both_ways", "fwu.g3.refusa
 # 37, agreed with the user on 10 Dec 2026 as the only ones to run until option 1 is
 # settled; 38 from 16 Dec, when fwu.g3.logging was split and stream_during_update added;
 # 42 from 22 Dec, when a review found two faults the 38 do not reach (the settings_* and
-# bt_* reboot cases). Left out: Bluetooth OTA (G4, parked), and what does not test option 1's code
-# (start-up time, factory test, timings, DEV-1316, option 2's busy backup).
+# bt_* reboot cases); 48 for the frozen builds of 22 Dec (the factory test under the watchdog,
+# the restarts held for the USB drive, the module-restart limit, a record that will not write).
+# Left out: Bluetooth OTA (G4, parked), and what does not test option 1's code (start-up time,
+# timings, DEV-1316, option 2's own cases).
 OPTION1 = {
-    # G1 boot stage and A/B slots, and the settings page (19)
+    # G1 boot stage and A/B slots, the settings page, the factory test (22)
     "fwu.g1.trial_ok", "fwu.g1.rollback_hang", "fwu.g1.rollback_reset", "fwu.g1.trial_reset_once",
     "fwu.g1.trial_reset_twice", "fwu.g1.outside_flash", "fwu.g1.compaction", "fwu.g1.migrate",
     "fwu.g1.cut_download", "fwu.g1.cut_after_end", "fwu.g1.cut_switch", "fwu.g1.cut_trial",
     "fwu.g1.torn_record", "fwu.g1.vos", "fwu.g1.wdg_hang", "fwu.g1.wdg_debug", "fwu.g1.wdg_idle",
     "fwu.g1.settings_bad_block", "fwu.g1.settings_cut",
-    # G3 USB update (16)
+    "fwu.g1.wdg_factory", "fwu.g1.factory_bt_drop", "fwu.g1.factory_cable",
+    # G3 USB update (19)
     "fwu.g3.capability", "fwu.g3.update_both_ways", "fwu.g3.same_version", "fwu.g3.refusals",
     "fwu.g3.bad_images", "fwu.g3.resume", "fwu.g3.repeat_block", "fwu.g3.abort_timeout", "fwu.g3.on_trial",
     "fwu.g3.logging", "fwu.g3.stream_during_update", "fwu.g3.no_sd", "fwu.g3.dock_and_usb",
     "fwu.g3.no_sd_stream", "fwu.g3.bt_reboot", "fwu.g3.bt_module_restart",
+    "fwu.g3.bt_module_limit", "fwu.g3.drive_busy", "fwu.g3.record_failed",
     # G5 recovery (7)
     "fwu.g5.cmd_0x09", "fwu.g5.no_image", "fwu.g5.button", "fwu.g5.battery_no_dfu", "fwu.g5.boot_loop",
     "fwu.g5.consensys", "fwu.g5.dock_regression",
 }
-# Option 2 (copy-install) runs the same 42, and the one case only its layout has: 43.
-OPTION2 = OPTION1 | {"fwu.g3.busy_backup"}
+# Option 2 (copy-install) runs the same 48, and the four cases only its layout has: 52.
+OPTION2 = OPTION1 | {"fwu.g3.busy_backup", "fwu.g1.reset_mid_copy", "fwu.g3.bt_reconnect", "fwu.g3.cdc_stall"}
 
 # Bluetooth commands outside the update (BT_COMMUNICATION_PROTOCOL)
 GET_FW_VERSION, FW_VERSION_RESPONSE = 0x2E, 0x2F
@@ -99,6 +103,9 @@ GET_STATUS, INSTREAM_RESPONSE, STATUS_RESPONSE = 0x72, 0x8A, 0x71
 STATUS_SENSING, STATUS_SD_LOGGING, STATUS_BT_STREAMING = 0x02, 0x08, 0x10   # status byte 0, section 5.3
 BSL_DELAY_S = 30    # 0x09's delay in battery_no_dfu: time for an operator relayed through a chat
 SET_FEATURE, FEATURE_REBOOT_ON_DISCONNECT = 0xB7, 2
+SET_FACTORY_TEST = 0xA8
+FACTORY_LIMIT_S = 300                       # the watchdog is fed for at most this long in a factory test
+BT_REBOOT_LIMIT = 2                         # restarts in a row for a Bluetooth module that keeps restarting
 NAME_BYTE = 187                             # infomem: the first character of the unit's name
 SD_SYNC_BYTE, SD_SYNC_BIT = 217, 0x04       # infomem: syncEnable (SHIMMER3_CONFIGURATION_INFOMEM.md)
 DOCK_INFOMEM, DOCK_VER, DOCK_TEST = 0x06, 0x03, 0x0B   # dock properties / component (SHIMMER3_DOCK_PROTOCOL.md)
@@ -344,6 +351,59 @@ class BenchCase(unittest.TestCase):
         self.check(h.valid and bool(h.reset_cause & fb.PIN_FLAG) and not h.reset_cause & fb.SOFTWARE_FLAG,
                    f"{what}: the unit reset (it must carry on): {h.text()}")
 
+    def _wait_software_reset(self, timeout_s: float) -> float | None:
+        """Seconds until the hand-off shows a software reset (none since the pin reset), or None."""
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout_s:
+            try:
+                _, h = self.bench.handoff_clocked()
+                if h.valid and h.reset_cause & fb.SOFTWARE_FLAG:
+                    return time.monotonic() - t0
+            except fwu.FwuError:
+                pass
+            time.sleep(1.0)
+        return None
+
+    def _bt_ready(self, timeout_s: float = 90.0):
+        """The Classic port open and answering: the module takes a while after a reset."""
+        import serial
+        end = time.monotonic() + timeout_s
+        while True:
+            bt = None
+            try:
+                bt = serial.Serial(self.bench.cfg.bt_classic_port, 1000000, timeout=3.0)
+                self.bt_status0(bt)
+                return bt
+            except (OSError, AssertionError) as e:
+                if bt is not None:
+                    bt.close()
+                if time.monotonic() > end:
+                    self.fail(f"no Bluetooth connection: {e}")
+                time.sleep(3.0)
+
+    @staticmethod
+    def bt_status0(bt) -> int:
+        """Status byte 0 over Bluetooth: [ACK][0x8A][0x71][byte 0]... (section 5.3)."""
+        bt.reset_input_buffer()
+        bt.write(bytes([GET_STATUS]))
+        got = b""
+        end = time.monotonic() + 3.0
+        while time.monotonic() < end:
+            got += bt.read(bt.in_waiting or 1)
+            i = got.find(bytes([fwu.BT_ACK, INSTREAM_RESPONSE, STATUS_RESPONSE]))
+            if i >= 0 and len(got) > i + 3:
+                return got[i + 3]
+        raise AssertionError(f"no status reply over Bluetooth ({got.hex()})")
+
+    def _fault_build(self) -> None:
+        """The fault_injection test build up, settled and noted as the starting state."""
+        b = self.bench
+        b.flash_file(b.cfg.test_builds["fault_injection"])
+        b.hard_reset()
+        self.assertTrue(b.wait_usb(True), "the fault_injection build did not come up")
+        b.wait_settled()
+        self.cap, self.st0 = b.capability(), b.status()
+
     def wait_on_trial(self, timeout_s: float = 60.0) -> fwu.Status:
         """After End: the port gone, back, and the status saying on trial."""
         b = self.bench
@@ -564,6 +624,79 @@ class G1BootStage(BenchCase):
         self.assertTrue(b.usb_present(), "USB dropped during the factory test")
         b.say(f"factory test: {results}")
 
+    def _alive_after_factory(self, what: str, since: float) -> None:
+        """The unit answers again within the test's 300 s limit and one start, runs the same
+        image, confirmed, and is not caught in a run of failed starts."""
+        b = self.bench
+        end = since + FACTORY_LIMIT_S + 10.0 + b.timeouts["back"]
+        st = None
+        while st is None and time.monotonic() < end:
+            st = b.try_status()
+            time.sleep(2.0)
+        self.assertIsNotNone(st, f"{what}: the unit did not come back by itself")
+        h = b.handoff()
+        b.say(f"{what}: answers {time.monotonic() - since:.0f} s later; {h.text()}")
+        b.ev.log("factory_recovered", what=what, seconds=round(time.monotonic() - since), causes=h.causes)
+        self.assertEqual((st.version, st.running), (self.st0.version, fwu.RUNNING_CONFIRMED), st.text())
+        self.assertTrue(b.wait_healthy(), f"{what}: the firmware never got healthy again")
+
+    @case("fwu.g1.factory_bt_drop", needs=("classic",))
+    def test_factory_bt_drop(self):
+        """Factory test over Bluetooth, the link dropped part-way: the test ends by itself, with no
+        watchdog reset, and Bluetooth takes a new connection."""
+        b = self.bench
+        self.pin_reset_settled()
+        b.wait_healthy()
+        bt = self._bt_ready()
+        try:
+            bt.reset_input_buffer()
+            bt.write(bytes([SET_FACTORY_TEST, 0]))
+            self.assertEqual(bt.read(1), bytes([fwu.BT_ACK]), "the factory test was not accepted")
+            time.sleep(3.0)
+            self.assertGreater(bt.in_waiting, 0, "no report over Bluetooth: the test did not start")
+        finally:
+            bt.close()
+        t0 = time.monotonic()
+        time.sleep(15.0)
+        self._alive_after_factory("link dropped", t0)
+        self.assertNotIn("independent watchdog", b.handoff().causes, "the dropped link ended in a watchdog reset")
+        self._bt_ready().close()
+
+    @case("fwu.g1.factory_cable", how="P", needs=("battery",))
+    def test_factory_cable(self):
+        """Factory test over USB, the cable pulled part-way (the unit on its battery): the unit
+        recovers by itself, within about 5 minutes."""
+        b = self.bench
+        b.prompt("Hold the USB-C cable. Press Enter, and as soon as NOW appears unplug it.")
+        d = fwu.DockSerial(b.cfg.usb_port, timeout_s=5.0)
+        try:
+            d.ser.write(fwu.frame(fwu.CMD_SET, DOCK_TEST, 0))
+            self.assertTrue(d.ser.readline(), "no report over USB: the test did not start")
+        finally:
+            d.close()
+        t0 = time.monotonic()
+        print("\n>>> NOW <<<\n", flush=True)
+        b.prompt("Wait 10 s, then plug the USB-C cable back in.")
+        self._alive_after_factory("cable pulled", t0)
+
+    @case("fwu.g1.reset_mid_copy", layouts=(2,))
+    def test_reset_mid_copy(self):
+        """An ST-Link reset while the boot stage copies the new image in: the install is done
+        again, and the new image confirmed."""
+        b = self.bench
+        img = self.newer()
+        self.send_no_end(img)
+        self.end_usb()
+        t_end = time.monotonic()
+        self.assertTrue(b.wait_usb(False, b.timeouts["port_gone"]), "no reset after End")
+        b.hard_reset()                       # the CLI takes about 1 s to connect: mid-copy
+        app = b.read_image(1)
+        b.say(f"app slot just after the reset: {app.text()}")
+        b.ev.log("cut", step="ST-Link reset during the copy", app_valid=app.valid, app_crc=app.crc)
+        out = b.wait_settled(img.version, t_end)
+        self.assert_settled(out, img.version, fwu.LAST_OK)
+        self.assert_invariants(out.status, changed=self.target_locs())
+
     @case("fwu.g1.wdg_debug", needs=("debug_build",), start_state=False)
     def test_wdg_debug(self):
         """Debugger halt in a Debug build: no reset while halted."""
@@ -595,7 +728,8 @@ class G1BootStage(BenchCase):
         rep, out = self.update_usb(img)
         self.assert_settled(out, img.version, fwu.LAST_OK)
         b.say(f"states after End: {out.states}")
-        self.assertLess(out.settle_s, 90.0, "took over 90 s from End to confirmed")
+        # about 40 s; the reset itself may wait up to 60 s more for the PC to leave the drive alone
+        self.assertLess(out.settle_s, 150.0, "took over 150 s from End to confirmed")
         if b.cfg.layout == fwu.LAYOUT_AB:
             cap = b.capability()
             self.assertNotEqual(cap.running_slot, self.cap.running_slot, "A/B: the running slot did not flip")
@@ -698,10 +832,12 @@ class G1BootStage(BenchCase):
         b = self.bench
         img = self.newer()
         self.send_no_end(img)
-        b.prompt(f"Press Enter, then about 3 s after NOW (when the unit resets) {b.cut_words}.")
+        b.prompt(f"Press Enter and wait (up to a minute). As soon as NOW appears {b.cut_words}.")
         self.end_usb()
+        # the reset comes 2 to 62 s after End (it waits for the PC to leave the drive alone)
+        self.assertTrue(b.wait_usb(False, b.timeouts["port_gone"]), "no reset after End")
         print("\n>>> NOW <<<\n", flush=True)
-        b.ev.log("cut", step="during the copy or switch, about 3 s after End")
+        b.ev.log("cut", step="during the copy or switch, as the USB port went")
         b.prompt(b.restore_words)
         self.assertTrue(b.wait_usb(True), "the unit did not come back")
         out = b.wait_settled(img.version)
@@ -779,12 +915,13 @@ class G1BootStage(BenchCase):
         b = self.bench
         self.assertTrue(b.wait_usb(True), f"{what}: the unit did not come back on USB")
         b.wait_settled()
-        self.assertEqual(b.fault_word(), 0, f"{what}: the fault never struck, so nothing was tested")
+        self.assertEqual(b.fault_state(), "struck", f"{what}: nothing was tested: the fault is not on "
+                                                    f"record as having struck ({b.fault_word():#010x})")
         page = b.read(fwu.INFOMEM_ADDR, 512)
         b.ev.save(f"settings_{what.replace(' ', '_').replace(',', '')}.bin", page)
-        bad, ecc = fb.settings_faults(page), b.fault_ecc_count()
+        bad, ecc = fb.settings_faults(page), b.fault_count()
         b.say(f"{what}: settings {'BAD: ' + '; '.join(bad) if bad else 'usable'}; "
-              f"{ecc} read(s) really failed the flash error check")
+              f"{ecc} settings read(s) failed")
         b.ev.log("settings", what=what, bad=bad, ecc_reads=ecc)
         self.assertEqual(bad, [], f"{what}: the unit runs on a broken configuration")
 
@@ -817,10 +954,12 @@ class G1BootStage(BenchCase):
         restarts on a usable configuration."""
         # A reset stands in for the power cut (the write window, about 4 ms, is too short for a
         # hand). The blocks after the cut stay blank, which is not a flash error; whether the
-        # block being written is torn as well shows in the count of failed reads.
+        # block being written is torn as well shows in the count of failed reads. Both options write
+        # blocks 1 to 31 and then block 0, which says that the page holds a configuration.
         b = self.bench
         saved = self._fault_build_running()
-        cuts = [(1, 2000), (14, 2000), (31, 2000)] + [(5, d) for d in (0, 1, 2, 4, 8, 16, 32, 64, 256)]
+        fine = (0, 1, 2, 4, 8, 16, 32, 64, 256)
+        cuts = [(1, 2000), (14, 2000), (31, 2000), (0, 2000)] + [(n, d) for n in (5, 0) for d in fine]
         try:
             for block, delay in cuts:
                 with self.subTest(block=block, delay=delay):
@@ -886,6 +1025,8 @@ class G3UsbUpdate(BenchCase):
         self.assertEqual(cap.boot_version, b.boot_version, "boot stage version differs from the release file's")
         self.assertEqual(cap.max_block, fb.BLOCK_USB)
         self.assertEqual(cap.max_image, fb.MAX_IMAGE[cap.layout])
+        optr = struct.unpack("<I", b.read(fb.FLASH_OPTR_ADDR, 4))[0]
+        self.assertEqual(optr & fb.FLASH_OPTR_SWAP_BANK, 0, f"the option bytes swap the flash banks ({optr:#010x})")
         if cap.layout == fwu.LAYOUT_AB:
             self.assertIn(cap.running_slot, (1, 2))
         else:
@@ -1165,7 +1306,7 @@ class G3UsbUpdate(BenchCase):
             bt.write(bytes([START_LOGGING]))
             self.assertEqual(bt.read(1), bytes([fwu.BT_ACK]), "no ACK to the log start")
             time.sleep(2.0)
-            status = self.bt_status(bt)
+            status = self.bt_status0(bt)
             self.assertEqual(status & (STATUS_SD_LOGGING | STATUS_SENSING), 0,
                              f"an SD log started during a USB update (status {status:#04x})")
         finally:
@@ -1226,20 +1367,6 @@ class G3UsbUpdate(BenchCase):
             bt.close()
         out = b.wait_settled(img.version, t_end)
         self.assert_settled(out, img.version, fwu.LAST_OK)
-
-    @staticmethod
-    def bt_status(bt) -> int:
-        """Status byte 0 over Bluetooth: [ACK][0x8A][0x71][byte 0]... (section 5.3)."""
-        bt.reset_input_buffer()
-        bt.write(bytes([GET_STATUS]))
-        got = b""
-        end = time.monotonic() + 3.0
-        while time.monotonic() < end:
-            got += bt.read(bt.in_waiting or 1)
-            i = got.find(bytes([fwu.BT_ACK, INSTREAM_RESPONSE, STATUS_RESPONSE]))
-            if i >= 0 and len(got) > i + 3:
-                return got[i + 3]
-        raise AssertionError(f"no status reply over Bluetooth ({got.hex()})")
 
     @staticmethod
     def bt_stream_for(bt, seconds: float, gapless: bool = False) -> int:
@@ -1317,36 +1444,6 @@ class G3UsbUpdate(BenchCase):
             b.wait_settled()
 
     # --- a restart asked for by the Bluetooth side during a session -------------------------
-    def _wait_software_reset(self, timeout_s: float) -> float | None:
-        """Seconds until the hand-off shows a software reset (none since the pin reset), or None."""
-        t0 = time.monotonic()
-        while time.monotonic() - t0 < timeout_s:
-            try:
-                _, h = self.bench.handoff_clocked()
-                if h.valid and h.reset_cause & fb.SOFTWARE_FLAG:
-                    return time.monotonic() - t0
-            except fwu.FwuError:
-                pass
-            time.sleep(1.0)
-        return None
-
-    def _bt_ready(self, timeout_s: float = 90.0):
-        """The Classic port open and answering: the module takes a while after a reset."""
-        import serial
-        end = time.monotonic() + timeout_s
-        while True:
-            bt = None
-            try:
-                bt = serial.Serial(self.bench.cfg.bt_classic_port, 1000000, timeout=3.0)
-                self.bt_status(bt)
-                return bt
-            except (OSError, AssertionError) as e:
-                if bt is not None:
-                    bt.close()
-                if time.monotonic() > end:
-                    self.fail(f"no Bluetooth connection: {e}")
-                time.sleep(3.0)
-
     def _arm_reboot_and_disconnect(self, session: bool) -> None:
         """From a pin reset: Bluetooth in, reboot on disconnect armed, a session open, Bluetooth out."""
         b = self.bench
@@ -1368,7 +1465,7 @@ class G3UsbUpdate(BenchCase):
         session: held while the session is open, done once it is aborted or times out."""
         b = self.bench
         self._arm_reboot_and_disconnect(session=False)
-        took = self._wait_software_reset(60.0)
+        took = self._wait_software_reset(b.timeouts["bt_reboot"])
         self.assertIsNotNone(took, "control: with no session open the unit did not reboot on disconnect")
         b.say(f"control: rebooted {took:.0f} s after the disconnect")
         b.wait_settled()
@@ -1381,9 +1478,9 @@ class G3UsbUpdate(BenchCase):
                     self.assertEqual(b.status().session, fwu.SESSION_RECEIVING, "the session closed by itself")
                     with b.usb() as d:
                         fwu.FwuLink(d).abort()
-                    limit = 30.0
+                    limit = b.timeouts["bt_reboot"]
                 else:
-                    limit = b.timeouts["session_idle"] + 30.0
+                    limit = b.timeouts["session_idle"] + b.timeouts["bt_reboot"]
                 after = self._wait_software_reset(limit)
                 self.assertIsNotNone(after, f"the reboot was dropped: none after the session's {how}")
                 b.say(f"rebooted {after:.0f} s after the wait for the {how} began")
@@ -1394,11 +1491,7 @@ class G3UsbUpdate(BenchCase):
         """The Bluetooth module restarts by itself (test build) during a USB update session: the
         unit's own restart, which brings Bluetooth back, is held and then done after the session."""
         b = self.bench
-        b.flash_file(b.cfg.test_builds["fault_injection"])
-        b.hard_reset()
-        self.assertTrue(b.wait_usb(True), "the fault_injection build did not come up")
-        b.wait_settled()
-        self.cap, self.st0 = b.capability(), b.status()
+        self._fault_build()
 
         def module_restart(session: bool) -> None:
             self.pin_reset_settled()
@@ -1410,7 +1503,7 @@ class G3UsbUpdate(BenchCase):
             b.arm_fault(fb.FAULT_BT_MODULE)
 
         module_restart(session=False)
-        took = self._wait_software_reset(60.0)
+        took = self._wait_software_reset(b.timeouts["bt_reboot"])
         self.assertIsNotNone(took, "control: with no session open the unit did not restart after its module did")
         b.say(f"control: restarted {took:.0f} s after the module")
         b.wait_settled()
@@ -1419,10 +1512,203 @@ class G3UsbUpdate(BenchCase):
         self.assertEqual(b.status().session, fwu.SESSION_RECEIVING, "the session closed by itself")
         with b.usb() as d:
             fwu.FwuLink(d).abort()
-        self.assertIsNotNone(self._wait_software_reset(30.0),
+        self.assertIsNotNone(self._wait_software_reset(b.timeouts["bt_reboot"]),
                              "the restart was dropped: Bluetooth stays unusable until the unit restarts")
         b.wait_settled()
         self._bt_ready().close()
+
+    @case("fwu.g3.bt_module_limit", needs=("classic", "test_build:fault_injection"), start_state=False)
+    def test_bt_module_limit(self):
+        """A Bluetooth module that restarts at every start, before it advertises (test build): the
+        unit restarts for it twice, then carries on without Bluetooth and still answers on USB."""
+        b = self.bench
+        self._fault_build()
+        b.wait_healthy()
+        self._bt_ready().close()             # advertising has started: the count of restarts is 0
+        b.arm_fault(fb.FAULT_BT_EVERY_START)
+        b.hard_reset()
+        want = BT_REBOOT_LIMIT + 1           # one pulse per start: the first, and one per restart
+        try:
+            end, seen, since = time.monotonic() + 8 * b.timeouts["bt_reboot"], 0, time.monotonic()
+            while time.monotonic() < end and time.monotonic() - since < 2 * b.timeouts["bt_reboot"]:
+                time.sleep(5.0)
+                try:
+                    n = b.fault_count()
+                except fwu.FwuError:
+                    continue
+                if n != seen:
+                    b.say(f"module restarted at start {n}")
+                    seen, since = n, time.monotonic()
+                if n > want + 1:
+                    break
+            self.assertEqual(b.fault_state(), "armed", "the fault was lost: nothing was tested")
+            self.assertEqual(seen, want, f"{seen} starts with a module that keeps restarting, expected {want}")
+            st = b.status()
+            self.assertEqual((st.version, st.running), (self.st0.version, fwu.RUNNING_CONFIRMED), st.text())
+        finally:
+            b.clear_fault()
+            b.hard_reset()
+            b.wait_usb(True)
+            b.wait_settled()
+
+    @case("fwu.g3.record_failed", needs=("test_build:fault_injection",), start_state=False)
+    def test_record_failed(self):
+        """An update record that will not write (test build): Start is refused, the unit restarts
+        by itself although the PC polls Status every second, and the next update works."""
+        b = self.bench
+        self._fault_build()
+        self.pin_reset_settled()
+        b.wait_healthy()
+        img = self.newer()
+        if b.cfg.layout == fwu.LAYOUT_COPY_INSTALL:      # the first Start only makes the backup copy
+            with b.usb() as d:
+                fl = fwu.FwuLink(d)
+                self.assert_result(fwu.start_session(fl, img), fwu.OK, "Start, so that a backup exists")
+                fl.abort()
+        b.arm_fault(fb.FAULT_RECORD)
+        with b.usb() as d:
+            st = fwu.FwuLink(d).start(img)
+        self.assertEqual(b.fault_state(), "struck", "no record was written: nothing was tested")
+        self.assert_result(st, fwu.FLASH_ERROR if b.cfg.layout == fwu.LAYOUT_AB else fwu.RECORDS_FULL,
+                           "Start whose record will not write")
+        t0 = time.monotonic()
+        while b.usb_present() and time.monotonic() - t0 < b.timeouts["bt_reboot"]:
+            b.try_status()
+            time.sleep(1.0)
+        took = time.monotonic() - t0
+        self.assertFalse(b.usb_present(), f"no restart in {took:.0f} s while the PC polled Status")
+        b.say(f"restarted {took:.0f} s after the refusal")
+        self.assertTrue(b.wait_usb(True), "the unit did not come back")
+        out = b.wait_settled()
+        self.assertEqual(out.status.version, self.st0.version, out.status.text())
+        rec = b.read_records()
+        self.assertIsNotNone(rec.current, "no current status page after the restart")
+        b.wait_healthy()
+        _, out = self.update_usb(self.newer(b.capability()))
+        self.assert_settled(out, img.version, fwu.LAST_OK)
+
+    # --- the reset after End while the PC uses the unit's drive ----------------------------
+    def _drive_or_skip(self) -> Path:
+        d = self.bench.drive()
+        if d is None:
+            self.skipTest("the unit's drive is not there (no SD card?), or several removable drives: "
+                          "set usb_drive in the bench file")
+        return d
+
+    @staticmethod
+    def _write_through(path: Path, data: bytes) -> None:
+        with open(path, "ab", buffering=0) as f:
+            f.write(data)
+            os.fsync(f.fileno())
+
+    @case("fwu.g3.drive_busy")
+    def test_drive_busy(self):
+        """A file copied to the unit's drive while the update ends: the reset waits until the drive
+        has been idle for 10 s and the file is whole; a PC that never stops reading holds it for
+        about a minute at most."""
+        b = self.bench
+        drive = self._drive_or_skip()
+        path = drive / "FWUTEST.BIN"
+        chunk = bytes(range(256)) * 256      # 64 KB
+        path.unlink(missing_ok=True)
+        img = self.newer()
+        self.send_no_end(img)
+        n = 0
+        try:
+            self.end_usb()
+            t_end = time.monotonic()
+            while time.monotonic() - t_end < 25.0:
+                self._write_through(path, chunk)
+                n += 1
+                time.sleep(0.5)
+                self.assertTrue(b.usb_present(), "the unit reset while the PC was writing its drive")
+            t_last = time.monotonic()
+            self.assertTrue(b.wait_usb(False, 30.0), "no reset after the PC stopped writing")
+            idle = time.monotonic() - t_last
+            b.say(f"{n} blocks written; the reset came {idle:.0f} s after the last write")
+            self.assertGreater(idle, 7.0, "the reset did not wait for the drive to be idle")
+            out = b.wait_settled(img.version, t_end)
+            self.assert_settled(out, img.version, fwu.LAST_OK)
+            end = time.monotonic() + 60.0
+            while not path.exists() and time.monotonic() < end:
+                time.sleep(1.0)
+            self.assertTrue(path.exists(), "the file is not on the drive after the update")
+            self.assertEqual(path.read_bytes(), chunk * n, "the file written during the update is damaged")
+            # reads only, so that the reset at the limit cannot damage the card's file system
+            back = b.release_for(b.capability())
+            self.send_no_end(back, allow_older=True)
+            self.end_usb()
+            t_end = time.monotonic()
+            gone, limit = None, b.timeouts["port_gone"] + 10.0
+            while time.monotonic() - t_end < limit:
+                if not b.raw_read(path) and b.wait_usb(False, 3.0):
+                    gone = time.monotonic() - t_end
+                    break
+                time.sleep(0.5)
+            self.assertIsNotNone(gone, f"a PC that keeps reading the drive held the update for over {limit:.0f} s")
+            b.say(f"the reset came {gone:.0f} s after End while the PC kept reading")
+            self.assertGreater(gone, 30.0, "the reset did not wait for the reads: did they reach the unit?")
+            out = b.wait_settled(back.version, t_end)
+            self.assert_settled(out, back.version, fwu.LAST_OK)
+        finally:
+            end = time.monotonic() + 60.0
+            while not drive.exists() and time.monotonic() < end:
+                time.sleep(1.0)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as e:
+                b.say(f"could not delete {path}: {e}")
+
+    @case("fwu.g3.bt_reconnect", needs=("classic",), layouts=(2,))
+    def test_bt_reconnect(self):
+        """A reboot on disconnect held by a session, and the host reconnects before it ends: the
+        host keeps its link, and the reboot comes once it disconnects."""
+        b = self.bench
+        self._arm_reboot_and_disconnect(session=True)
+        time.sleep(5.0)
+        bt = self._bt_ready()
+        try:
+            with b.usb() as d:
+                fwu.FwuLink(d).abort()
+            self.assertIsNone(self._wait_software_reset(40.0), "the unit rebooted under a connected host")
+            self.bt_status0(bt)
+        finally:
+            bt.close()
+        took = self._wait_software_reset(b.timeouts["bt_reboot"])
+        self.assertIsNotNone(took, "the held reboot was dropped: none after the host disconnected")
+        b.say(f"rebooted {took:.0f} s after the host disconnected")
+        b.wait_settled()
+
+    @case("fwu.g3.cdc_stall", layouts=(2,))
+    def test_cdc_stall(self):
+        """A PC that sends commands and stops reading the replies: no watchdog reset, and whole
+        replies again once it reads."""
+        b = self.bench
+        self.pin_reset_settled()
+        b.wait_healthy()
+        ask = fwu.frame(fwu.CMD_GET, 0x01, DOCK_INFOMEM, bytes([128, 0, 0]))
+        d = fwu.DockSerial(b.cfg.usb_port, timeout_s=2.0)
+        waiting = []
+        try:
+            d.ser.write_timeout = 1.0
+            end = time.monotonic() + 40.0    # four watchdog periods
+            while time.monotonic() < end:
+                try:
+                    d.ser.write(ask)
+                except (OSError, ValueError):
+                    pass                     # the unit has stopped taking commands: that is the point
+                waiting.append(d.ser.in_waiting)
+                time.sleep(0.02)
+        finally:
+            d.close()
+        full = waiting[-1] == waiting[-50] if len(waiting) > 50 else False
+        b.say(f"{len(waiting)} commands, {waiting[-1]} bytes unread; the PC's buffer {'filled' if full else 'never filled'}")
+        h = b.handoff()
+        self.assertNotIn("independent watchdog", h.causes, f"a PC that stopped reading reset the unit: {h.text()}")
+        self.assertTrue(b.usb_present(), "the USB port went")
+        self.assertTrue(full, "the PC's buffer never filled, so the unit never had to wait: nothing was tested")
+        time.sleep(3.0)
+        self.assertEqual(b.status().version, self.st0.version, "no whole reply once the PC reads again")
 
     @case("fwu.g3.dock_and_usb", how="P", needs=("dock",))
     def test_dock_and_usb(self):
@@ -1453,6 +1739,21 @@ class G3UsbUpdate(BenchCase):
             st = b.status()
             self.assertEqual((st.running, st.session), (fwu.RUNNING_CONFIRMED, fwu.SESSION_IDLE),
                              f"the unit changed state when docked: {st.text()}")
+            # The factory test takes the SD card and must hand it back to USB, its owner, or
+            # USB loses the update commands until a replug
+            d = fwu.DockSerial(b.cfg.usb_port, timeout_s=5.0)
+            try:
+                d.ser.write(fwu.frame(fwu.CMD_SET, DOCK_TEST, 0))
+                end, line = time.monotonic() + FACTORY_LIMIT_S, ""
+                while "TEST END" not in line and time.monotonic() < end:
+                    line = d.ser.readline().decode("utf-8", "replace")
+            finally:
+                d.close()
+            self.assertIn("TEST END", line, "the factory test did not end")
+            time.sleep(3.0)
+            self.assertIsNotNone(b.capability(), "USB lost the update commands after the factory test")
+            # Only noted: on main, and so in option 1, the test hands the card to the dock
+            b.say(f"the unit's drive on USB after the factory test: {b.drive() or 'gone'}")
         finally:
             b.prompt("Take the unit out of the dock (USB-C stays plugged in).")
 
@@ -2026,8 +2327,8 @@ class G5Recovery(BenchCase):
         # the limit (unit E, 16 Dec 2026: the earlier check of a count of 10 after the entry
         # could never pass). ST's ROM leaves the RTC APB clock off: read clocked.
         b = self.bench
-        # Option 2 has no marker, and does not count a start under a debugger: there the SWD
-        # stays off the unit during the loop, and the app slot's valid image shows afterwards
+        # Option 2 has no marker, and never goes to ST's bootloader under a debugger: there the
+        # SWD stays off the unit during the loop, and the app slot's valid image shows afterwards
         # that it was the limit and not an empty slot.
         ab = b.cfg.layout == fwu.LAYOUT_AB
         b.flash_file(b.cfg.test_builds["crash_loop"])
@@ -2043,7 +2344,7 @@ class G5Recovery(BenchCase):
             except fwu.FwuError:
                 pass
         self.assertTrue(b.wait_dfu(True, 10.0 if ab else b.timeouts["boot_loop"]), "no ST's DFU after the crash loop"
-                        + ("" if ab else ": are the starts counted? (they are not with the debugger enabled)"))
+                        + ("" if ab else ": is the debugger still enabled? (the limit does not act then)"))
         raw, h = b.handoff_clocked()
         b.say(f"start counts seen while looping: {sorted(set(seen))}; after: {h.text()} [{raw}]")
         self.assertTrue(h.valid, "no hand-off block after the crash loop")

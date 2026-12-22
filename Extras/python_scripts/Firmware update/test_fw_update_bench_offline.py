@@ -218,8 +218,23 @@ class ReplayCopyInstall(unittest.TestCase):
     def test_confirm_frees_the_old_copy_and_only_a_matching_trial_confirms(self):
         rp = fb.replay(CI, recs(CI, *CI_UPDATE))
         self.assertEqual(rp.locs[3].state, "empty")
-        rp = fb.replay(CI, recs(CI, E(fb.ADOPT, 1, 0, OLD), E(fb.CONFIRM, 1, 0, NEW)))
-        self.assertEqual(rp.confirmed_crc, OLD)
+        rp = fb.replay(CI, recs(CI, E(fb.TRIAL, 2, 0, NEW), E(fb.CONFIRM, 1, 0, OTHER)))
+        self.assertIsNone(rp.confirmed_crc, "another image's CONFIRM during a trial")
+
+    def test_one_lost_record(self):
+        # SHIMMER3R_FIRMWARE_UPDATE.md 4.3 at common 4154781: any one record unreadable
+        done = lambda *e: fb.replay(CI, recs(CI, *e))
+        rp = done(E(fb.ADOPT, 1, 0, OLD), E(fb.CONFIRM, 1, 0, NEW))
+        self.assertEqual((rp.confirmed_crc, rp.last_result), (NEW, fwu.LAST_OK), "CONFIRM without its TRIAL")
+        rp = done(*CI_UPDATE[:5], E(fb.TRIAL_FAILED, 1, 0, NEW))
+        self.assertEqual((rp.failed_trial_crc, rp.install_loc, rp.confirmed_crc), (NEW, None, OLD),
+                         "TRIAL_FAILED without its TRIAL cancels the install")
+        rp = done(*CI_UPDATE[:6], E(fb.ATTEMPT, 1, 1, NEW), E(fb.DL_START, 3, 0, OTHER))
+        self.assertEqual((rp.confirmed_crc, rp.copy_of_confirmed()), (NEW, 2), "DL_START, the other area: confirmed")
+        rp = done(*CI_UPDATE[:6], E(fb.ATTEMPT, 1, 2, NEW), E(fb.DL_START, 2, 0, OTHER))
+        self.assertEqual((rp.confirmed_crc, rp.failed_trial_crc), (OLD, NEW), "DL_START, the trial's area: failed")
+        rp = done(E(fb.ADOPT, 1, 0, OLD), E(fb.BACKUP_DONE, 3, 0, OLD))
+        self.assertEqual(rp.copy_of_confirmed(), 3, "BACKUP_DONE without its BACKUP_START")
 
     def test_i4_judges_an_adopt_by_the_records_before_it(self):
         images = {1: img(1, NEW, CI), 2: img(2, 0, CI, valid=False), 3: img(3, 0, CI, valid=False)}
@@ -276,7 +291,7 @@ class PredictAB(unittest.TestCase):
     def test_a_rejected_image_is_the_last_resort(self):
         rp = self.rp(*AB_UPDATE[:5], E(fb.TRIAL_FAILED, 2, 0, NEW))
         imgs = {1: img(1, 0, valid=False), 2: img(2, NEW)}
-        self.assertEqual((lambda d: (d.action, d.loc))(fb.predict(rp, imgs, False, True)), ("start", 2))
+        self.assertEqual((lambda d: (d.action, d.loc))(fb.predict(rp, imgs, False, True)), ("adopt", 2))
         self.assertEqual(fb.predict(rp, imgs, False, True, 10).action, "st_bootloader")
 
     def test_handoff_healthy_trial(self):
@@ -342,6 +357,26 @@ class PredictCopyInstall(unittest.TestCase):
     def test_a_download_that_reads_back_wrong_is_not_installed(self):
         d = fb.predict(self.rp(*CI_UPDATE[:5]), self.imgs(OLD, OTHER), False, True)
         self.assertEqual((d.action, d.crc), ("start", OLD))
+
+    def test_with_nothing_in_the_app_slot_the_download_is_installed(self):
+        no_copy = [E(fb.ADOPT, 1, 0, OLD), E(fb.DL_START, 2, 0, NEW), E(fb.INSTALL, 2, 0, NEW)]
+        imgs = {**self.imgs(OLD, NEW, None), 1: img(1, 0, CI, valid=False)}
+        self.assertEqual((lambda d: (d.action, d.crc))(fb.predict(self.rp(*no_copy), imgs, False, True)), ("trial", NEW))
+
+    def test_taken_back_restored_or_the_last_resort(self):
+        act = lambda rp, imgs, **kw: (lambda d: (d.action, d.loc, d.crc))(fb.predict(rp, imgs, False, True, **kw))
+        bad = img(1, 0, CI, valid=False)
+        # its ADOPT is lost, and the backup still names it
+        rp = self.rp(E(fb.BACKUP_START, 3, 0, OLD), E(fb.BACKUP_DONE, 3, 0, OLD))
+        self.assertEqual(act(rp, self.imgs(OLD)), ("adopt", 1, OLD))
+        self.assertEqual(act(rp, {**self.imgs(OLD), 1: bad}), ("restore", 3, OLD))
+        # BACKUP_DONE is lost
+        rp = self.rp(E(fb.ADOPT, 1, 0, OLD), E(fb.BACKUP_START, 3, 0, OLD))
+        self.assertEqual(act(rp, {**self.imgs(OLD), 1: bad}), ("restore", 3, OLD))
+        # a failed trial with no copy left
+        rp = self.rp(E(fb.TRIAL, 2, 0, NEW), E(fb.TRIAL_FAILED, 1, 0, NEW))
+        self.assertEqual(act(rp, self.imgs(NEW, None, None)), ("adopt", 1, NEW))
+        self.assertEqual(act(rp, self.imgs(NEW, None, None), failed_starts=10)[0], "st_bootloader")
 
     def test_confirmed_starts(self):
         d = fb.predict(self.rp(*CI_UPDATE), self.imgs(NEW, NEW, OLD), False, False)
@@ -480,6 +515,19 @@ class HandoffArming(unittest.TestCase):
         self.assertIn("cleared", self.verdict(b))
 
 
+class Faults(unittest.TestCase):
+    """The fault_injection build's backup register."""
+
+    def test_struck_is_not_lost(self):
+        b = FakeSwdBench()
+        b.arm_fault(fb.FAULT_RESET, 5, 64)
+        self.assertEqual((b.fault_state(), b.fault_word()), ("armed", 0xEC205040))
+        b.mem[fb.FAULT_ADDR] |= 0x01000000       # as the firmware marks it
+        self.assertEqual(b.fault_state(), "struck")
+        b.clear_fault()
+        self.assertEqual(b.fault_state(), "lost")
+
+
 class ResetLoopProbe(unittest.TestCase):
     """Review finding 1's signature: PC in the boot stage, software resets, failedStarts flat."""
 
@@ -575,6 +623,13 @@ class Invariants(unittest.TestCase):
         bad = fb.check_invariants(before, snap(AB_UPDATE[:1] + [E(fb.RESULT, 0, 0)], changed), status(last=0), set())
         self.assertTrue(any(b.startswith("I6") for b in bad), bad)
 
+    def test_i8_an_install_not_yet_done(self):
+        images = {1: img(1, OLD, CI), 2: img(2, NEW, CI), 3: img(3, OLD, CI)}
+        s = snap(CI_UPDATE[:5], images, CI)
+        i8 = lambda last: [x for x in fb.check_invariants(s, s, status(last=last), {1, 2, 3}) if x.startswith("I8")]
+        self.assertEqual(i8(fwu.LAST_PENDING), [])
+        self.assertEqual(len(i8(fwu.LAST_NONE)), 1)
+
     def test_i7_torn_entries(self):
         torn = bytearray(E(fb.RESULT, 0, 1))
         torn[15] ^= 1
@@ -661,7 +716,7 @@ class SuiteShape(unittest.TestCase):
         names = [fn.item for cls, fn in self.items() if cls is not suite.G4BluetoothBle]
         self.assertEqual(len(names), len(set(names)), "an item twice")
         per = {g: sum(1 for n in names if n.startswith(f"fwu.{g}.")) for g in ("g1", "g3", "g4", "g5")}
-        self.assertEqual(per, {"g1": 21, "g3": 18, "g4": 24, "g5": 8})
+        self.assertEqual(per, {"g1": 24, "g3": 23, "g4": 24, "g5": 8})
         ble = [fn.item for cls, fn in self.items() if cls is suite.G4BluetoothBle]
         self.assertEqual(sorted(ble), sorted(n for n in names if n.startswith("fwu.g4.")))
 
@@ -680,30 +735,32 @@ class SuiteShape(unittest.TestCase):
         self.assertEqual(run("verdicts"), {"fwu.g1.vos", "fwu.g1.torn_record"})
         self.assertFalse(run("automated") & run("attended"))
         self.assertTrue(all(i.startswith(("fwu.g1.", "fwu.g3.", "fwu.g5.")) for i in run("automated") | run("attended")))
-        self.assertEqual(len(run("all")), 71 + 24)
+        self.assertEqual(len(run("all")), 79 + 24)
 
-    def test_option1_run_is_the_42(self):
+    def test_option1_run_is_the_48(self):
         names = {fn.item for _cls, fn in self.items()}
-        self.assertEqual(len(suite.OPTION1), 42)
+        self.assertEqual(len(suite.OPTION1), 48)
         self.assertLessEqual(suite.OPTION1, names, "an OPTION1 item that is not a case")
         per = {g: sum(1 for n in suite.OPTION1 if n.startswith(f"fwu.{g}.")) for g in ("g1", "g3", "g4", "g5")}
-        self.assertEqual(per, {"g1": 19, "g3": 16, "g4": 0, "g5": 7})
+        self.assertEqual(per, {"g1": 22, "g3": 19, "g4": 0, "g5": 7})
         sel = {cls.item_name(fn) for cls, fn in self.items() if suite.selected("option1", cls, fn)}
         self.assertEqual(sel, suite.OPTION1)
         unattended = {cls.item_name(fn) for cls, fn in self.items() if suite.selected("option1-unattended", cls, fn)}
-        self.assertEqual(len(unattended), 29)
+        self.assertEqual(len(unattended), 34)
         self.assertTrue(all("P" not in fn.how for cls, fn in self.items() if cls.item_name(fn) in unattended))
         attended = {cls.item_name(fn) for cls, fn in self.items() if suite.selected("option1-attended", cls, fn)}
-        self.assertEqual(len(attended), 13)
+        self.assertEqual(len(attended), 14)
         self.assertEqual(attended | unattended, suite.OPTION1)
 
-    def test_option2_run_is_the_same_42_and_busy_backup(self):
+    def test_option2_run_is_the_same_48_and_its_own_four(self):
         run = lambda name: {cls.item_name(fn) for cls, fn in self.items() if suite.selected(name, cls, fn)}
-        self.assertEqual(run("option2"), suite.OPTION1 | {"fwu.g3.busy_backup"})
-        self.assertEqual((len(run("option2-unattended")), len(run("option2-attended"))), (30, 13))
+        self.assertEqual(run("option2"), suite.OPTION1 | {"fwu.g3.busy_backup", "fwu.g1.reset_mid_copy",
+                                                           "fwu.g3.bt_reconnect", "fwu.g3.cdc_stall"})
+        self.assertEqual((len(run("option2-unattended")), len(run("option2-attended"))), (38, 14))
         self.assertEqual(run("option2-unattended") | run("option2-attended"), run("option2"))
         by_item = {fn.item: fn for _cls, fn in self.items()}
         self.assertTrue(all(2 in by_item[i].layouts for i in suite.OPTION2), "an option 2 item that layout 2 skips")
+        self.assertTrue(all(1 in by_item[i].layouts for i in suite.OPTION1), "an option 1 item that layout 1 skips")
 
     def test_without_a_bench_every_case_skips(self):
         suite.BenchCase.bench = None
@@ -720,7 +777,7 @@ class SuiteShape(unittest.TestCase):
     def test_list(self):
         text = suite.list_cases()
         self.assertIn("fwu.g4.padding@ble", text)
-        self.assertEqual(len(text.splitlines()), 1 + 71 + 24)
+        self.assertEqual(len(text.splitlines()), 1 + 79 + 24)
 
 
 if __name__ == "__main__":

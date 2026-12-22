@@ -63,27 +63,28 @@ RESULTS = {
     0: "ok", 1: "busy", 2: "refused while logging or streaming", 3: "another link has a session",
     4: "too large", 5: "older than the running firmware", 6: "battery below the limit",
     7: "running firmware is on trial", 8: "bad offset", 9: "bad length", 10: "repeated block differs",
-    11: "flash error", 12: "no session", 13: "bad image", 14: "records full", 15: "below the floor",
-    16: "the build for the slot the unit runs from (A/B only)",
+    11: "flash error", 12: "no session", 13: "bad image", 14: "the records need the boot stage", 15: "below the floor",
+    16: "the build for the slot the unit runs from (A/B only)", 18: "a lasting flash fault (copy-install only)",
 }
 OK, BUSY, REFUSED_SENSING, OTHER_LINK, TOO_LARGE, OLDER, BATTERY, ON_TRIAL = range(8)
 BAD_OFFSET, BAD_LENGTH, MISMATCH, FLASH_ERROR, NO_SESSION, BAD_IMAGE, RECORDS_FULL, BELOW_FLOOR = range(8, 16)
 WRONG_SLOT = 16                   # A/B only: the build for the slot the unit runs from
+FLASH_FAULT = 18                  # copy-install only: stop, the unit needs another route
 
 SESSION_NAMES = {0: "idle", 1: "making the backup copy", 2: "receiving", 3: "install recorded"}
 SESSION_IDLE, SESSION_BACKUP, SESSION_RECEIVING, SESSION_VERIFIED = 0, 1, 2, 3
-LAST_NAMES = {0: "none", 1: "succeeded", 2: "failed and rolled back", 3: "refused or abandoned"}
-LAST_NONE, LAST_OK, LAST_ROLLED_BACK, LAST_ABANDONED = 0, 1, 2, 3
+LAST_NAMES = {0: "none", 1: "succeeded", 2: "failed and rolled back", 3: "refused or abandoned",
+              4: "install recorded, not yet done"}         # 4: copy-install only, from common 3e7cc21
+LAST_NONE, LAST_OK, LAST_ROLLED_BACK, LAST_ABANDONED, LAST_PENDING = 0, 1, 2, 3, 4
 RUNNING_NAMES = {0: "confirmed", 1: "on trial", 2: "unknown"}
 # How the last successful update came (status byte 12; record counts). Option 1, §4.2.
 ROUTE_NAMES = {0: "none known", 1: "USB", 2: "Bluetooth", 3: "ST's bootloader", 4: "the dock"}
 ROUTE_NONE, ROUTE_USB, ROUTE_BT, ROUTE_ST_BOOTLOADER, ROUTE_DOCK = range(5)
 RUNNING_CONFIRMED, RUNNING_TRIAL, RUNNING_UNKNOWN = 0, 1, 2
 
-# The floor per layout, as shimmer_fwu_session.h has it (FWU_MIN_IMAGE_VERSION): option 1
-# (A/B) v1.01.030 from fw 5407f7aa / common 6ac6cfc; option 2 (copy-install) v1.01.032 from
-# fw 0d046394 / common 1b53f86.
-FLOORS = {LAYOUT_AB: (1, 1, 30), LAYOUT_COPY_INSTALL: (1, 1, 32)}
+# The floor per layout, as shimmer_fwu_session.h has it (FWU_MIN_IMAGE_VERSION): v1.01.031 for
+# both, decided 22 Dec 2026 (option 1 common ec59ec6, option 2 common 4154781).
+FLOORS = {LAYOUT_AB: (1, 1, 31), LAYOUT_COPY_INSTALL: (1, 1, 31)}
 FLOOR = FLOORS[LAYOUT_AB]
 
 # --- flash layout (shimmer_fwu_layout.h, both layouts) ---------------------------
@@ -707,7 +708,8 @@ def wait_outcome(port: str, end_time: float, want_version: tuple[int, int, int] 
     """Wait through the reset after End until the unit settles: a confirmed
     firmware that is either the new one (want_version) or not.
 
-    The unit's COM port drops about 2 s after End; the boot stage installs or
+    The unit's COM port drops about 2 s after End, or up to about a minute later
+    while the PC uses the unit's USB drive; the boot stage installs or
     switches; the new firmware comes up on trial and confirms after 10 s of its
     main loop. A rollback takes a watchdog period per failed start (65 s with
     the boot stage's first timeout) before the old firmware comes back. Close
@@ -732,7 +734,9 @@ def wait_outcome(port: str, end_time: float, want_version: tuple[int, int, int] 
         if st.text() != last:
             last = st.text()
             states.append((round(time.monotonic() - end_time, 1), last))
-        settled = st.running == RUNNING_CONFIRMED and st.session == SESSION_IDLE
+        # 4: the install is still to do, and the unit restarts by itself to do it
+        settled = (st.running == RUNNING_CONFIRMED and st.session == SESSION_IDLE
+                   and st.last_update != LAST_PENDING)
         if settled and (want_version is None or st.version == want_version or st.last_update != LAST_OK):
             return Outcome(st, back, time.monotonic() - end_time, states)
         time.sleep(2.0)

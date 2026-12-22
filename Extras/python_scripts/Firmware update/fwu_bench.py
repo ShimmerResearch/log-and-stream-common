@@ -31,6 +31,7 @@ Run on its own, it is the bench's small command line:
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as _dt
 import hashlib
 import json
@@ -269,120 +270,184 @@ class Replay:
         return "; ".join(parts) + f"; confirmed {conf}; last result {fwu.LAST_NAMES.get(self.last_result)}"
 
 
+def _apply_ab(rp: Replay, r: Record) -> None:
+    """One record, as ShimFwu_apply takes it in layout 1 (common ec59ec6)."""
+    lo = rp.locs.get(r.loc)
+
+    def confirm(loc, crc, length):
+        if rp.confirmed_loc not in (None, loc):
+            rp.locs[rp.confirmed_loc].state = "fallback"
+        rp.locs[loc] = Loc("confirmed", crc, length)
+        rp.confirmed_loc, rp.confirmed_crc = loc, crc
+        rp.trial_loc = rp.trial_crc = None
+        rp.attempts = 0
+        if rp.install_loc == loc:
+            rp.install_loc = rp.install_crc = None
+        rp.last_result, rp.last_route = fwu.LAST_OK, rp.pending_route
+
+    if r.type == ROUTE:
+        rp.last_route = r.count
+    elif r.type == ATTEMPT:
+        if rp.trial_loc is not None:
+            rp.attempts = r.count
+    elif r.type == CONFIRM:
+        trial = rp.locs.get(rp.trial_loc)
+        if trial is not None and trial.crc == r.crc:
+            confirm(rp.trial_loc, trial.crc, trial.length)
+        elif trial is None and lo is not None and r.length:
+            confirm(r.loc, r.crc, r.length)          # its TRIAL is unreadable: the record names the image
+    elif r.type == TRIAL_FAILED:
+        if rp.trial_loc is not None:
+            rp.locs[rp.trial_loc].state = "rejected"
+            rp.trial_loc = rp.trial_crc = None
+            rp.attempts = 0
+            rp.last_result = fwu.LAST_ROLLED_BACK
+    elif lo is None:
+        return
+    elif r.type == DL_START:
+        if rp.trial_loc not in (None, r.loc):
+            # Start is refused on trial, so that trial was confirmed and its CONFIRM is
+            # the record that could not be read
+            trial = rp.locs[rp.trial_loc]
+            confirm(rp.trial_loc, trial.crc, trial.length)
+        rp.locs[r.loc] = Loc("downloading", r.crc, r.length)
+        if rp.install_loc == r.loc:
+            rp.install_loc = rp.install_crc = None
+        if rp.confirmed_loc == r.loc:
+            rp.confirmed_loc = rp.confirmed_crc = None
+    elif r.type == INSTALL:
+        rp.locs[r.loc] = Loc("ready", r.crc, r.length)
+        rp.install_loc, rp.install_crc = r.loc, r.crc
+        rp.pending_route = r.count                    # 1 USB, 2 Bluetooth (0 on builds before e2a8eac9)
+    elif r.type == TRIAL:
+        rp.locs[r.loc] = Loc("trial", r.crc, r.length)
+        rp.trial_loc, rp.trial_crc, rp.attempts = r.loc, r.crc, 0
+        rp.install_loc = rp.install_crc = None
+        rp.pending_route = r.count
+    elif r.type == ADOPT:
+        if rp.confirmed_loc not in (None, r.loc):
+            rp.locs[rp.confirmed_loc].state = "fallback"
+        for other in rp.locs.values():                # a download not yet tried is dropped
+            if other.state == "ready":
+                other.state = "rejected"
+        rp.locs[r.loc] = Loc("confirmed", r.crc, r.length)
+        rp.confirmed_loc, rp.confirmed_crc = r.loc, r.crc
+        rp.trial_loc = rp.trial_crc = rp.install_loc = rp.install_crc = None
+        rp.attempts = 0
+        if r.count:                                   # a new image from outside: 3 ST's DFU, 4 dock
+            rp.last_result, rp.last_route = fwu.LAST_OK, r.count
+    elif r.type in (REJECT, KNOWN):
+        rp.locs[r.loc] = Loc("rejected" if r.type == REJECT else "fallback", r.crc, r.length)
+        if r.type == REJECT and rp.install_loc == r.loc:
+            rp.install_loc = rp.install_crc = None
+        if rp.confirmed_loc == r.loc:
+            rp.confirmed_loc = rp.confirmed_crc = None
+
+
+def _apply_copy(rp: Replay, r: Record) -> None:
+    """One record, as ShimFwu_apply takes it in layout 2 (common 4154781)."""
+    lo = rp.locs.get(r.loc) if r.loc in (2, 3) else None
+
+    def end_trial():
+        rp.trial_loc = rp.trial_crc = None
+        rp.attempts = 0
+
+    def confirm(crc, length, source):
+        if source not in (2, 3):                      # its TRIAL is unreadable: the area that held this image
+            source = next((n for n in (2, 3) if rp.locs[n].state in ("ready", "trial source")
+                           and (rp.locs[n].crc, rp.locs[n].length) == (crc, length)), None)
+        for n in (2, 3):                              # the previous firmware's copy is free again
+            if rp.locs[n].state == "copy":
+                rp.locs[n] = Loc()
+        if source is not None:
+            rp.locs[source] = Loc("copy", crc, length)
+        rp.locs[1] = Loc("confirmed", crc, length)
+        rp.confirmed_crc, rp.confirmed_loc = crc, 1
+        if rp.install_loc is not None and rp.locs[rp.install_loc].state != "ready":
+            rp.install_loc = rp.install_crc = None
+        end_trial()
+        if rp.failed_trial_crc == crc:
+            rp.failed_trial_crc = None
+        rp.last_result = fwu.LAST_OK
+
+    if r.type == ADOPT:                               # supersedes every older record
+        rp.locs.update({1: Loc("confirmed", r.crc, r.length), 2: Loc(), 3: Loc()})
+        rp.confirmed_crc, rp.confirmed_loc = r.crc, 1
+        rp.failed_trial_crc = rp.install_loc = rp.install_crc = None
+        end_trial()
+    elif r.type == TRIAL:
+        rp.locs[1] = Loc("trial", r.crc, r.length)
+        rp.trial_loc, rp.trial_crc, rp.attempts = r.loc, r.crc, 0
+        rp.install_loc = rp.install_crc = None
+        if lo is not None:
+            rp.locs[r.loc] = Loc("trial source", r.crc, r.length)
+    elif r.type == ATTEMPT:
+        if rp.trial_crc is not None:
+            rp.attempts = r.count
+    elif r.type == CONFIRM:
+        if rp.trial_crc is not None and rp.trial_crc == r.crc:
+            confirm(r.crc, rp.locs[1].length, rp.trial_loc)
+            rp.failed_trial_crc = None
+        elif rp.trial_crc is None and r.length:
+            confirm(r.crc, r.length, None)
+    elif r.type == TRIAL_FAILED and rp.trial_crc is not None:
+        rp.locs[1] = Loc("rejected", rp.trial_crc, r.length)
+        if rp.trial_loc in (2, 3):
+            rp.locs[rp.trial_loc] = Loc()
+        rp.failed_trial_crc = rp.trial_crc
+        end_trial()
+        rp.last_result = fwu.LAST_ROLLED_BACK
+    elif r.type == TRIAL_FAILED and r.crc:            # its TRIAL is unreadable: never installed again
+        for n in (2, 3):
+            if rp.locs[n].state in ("ready", "trial source") and rp.locs[n].crc == r.crc:
+                rp.locs[n] = Loc()
+                if rp.install_loc == n:
+                    rp.install_loc = rp.install_crc = None
+        if rp.confirmed_crc != r.crc:
+            rp.failed_trial_crc = r.crc
+            rp.last_result = fwu.LAST_ROLLED_BACK
+    elif lo is None:
+        return
+    elif r.type == DL_START:
+        # Start is refused on trial, so a trial still on record has ended and its record is
+        # unreadable: failed if this is the area it came from, else confirmed
+        if rp.trial_crc is not None and r.loc == rp.trial_loc:
+            rp.failed_trial_crc = rp.trial_crc
+            end_trial()
+        elif rp.trial_crc is not None:
+            confirm(rp.trial_crc, rp.locs[1].length, rp.trial_loc)
+            rp.failed_trial_crc = None
+        rp.locs[r.loc] = Loc("downloading", r.crc, r.length)
+        if rp.install_loc == r.loc:
+            rp.install_loc = rp.install_crc = None
+        rp.last_result = fwu.LAST_NONE                # a new update: the last one's outcome no longer applies
+    elif r.type == INSTALL:
+        rp.locs[r.loc] = Loc("ready", r.crc, r.length)
+        rp.install_loc, rp.install_crc = r.loc, r.crc
+    elif r.type == INVALIDATE:
+        rp.locs[r.loc] = Loc()
+        if rp.install_loc == r.loc:
+            rp.install_loc = rp.install_crc = None
+    elif r.type == BACKUP_START:
+        rp.locs[r.loc] = Loc("backup", r.crc, r.length)
+    elif r.type == BACKUP_DONE and r.length and not (lo.state == "backup" and lo.crc != r.crc):
+        rp.locs[r.loc] = Loc("copy", r.crc, r.length)
+
+
+def _apply(rp: Replay, r: Record) -> None:
+    if r.type == RESULT:
+        rp.last_result = r.count
+    elif rp.layout == fwu.LAYOUT_AB:
+        _apply_ab(rp, r)
+    else:
+        _apply_copy(rp, r)
+
+
 def replay(layout: int, records: list[Record]) -> Replay:
     """Replay the records in order into what each slot or area holds."""
     rp = Replay(layout, {n: Loc() for n in LOCATIONS[layout]})
     for r in records:
-        lo = rp.locs.get(r.loc)
-        if r.type == RESULT:
-            rp.last_result = r.count
-            continue
-        if r.type == ROUTE and layout == fwu.LAYOUT_AB:
-            rp.last_route = r.count
-            continue
-        if layout == fwu.LAYOUT_AB:
-            if lo is None:
-                continue
-            if r.type == DL_START:
-                if rp.trial_loc is not None and rp.trial_loc != r.loc:
-                    # Start is refused on trial, so that trial was confirmed and its CONFIRM is
-                    # the record that could not be read (common 229b607)
-                    for n, other in rp.locs.items():
-                        if n != rp.trial_loc and other.state == "confirmed":
-                            other.state = "fallback"
-                    rp.locs[rp.trial_loc].state = "confirmed"
-                    rp.confirmed_crc, rp.confirmed_loc = rp.trial_crc, rp.trial_loc
-                    rp.trial_loc = rp.trial_crc = None
-                    rp.attempts = 0
-                    rp.last_result, rp.last_route = fwu.LAST_OK, rp.pending_route
-                lo.state, lo.crc, lo.length = "downloading", r.crc, r.length
-            elif r.type == INSTALL:
-                lo.state, lo.crc, lo.length = "ready", r.crc, r.length
-                rp.install_loc, rp.install_crc = r.loc, r.crc
-                rp.pending_route = r.count                # 1 USB, 2 Bluetooth (0 on builds before e2a8eac9)
-            elif r.type == TRIAL:
-                lo.state, lo.crc = "trial", r.crc
-                rp.trial_loc, rp.trial_crc, rp.attempts = r.loc, r.crc, 0
-                rp.install_loc = rp.install_crc = None
-                rp.pending_route = r.count
-            elif r.type == ATTEMPT:
-                rp.attempts = r.count
-            elif r.type in (CONFIRM, ADOPT):
-                for n, other in rp.locs.items():
-                    if n != r.loc and other.state == "confirmed":
-                        other.state = "fallback"
-                lo.state, lo.crc = "confirmed", r.crc
-                rp.confirmed_crc, rp.confirmed_loc = r.crc, r.loc
-                if rp.trial_loc == r.loc:
-                    rp.trial_loc = rp.trial_crc = None
-                    rp.attempts = 0
-                if r.type == CONFIRM:
-                    rp.last_result = fwu.LAST_OK          # as the firmware reads it: no RESULT record follows
-                    if rp.pending_route:
-                        rp.last_route = rp.pending_route
-                elif r.count:                             # ADOPT of a new image from outside: 3 ST's DFU, 4 dock
-                    rp.last_result = fwu.LAST_OK
-                    rp.last_route = r.count
-            elif r.type in (TRIAL_FAILED, REJECT):
-                lo.state, lo.crc = "rejected", r.crc
-                if r.type == TRIAL_FAILED:
-                    rp.last_result = fwu.LAST_ROLLED_BACK
-                if rp.trial_loc == r.loc:
-                    rp.trial_loc = rp.trial_crc = None
-                    rp.attempts = 0
-                if rp.install_loc == r.loc:
-                    rp.install_loc = rp.install_crc = None
-            elif r.type == KNOWN:
-                lo.state, lo.crc = "fallback", r.crc
-        else:
-            # ShimFwu_apply, copy-install (shimmer_fwu_records.c at common 1b53f86)
-            if r.type == ADOPT:                 # supersedes every older record
-                rp = Replay(layout, {n: Loc() for n in LOCATIONS[layout]}, last_result=rp.last_result)
-                rp.locs[1] = Loc("confirmed", r.crc, r.length)
-                rp.confirmed_crc, rp.confirmed_loc = r.crc, 1
-            elif r.type == DL_START and lo is not None:
-                lo.state, lo.crc, lo.length = "downloading", r.crc, r.length
-                if rp.install_loc == r.loc:
-                    rp.install_loc = rp.install_crc = None
-                rp.last_result = fwu.LAST_NONE        # a new update: the last one's outcome no longer applies
-            elif r.type == INSTALL and lo is not None:
-                lo.state, lo.crc, lo.length = "ready", r.crc, r.length
-                rp.install_loc, rp.install_crc = r.loc, r.crc
-            elif r.type == TRIAL:
-                rp.locs[1] = Loc("trial", r.crc, r.length)
-                rp.trial_loc, rp.trial_crc, rp.attempts = r.loc, r.crc, 0
-                rp.install_loc = rp.install_crc = None
-                if r.loc in (2, 3):
-                    rp.locs[r.loc] = Loc("trial source", r.crc, r.length)
-            elif r.type == ATTEMPT and rp.trial_crc is not None:
-                rp.attempts = r.count
-            elif r.type == CONFIRM and rp.trial_crc == r.crc:
-                for n in (2, 3):                      # the previous firmware's copy is free again
-                    if rp.locs[n].state == "copy":
-                        rp.locs[n] = Loc()
-                rp.locs[1] = Loc("confirmed", r.crc, r.length)
-                if rp.trial_loc in (2, 3):
-                    rp.locs[rp.trial_loc] = Loc("copy", r.crc, r.length)
-                rp.confirmed_crc, rp.confirmed_loc = r.crc, 1
-                rp.trial_loc = rp.trial_crc = rp.failed_trial_crc = None
-                rp.attempts = 0
-                rp.last_result = fwu.LAST_OK
-            elif r.type == TRIAL_FAILED and rp.trial_crc is not None:
-                rp.locs[1] = Loc("rejected", rp.trial_crc, r.length)
-                if rp.trial_loc in (2, 3):
-                    rp.locs[rp.trial_loc] = Loc()
-                rp.failed_trial_crc = rp.trial_crc
-                rp.trial_loc = rp.trial_crc = None
-                rp.attempts = 0
-                rp.last_result = fwu.LAST_ROLLED_BACK
-            elif r.type == INVALIDATE and r.loc in (2, 3):
-                rp.locs[r.loc] = Loc()
-                if rp.install_loc == r.loc:
-                    rp.install_loc = rp.install_crc = None
-            elif r.type == BACKUP_START and lo is not None:
-                lo.state, lo.crc, lo.length = "backup", r.crc, r.length
-            elif r.type == BACKUP_DONE and lo is not None and lo.state == "backup" and lo.crc == r.crc:
-                lo.state = "copy"
+        _apply(rp, r)
     return rp
 
 
@@ -417,64 +482,120 @@ class Decision:
 
 def predict(rp: Replay, images: dict[int, FlashImage], request_st: bool, external_power: bool,
             failed_starts: int = 0, healthy_trial_loc: int | None = None) -> Decision:
-    """What the boot stage must do at the next reset (section 5 of the layout's doc).
+    """What the boot stage must do at the next reset (section 5 of the layout's doc), when the
+    records can be written and a copy into the app slot works.
 
     `images` maps each record location to what is in flash there. `healthy_trial_loc`
-    (layout 1, Handoff.healthy_trial_loc): the trial slot whose last start got healthy."""
-    def ok(loc, crc=None):
-        im = images.get(loc)
-        return im is not None and im.valid and (crc is None or im.crc == crc)
-
-    def nothing():
-        return Decision("st_bootloader" if external_power else "stop", why="nothing valid to start")
-
+    (layout 1, Handoff.healthy_trial_loc): the trial slot whose last start got healthy.
+    Like the boot stage's loop (ShimFwu_bootRun), each step may write a record and decide again."""
     if request_st and external_power:
         return Decision("st_bootloader", why="ST's bootloader asked for, with external power")
-
-    if rp.layout == fwu.LAYOUT_AB:
-        if rp.install_loc is not None and ok(rp.install_loc, rp.install_crc) and rp.install_crc != rp.confirmed_crc:
-            return Decision("trial", rp.install_loc, rp.install_crc, "install pending: first start on trial")
-        if rp.trial_loc is not None and rp.attempts and healthy_trial_loc == rp.trial_loc \
-                and ok(rp.trial_loc, rp.trial_crc):
-            return Decision("confirm", rp.trial_loc, rp.trial_crc, "its last start got healthy: CONFIRM written, started")
-        if rp.trial_loc is not None and rp.attempts < TRIAL_STARTS and ok(rp.trial_loc, rp.trial_crc):
-            return Decision("trial", rp.trial_loc, rp.trial_crc, f"trial on, {rp.attempts} start(s) so far")
-        for loc in (1, 2):
-            im = images.get(loc)
-            if im is not None and im.valid and not rp.named(loc, im.crc):
-                return Decision("adopt", loc, im.crc, "a valid image no record names")
-        if rp.confirmed_loc is not None and ok(rp.confirmed_loc, rp.confirmed_crc):
-            if failed_starts >= BOOT_LOOP_LIMIT and external_power:
-                return Decision("st_bootloader", why=f"{failed_starts} starts in a row never got healthy")
-            return Decision("start", rp.confirmed_loc, rp.confirmed_crc, "the confirmed firmware")
-        fb = rp.fallback()
-        if fb is not None and ok(fb, rp.locs[fb].crc):
-            return Decision("adopt", fb, rp.locs[fb].crc, "the confirmed firmware is damaged: the fallback")
-        for loc in (1, 2):                   # last resort (common 229b607)
-            if rp.locs[loc].state == "rejected" and ok(loc, rp.locs[loc].crc):
-                if failed_starts >= BOOT_LOOP_LIMIT and external_power:
-                    return Decision("st_bootloader", why=f"{failed_starts} starts in a row never got healthy")
-                return Decision("start", loc, rp.locs[loc].crc, "only a rejected image is left")
-        return nothing()
-
-    # layout 2, copy-install (ShimFwu_decide at common 1b53f86, in its order)
-    copy = rp.copy_of_confirmed()
-    app = images.get(1)
-    if app is not None and app.valid and app.crc != rp.confirmed_crc and not rp.named(1, app.crc):
-        # before a pending install: an image flashed after End overrides it
-        return Decision("adopt", 1, app.crc, "a valid image no record names")
-    if rp.install_loc is not None and copy is not None and copy != rp.install_loc \
-            and ok(copy, rp.confirmed_crc) and ok(rp.install_loc, rp.install_crc):
-        return Decision("trial", 1, rp.install_crc, "install pending: copied in, first start on trial")
-    if rp.trial_crc is not None and rp.attempts < TRIAL_STARTS and ok(1, rp.trial_crc):
-        return Decision("trial", 1, rp.trial_crc, f"trial on, {rp.attempts} start(s) so far")
-    if ok(1, rp.confirmed_crc) and rp.confirmed_crc is not None:
-        if failed_starts >= BOOT_LOOP_LIMIT and external_power:
+    rp = copy.deepcopy(rp)
+    crcs = {n: im.crc for n, im in images.items() if im is not None and im.valid}
+    step = _step_ab if rp.layout == fwu.LAYOUT_AB else _step_copy
+    for _ in range(16):
+        d = step(rp, crcs, healthy_trial_loc)
+        if d is None:
+            continue
+        if d.action in ("start", "confirm", "adopt", "restore") and "clean count" not in d.why \
+                and failed_starts >= BOOT_LOOP_LIMIT and external_power:
             return Decision("st_bootloader", why=f"{failed_starts} starts in a row never got healthy")
-        return Decision("start", 1, app.crc, "the confirmed firmware")
-    if copy is not None and ok(copy, rp.confirmed_crc):
-        return Decision("restore", copy, rp.confirmed_crc, "restore the confirmed firmware from its copy")
-    return nothing()
+        if d.action == "nothing":
+            return Decision("st_bootloader" if external_power else "stop", why="nothing valid to start")
+        return d
+    raise fwu.FwuError(f"the boot model does not settle: {rp.text()}")
+
+
+def _write(rp: Replay, rtype: int, loc: int, crc: int | None = None, count: int = 0, length: int = 1) -> None:
+    _apply(rp, Record(0, rtype, 1, loc, count, crc or 0, length))
+
+
+def _step_ab(rp: Replay, crcs: dict[int, int], healthy: int | None) -> Decision | None:
+    """One decision of layout 1 (ShimFwu_decide), or None after a record it writes first."""
+    def holds(loc):
+        return loc in crcs and rp.named(loc, crcs[loc])
+
+    if rp.install_loc is not None:
+        loc = rp.install_loc
+        if loc != rp.confirmed_loc and holds(loc):
+            return Decision("trial", loc, crcs[loc], "install pending: first start on trial")
+        _write(rp, REJECT, loc, rp.locs[loc].crc)
+        return None
+    if rp.trial_loc is not None:
+        loc = rp.trial_loc
+        if rp.attempts and healthy == loc and holds(loc):
+            _write(rp, CONFIRM, loc, rp.locs[loc].crc)
+            if any(n in crcs and not holds(n) for n in (1, 2)):
+                return None
+            return Decision("confirm", loc, crcs[loc], "its last start got healthy: CONFIRM written, started")
+        if holds(loc) and rp.attempts < TRIAL_STARTS:
+            return Decision("trial", loc, crcs[loc], f"trial on, {rp.attempts} start(s) so far")
+        _write(rp, TRIAL_FAILED, loc, rp.locs[loc].crc)
+        return None
+    new = [n for n in (1, 2) if n in crcs and not holds(n)]
+    if len(new) == 2:
+        _write(rp, KNOWN, 2, crcs[2])
+        return None
+    if new:
+        return Decision("adopt", new[0], crcs[new[0]], "a valid image no record names, with a clean count")
+    if rp.confirmed_loc is not None and holds(rp.confirmed_loc):
+        return Decision("start", rp.confirmed_loc, crcs[rp.confirmed_loc], "the confirmed firmware")
+    for state, why in (("fallback", "the confirmed firmware is damaged: the fallback"),
+                       ("rejected", "only a rejected image is left")):
+        for loc in (1, 2):
+            if rp.locs[loc].state == state and holds(loc):
+                return Decision("adopt", loc, crcs[loc], why)
+    return Decision("nothing")
+
+
+def _step_copy(rp: Replay, crcs: dict[int, int], _healthy: int | None) -> Decision | None:
+    """One decision of layout 2 (ShimFwu_decide and the copies), or None after a record."""
+    app = crcs.get(1)
+    confirmed = app is not None and app == rp.confirmed_crc
+    kept = rp.copy_of_confirmed()
+
+    if app is not None and not confirmed and not rp.named(1, app):
+        # before a pending install: an image flashed after End overrides it
+        return Decision("adopt", 1, app, "a valid image no record names, with a clean count")
+    if rp.install_loc is not None:
+        loc, want = rp.install_loc, rp.locs[rp.install_loc].crc
+        if confirmed and kept in (None, loc):
+            _write(rp, INVALIDATE, loc)               # nothing to fall back on: refused
+            return None
+        if kept not in (None, loc) and crcs.get(kept) != rp.confirmed_crc:
+            _write(rp, INVALIDATE, kept)              # the copy does not read back whole
+            return None
+        if app != want and crcs.get(loc) != want:
+            _write(rp, INVALIDATE, loc)               # nor does the download
+            return None
+        return Decision("trial", 1, want, "install pending: copied in, first start on trial")
+    if rp.trial_crc is not None:
+        if app == rp.trial_crc and rp.attempts < TRIAL_STARTS:
+            return Decision("trial", 1, app, f"trial on, {rp.attempts} start(s) so far")
+        _write(rp, TRIAL_FAILED, 1, rp.trial_crc)
+        return None
+    if confirmed:
+        return Decision("start", 1, app, "the confirmed firmware")
+    rejected = app is not None and (app == rp.failed_trial_crc or any(
+        rp.locs[n].state in ("downloading", "backup") and rp.locs[n].crc == app for n in (2, 3)))
+    if kept is None and app is not None and not rejected:
+        return Decision("adopt", 1, app, "named but no longer confirmed: taken back")
+    if kept is None:                                  # an area that still names a copy
+        kept = next((n for n in (2, 3) if rp.locs[n].crc != app and (
+            (rp.locs[n].state == "copy" and rp.confirmed_crc is None)
+            or (rp.locs[n].state == "backup" and rp.locs[n].crc == rp.confirmed_crc))), None)
+    if kept is not None:
+        if crcs.get(kept) == rp.locs[kept].crc:
+            return Decision("restore", kept, crcs[kept], "restore the firmware from its copy")
+        _write(rp, INVALIDATE, kept)
+        # a copy that reads back wrong: no other restore at this reset
+        if app is not None and not rejected:
+            return Decision("adopt", 1, app, "named but no longer confirmed: taken back")
+        if app is None:
+            return Decision("nothing")
+    if app is not None:
+        return Decision("adopt", 1, app, "last resort: the only valid image")
+    return Decision("nothing")
 
 
 # --- hand-off registers (section 6) ----------------------------------------------
@@ -490,10 +611,13 @@ RCC_AHB2ENR1_ADDR = 0x46020C8C  # GPIOH clock bit 7; OTG_HS and USB PHY clocks b
 RCC_AHB3ENR_ADDR = 0x46020C94   # PWREN bit 2
 RCC_APB3ENR_ADDR = 0x46020CA8   # RTCAPBEN bit 21 (TAMP backup registers readable)
 PWR_DBPR_ADDR = 0x46020828      # DBP bit 0 (backup domain writable)
-# The fault_injection test build: the suite writes the fault here, the firmware clears it when used
+FLASH_OPTR_SWAP_BANK = 1 << 20
+# The fault_injection test build: the suite writes the fault here; once it has struck the firmware
+# turns the top byte into 0xED. 0 means a backup-domain reset lost it, not that it struck.
 FAULT_ADDR = 0x46007D40         # TAMP_BKP16R: 0xEC<mode:4><block:8><delay:12>, delay in 4 loop passes
-FAULT_ECC_COUNT_ADDR = 0x46007D44   # TAMP_BKP17R: settings reads that really failed the flash error check
-FAULT_READ, FAULT_RESET, FAULT_BT_MODULE = 1, 2, 3
+FAULT_ECC_COUNT_ADDR = 0x46007D44   # TAMP_BKP17R: settings reads that failed, or module pulses
+FAULT_READ, FAULT_RESET, FAULT_BT_MODULE, FAULT_RECORD, FAULT_BT_EVERY_START = 1, 2, 3, 4, 5
+FAULT_ARMED, FAULT_STRUCK = 0xEC, 0xED
 HANDOFF_ARMED = 0xA5A5A5A5      # word 7 of the hand-off block, set by the suite before a DFU Go
 OTG_BASE = 0x42040000           # USB_OTG_HS (non-secure alias)
 INFOMEM_FIRMWARE_REWRITE_MAX = 16   # bytes the firmware may rewrite at a first start (switch check)
@@ -648,7 +772,12 @@ def check_invariants(before: Snapshot, after: Snapshot, status: fwu.Status | Non
         # what "named" means changes as the records go (an unfinished download does not name
         # its image, a finished one does), so each ADOPT is judged by the records before it
         for i, r in enumerate(rec.records):
-            if r.type == ADOPT and replay(lay, rec.records[:i]).named(1, r.crc):
+            was = replay(lay, rec.records[:i])
+            # A named image may be taken back when the record that confirmed it is lost, or as the
+            # last resort; never one on trial, failed or waiting while a checked copy remains
+            untried = r.crc in (was.failed_trial_crc, was.trial_crc) or any(
+                was.locs[n].state == "ready" and was.locs[n].crc == r.crc for n in (2, 3))
+            if r.type == ADOPT and untried and (was.copy_of_confirmed() or was.failed_trial_crc != r.crc):
                 bad.append(f"I4: record #{r.index} adopts CRC {r.crc:#010x}, which the records before it name")
 
     # I4 nothing a record names is adopted; I5 no trial image starts more than twice
@@ -691,9 +820,11 @@ def check_invariants(before: Snapshot, after: Snapshot, status: fwu.Status | Non
 
     # I8 the status reply agrees with the flash
     if status is not None and rec.current is not None:
-        if status.last_update != rp.last_result:
+        last = (fwu.LAST_PENDING if lay == fwu.LAYOUT_COPY_INSTALL and rp.install_loc is not None
+                else rp.last_result)
+        if status.last_update != last:
             bad.append(f"I8: status says last update {fwu.LAST_NAMES.get(status.last_update)}, "
-                       f"records say {fwu.LAST_NAMES.get(rp.last_result)}")
+                       f"records say {fwu.LAST_NAMES.get(last)}")
         if status.route is not None and lay == fwu.LAYOUT_AB and status.route != rp.last_route:
             bad.append(f"I8: status says the last route was {fwu.ROUTE_NAMES.get(status.route)}, "
                        f"records say {fwu.ROUTE_NAMES.get(rp.last_route)}")
@@ -737,6 +868,7 @@ class BenchConfig:
     bt_classic_port: str | None = None    # the paired Classic SPP COM port
     ble_mac: str | None = None            # the unit's MAC, for BLE through bleak
     dock_port: str | None = None          # the dock's COM port (dock cases)
+    usb_drive: str | None = None          # the unit's drive, e.g. "E:"; else the only removable one
     attended: bool = False                # an operator is present: run the P cases
     battery: str = "removable"            # none (USB-C out cuts the power) | wired | removable
     answer_file: str | None = None        # prompts also take their answer from this file
@@ -870,7 +1002,9 @@ class Bench:
     """The unit and everything wired to it."""
 
     TIMEOUTS = {
-        "port_gone": 20.0,          # after End, the CDC port goes within about 2 s
+        "port_gone": 80.0,          # after End, the CDC port goes: about 2 s, or up to about 62 s
+                                    # while the PC uses the unit's drive (both options, 22 Dec 2026)
+        "bt_reboot": 90.0,          # a held restart: 10 s settle, then the drive idle for 10 s
         "settle": 300.0,            # End to a settled confirmed image (two 65 s starts in a rollback)
         "back": 90.0,               # a reset to the CDC port back
         "dfu": 30.0,                # ST's DFU to appear
@@ -1027,6 +1161,44 @@ class Bench:
             self.ev.log("settled", status=out.status.text(), states=out.states)
         return out
 
+    # --- the unit's USB drive ---------------------------------------------------------
+    def drive(self) -> Path | None:
+        """The unit's SD card as Windows shows it: the bench file's usb_drive, or the only
+        removable drive with a medium. None when there is none, or more than one."""
+        if self.cfg.usb_drive:
+            p = Path(self.cfg.usb_drive.rstrip("\\/") + "\\")
+            return p if p.exists() else None
+        if os.name != "nt":
+            return None
+        import ctypes
+        k = ctypes.windll.kernel32
+        found = [Path(f"{c}:\\") for c in "DEFGHIJKLMNOPQRSTUVWXYZ" if k.GetDriveTypeW(f"{c}:\\") == 2]
+        found = [p for p in found if p.exists()]
+        return found[0] if len(found) == 1 else None
+
+    def raw_read(self, path: Path) -> bool:
+        """Read a file's first 4 KB past Windows' cache, so each call reaches the unit.
+        False when the drive has gone."""
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateFileW.restype = wintypes.HANDLE
+        k.VirtualAlloc.restype = ctypes.c_void_p
+        k.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD, wintypes.DWORD]
+        k.ReadFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        if getattr(self, "_raw_buf", None) is None:
+            self._raw_buf = k.VirtualAlloc(None, 4096, 0x3000, 0x04)     # page-aligned, as unbuffered reads need
+        # GENERIC_READ, shared, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING: read only, nothing is locked
+        h = k.CreateFileW(str(path), 0x80000000, 0x3, None, 3, 0x20000000, None)
+        if h in (None, wintypes.HANDLE(-1).value):
+            return False
+        got = wintypes.DWORD(0)
+        try:
+            return bool(k.ReadFile(h, self._raw_buf, 4096, ctypes.byref(got), None)) and got.value > 0
+        finally:
+            k.CloseHandle(h)
+
     # --- the Bluetooth link ---------------------------------------------------------
     def _open_bt_port(self, link: str):
         if link == "classic":
@@ -1129,7 +1301,8 @@ class Bench:
 
     def release_debug(self) -> None:
         """Clear the core's debug enable, which a CLI connection sets and only a power-on reset
-        clears. Option 2's boot stage does not count a start made under a debugger."""
+        clears. Option 2's boot stage never enters ST's bootloader at the start limit under a
+        debugger."""
         try:
             self._cli([*self._swd(), "-w32", f"{DHCSR_ADDR:#010x}", "0xa05f0000"])
         except fwu.FwuError:
@@ -1260,16 +1433,28 @@ class Bench:
                 self._cli([*self._swd(), "-w32", f"{addr:#010x}", f"{val:#010x}"])
             except fwu.FwuError:
                 pass
-        if mode != FAULT_BT_MODULE and self.fault_word() != word:   # that one acts at once
+        now = self.fault_word()             # mode 3 may have struck already
+        if now != word and now != word | 0x01000000:
             raise fwu.FwuError(f"the fault {word:#010x} was not taken by the backup register")
         if self.ev:
             self.ev.log("fault_armed", mode=mode, block=block, delay=delay)
+
+    def clear_fault(self) -> None:
+        self._backup_registers_on()
+        try:
+            self._cli([*self._swd(), "-w32", f"{FAULT_ADDR:#010x}", "0x00000000"])
+        except fwu.FwuError:
+            pass
 
     def fault_word(self) -> int:
         self._backup_registers_on()
         return struct.unpack("<I", self.read(FAULT_ADDR, 4))[0]
 
-    def fault_ecc_count(self) -> int:
+    def fault_state(self) -> str:
+        """"armed", "struck", or "lost" (the backup register no longer holds the fault)."""
+        return {FAULT_ARMED: "armed", FAULT_STRUCK: "struck"}.get(self.fault_word() >> 24, "lost")
+
+    def fault_count(self) -> int:
         self._backup_registers_on()
         return struct.unpack("<I", self.read(FAULT_ECC_COUNT_ADDR, 4))[0]
 
