@@ -165,7 +165,7 @@ A request addresses a **component** and a **property** of it.
 | `UART_COMP_RADIO_802154` | `0x09` | ShimmerGQ builds only |
 | `UART_COMP_BT` | `0x0A` | Bluetooth |
 | `UART_COMP_TEST` | `0x0B` | Factory test |
-| `UART_COMP_FW_UPDATE` | `0x0C` | Firmware update. **Shimmer3R over USB only, DEV-699, in development**: [SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) §7. Over the dock UART it answers `BAD_CMD` |
+| `UART_COMP_FW_UPDATE` | `0x0C` | Firmware update. **Shimmer3R over USB only, DEV-699, in development**: [SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) §7. Answered only while USB is up and owns the link (the SD card's owner); otherwise, and over the dock UART, `BAD_CMD` |
 
 ### 4.2 `UART_COMP_SHIMMER` properties
 

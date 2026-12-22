@@ -442,11 +442,13 @@ not on SWD since its last power cycle:
     second, which is how the unit already idles: it never enters Stop;
   - a task step that blocks for longer than the timeout is bracketed by
     `platform_watchdogLongOperationBegin/End()`, during which the blink timer
-    feeds the watchdog instead. The factory test and the Bluetooth start-up
-    retries do this;
+    feeds the watchdog instead, for at most 300 s, so one that hangs still ends
+    in a reset. The factory test, the Bluetooth start-up retries and the SD
+    card's power-up do this, and the factory test's Bluetooth wait is bounded
+    at 5 s;
   - waits that stop the blink timer or run longer than the timeout feed it
     themselves: the factory LED test's delays and the SD card waits
-    (`SD_TIMEOUT`, 30 s).
+    (`SD_TIMEOUT`, 5 s).
 
   Debug builds freeze it while a debugger has the core halted. The reset cause
   is read first thing in `main()` and printed at start-up, so a watchdog reset

@@ -342,11 +342,14 @@ because it also drops field widths, which `%02X` and `%03d` depend on.
 
 `TASK_JUMP_TO_BOOT_LOADER` exists only on Shimmer3R
 ([SHIMMER3_ARCHITECTURE_OVERVIEW.md](SHIMMER3_ARCHITECTURE_OVERVIEW.md) §4).
-Holding the user button for 3 s at power-up also enters the bootloader. While
-the firmware times the button, the lower LED flashes purple — the
-highest-priority indication there is
-([SHIMMER3_LED_FEEDBACK.md](SHIMMER3_LED_FEEDBACK.md) §6). Entry through the
-dock protocol shows no purple.
+Holding the user button for 3 s at power-up also enters the bootloader, with
+USB power or docked. On Shimmer3R with the boot stage (DEV-699, below) the boot
+stage times that hold itself, before the firmware runs, with the LEDs dark. On
+a release without the boot stage, and on Shimmer3, the firmware times it, and
+the lower LED flashes purple meanwhile — the highest-priority indication there
+is ([SHIMMER3_LED_FEEDBACK.md](SHIMMER3_LED_FEEDBACK.md) §6). On battery a
+Shimmer3R with the boot stage ignores the request and carries on. Entry
+through the dock protocol shows no purple.
 
 #### Shimmer3R boot stage: flash the combined image (DEV-699, in development)
 
@@ -363,8 +366,18 @@ next to the usual `LogAndStream_Shimmer3R.hex`:
 | `LogAndStream_Shimmer3R.hex` | The firmware as linked, not stamped | Nothing: the boot stage will not start it |
 
 A release names the combined image as releases always have, and adds
-`_update.hex`. Stamping needs Python 3; a build without it says so and skips the
-two files.
+`_update.hex`. The combined image carries a start address in the boot stage,
+so a debug session starts where the unit does. Stamping needs Python 3; a build
+without it says so, skips the two files and deletes any left from an earlier
+build, so no launch flashes old code. The image tool refuses a hex cut short or
+with conflicting records, and CI also refuses a boot stage that differs from
+the one recorded for its `BOOT_STAGE_VERSION` (`BootStage/boot_stage_hashes.txt`).
+
+Flashing the combined image does not touch the update records in bank 2. A
+build the records show as a failed trial is restored over even when flashed
+again; to run that same build, change it or erase the status pages
+(`0x083F4000`-`0x083F7FFF`) as well
+([SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) section 5).
 
 #### Flashing a docked Shimmer3R over the UART bootloader
 
@@ -391,9 +404,12 @@ interrupted update no longer boots, so it cannot be sent to DFU.
   - 115200 has been checked on the bench, through a single dock and a Base6
     slot. A 340 KB image takes about 3 minutes. Consensys uses 460800.
   - The STM32U5A5 reports bootloader protocol 3.1 and product ID `0x481`.
-- **Erasing.** A mass erase loses no settings: a Shimmer3R keeps its
-  configuration and calibration in the external EEPROM, and internal flash
-  holds only code.
+- **Erasing.** A mass erase loses the configuration and calibration (infomem,
+  at `0x083F8000` in internal flash bank 2,
+  [SHIMMER3_CONFIGURATION_INFOMEM.md](SHIMMER3_CONFIGURATION_INFOMEM.md)) and
+  the update records. Read infomem out first and write it back after, or erase
+  only the pages being written. Consensys's dock route mass-erases and writes
+  the configuration and calibration back after the restart.
 
 The HIL rig does this in `Test/hil/rig/s3r_uart_bsl.py`, the steps being:
 
