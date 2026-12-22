@@ -519,11 +519,11 @@ up to a minute). What a host does on 11 is in section 7.4.
 - **Never below the floor**, `FWU_MIN_IMAGE_VERSION` in
   `FwUpdate/shimmer_fwu_session.h`: the first release with the boot stage. Bit 0
   does not lift it. Start checks the version it is given, and the header
-  checks the image's own (section 7.1); both answer 15. The floor is `v1.01.030` (decided
-  15 December 2026), and is set to the first boot-stage release's version when
-  that release is cut. It is raised if a later boot stage needs something
-  older firmware lacks. Until then a start for `v1.01.030` or `v1.01.031`,
-  which have no boot stage, passes the floor and is refused only at its header
+  checks the image's own (section 7.1); both answer 15. The floor is `v1.01.031` (raised
+  from `v1.01.030` on 22 December 2026), and is set to the first boot-stage
+  release's version when that release is cut. It is raised if a later boot
+  stage needs something older firmware lacks. Until then a start for
+  `v1.01.031` or `v1.01.032`, which have no boot stage, passes the floor and is refused only at its header
   (13), after start has erased the other slot's first page and with it the
   fallback.
 - **No update while the running firmware is itself on trial.**
