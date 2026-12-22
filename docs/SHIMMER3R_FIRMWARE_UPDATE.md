@@ -148,13 +148,16 @@ losing any one of them leaves a good image to start:
   `TRIAL`, and that image's download is no longer pending.
 - A `DL_START` while a trial is on record ends that trial: the firmware starts
   no download while the running image is on trial. Into the area the trial
-  came from, the trial had failed (that area was free again); into the other
-  area, it was confirmed.
+  came from, the trial had failed (that area was free again), and so had a
+  trial with no area on record (a compaction writes a failed trial's `TRIAL`
+  without one); into the other area, it was confirmed.
 - A `BACKUP_DONE` names the copy's CRC and length, so it stands without the
   `BACKUP_START` before it.
-- An area that still names a copy (a copy with no confirmed firmware on
-  record, or a backup of the confirmed firmware whose `BACKUP_DONE` is lost) is
-  restored from before the last resort below.
+- An area that still names a copy (a copy of firmware that was confirmed
+  once, whatever the records confirm now, since the `ADOPT` that superseded an
+  older firmware may be the record lost; or a backup of the confirmed firmware
+  whose `BACKUP_DONE` is lost) is restored from before the last resort
+  below.
 - An image the records name but no longer confirm (its `ADOPT` or `CONFIRM`
   lost) is taken back as the confirmed firmware (section 5, step 7).
 

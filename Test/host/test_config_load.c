@@ -33,6 +33,21 @@
 static uint8_t infomem[PAGE_BYTES];
 static int badWord = -1; /* the 16-byte word that fails to read, or -1 */
 
+#if defined(SHIMMER3)
+/* The Shimmer3 InfoMem_read() (shimmer3-firmware Shimmer_Driver/5xx_HAL/
+ * hal_InfoMem.c): 1 for a good read, 0 only for an address outside InfoMem.
+ * Built as test_config_load_s3: the shared loader must not take its 1 for a
+ * failure, or a Shimmer3 would ignore its stored settings at every start. */
+uint8_t InfoMem_read(uint16_t addr, uint8_t *buf, uint16_t size)
+{
+  if ((uint32_t) addr + size > PAGE_BYTES)
+  {
+    return 0U;
+  }
+  memcpy(buf, &infomem[addr], size);
+  return 1U;
+}
+#else
 /* The S3R InfoMem_read(): a read that touches a bad word reads as blank and
  * says so */
 uint8_t InfoMem_read(uint16_t addr, uint8_t *buf, uint16_t size)
@@ -50,6 +65,7 @@ uint8_t InfoMem_read(uint16_t addr, uint8_t *buf, uint16_t size)
   memcpy(buf, &infomem[addr], size);
   return 0U;
 }
+#endif
 
 /* the block a save cut after n blocks was writing */
 static int order0(uint32_t n)
@@ -159,9 +175,17 @@ int main(void)
   hostTestSilenceUnused();
   test_good_page_loads();
   test_blank_page_defaults();
+#if defined(SHIMMER3)
+  /* a Shimmer3 has no flash error check on InfoMem and its own save order:
+   * only the stored settings and the blank page apply */
+  (void) test_bad_word_anywhere_defaults;
+  (void) test_save_cut_anywhere;
+  return hostTestReport("config_load_s3");
+#else
   test_bad_word_anywhere_defaults();
   test_save_cut_anywhere();
   return hostTestReport("config_load");
+#endif
 }
 
 #endif /* SHIMMER_HOST_TEST */

@@ -1716,6 +1716,88 @@ static void test_lost_records_during_trial(void)
   expectU("BACKUP_DONE alone: a copy", ShimFwu_confirmedCopy(&st), FWU_LOC_AREA1);
 }
 
+/* Makes the last record of this type and CRC on the current page unreadable */
+static bool loseRecord(fwu_store_t *store, fwu_rec_type_t type, uint32_t crc)
+{
+  fwu_state_t s;
+
+  ShimFwu_scan(ops, store, &s);
+  for (int slot = (int) store->nextSlot - 1; slot > 0; slot--)
+  {
+    fwu_record_t r;
+    uint32_t off = store->page - SIM_BASE + (uint32_t) slot * FWU_FLASH_WRITE_SIZE;
+
+    memcpy(&r, &simMem[off], sizeof(r));
+    if (r.type == (uint8_t) type && r.imageCrc32 == crc)
+    {
+      simEccBad[off / FWU_FLASH_WRITE_SIZE] = true;
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Extra review, fault 2: two sequences in which one lost record left a failed
+ * update running although a good copy was in flash.
+ * A: firmware B flashed from outside over A, then an update that fails its
+ *    trial, with B's ADOPT unreadable after End: A is confirmed again, so B's
+ *    copy is not the confirmed one's, and was not restored.
+ * B: an earlier update failed and a compaction has run since (it writes the
+ *    failed trial's TRIAL with no source); during the next failing trial that
+ *    TRIAL_FAILED is unreadable: the replayed DL_START took the old failed
+ *    image for confirmed. */
+static void test_lost_record_extra(void)
+{
+  fwu_store_t store;
+  fwu_state_t s;
+  const uint32_t CRC_B = 0x44444444UL;
+  const uint32_t CRC_F = 0x55555555UL;
+
+  testCase("test_lost_record_extra");
+
+  /* A */
+  adoptedUnit(&store);
+  appImage = CRC_B;
+  expectU("B flashed from outside: adopted", bootOnce(&store, false, 0U),
+      FWU_BOOT_ADOPT_AND_START);
+  firmwareDownload(&store, CRC_NEW, true); /* backs B up into area 1 */
+  expectTrue("B's ADOPT made unreadable", loseRecord(&store, FWU_REC_ADOPT, CRC_B));
+  fwu_boot_action_t a = FWU_BOOT_WAIT_FOR_POWER;
+  for (int reset = 0; reset < 6; reset++)
+  {
+    a = bootOnce(&store, false, 0U);
+  }
+  expectTrue("A: something starts", started(a));
+  expectX("A: B is back from its copy", appImage, CRC_B);
+  ShimFwu_scan(ops, &store, &s);
+  expectFalse("A: the failed image is not confirmed",
+      s.confirmedValid && s.confirmedCrc == CRC_NEW);
+
+  /* B */
+  adoptedUnit(&store);
+  firmwareDownload(&store, CRC_F, true);
+  for (int reset = 0; reset < 3; reset++)
+  {
+    bootOnce(&store, false, 0U); /* F fails its trial, A is restored */
+  }
+  expectX("B: A back after F", appImage, CRC_OLD);
+  ShimFwu_scan(ops, &store, &s);
+  expectTrue("B: compacted", ShimFwu_compact(ops, &store, &s));
+  firmwareDownload(&store, CRC_NEW, true);
+  bootOnce(&store, false, 0U); /* NEW's first trial start */
+  expectTrue("B: F's TRIAL_FAILED made unreadable",
+      loseRecord(&store, FWU_REC_TRIAL_FAILED, CRC_F));
+  for (int reset = 0; reset < 6; reset++)
+  {
+    a = bootOnce(&store, false, 0U);
+  }
+  expectTrue("B: something starts", started(a));
+  expectX("B: A is back", appImage, CRC_OLD);
+  ShimFwu_scan(ops, &store, &s);
+  expectFalse("B: F is not confirmed", s.confirmedValid && s.confirmedCrc == CRC_F);
+  expectFalse("B: NEW is not confirmed", s.confirmedValid && s.confirmedCrc == CRC_NEW);
+}
+
 /* The reset after a copy that started the watchdog, made only to leave it
  * behind: nothing is copied, and ST's bootloader or the wait follows */
 static void test_no_copy_reset(void)
@@ -2126,6 +2208,7 @@ int main(void)
   test_records_blocked_cases();
   test_lost_records();
   test_lost_records_during_trial();
+  test_lost_record_extra();
   test_no_copy_reset();
   test_pins_records();
   test_pins_decide();

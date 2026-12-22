@@ -176,10 +176,13 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
         /* The firmware starts no download while the running image is on
          * trial, so a trial still on record here was confirmed, and its
          * CONFIRM is no longer readable */
-        if (state->trialActive && rec->location == state->trialSource)
+        if (state->trialActive
+            && (rec->location == state->trialSource || state->trialSource == FWU_LOC_NONE))
         {
           /* into the area the trial came from: that area was free, so the
-           * trial had failed, and its TRIAL_FAILED is no longer readable */
+           * trial had failed, and its TRIAL_FAILED is no longer readable.
+           * The same with no source on record: a compaction writes a failed
+           * trial's TRIAL with none (a trial still on writes its area). */
           state->failedTrialValid = true;
           state->failedTrialCrc = state->trialCrc;
           state->trialActive = false;

@@ -142,9 +142,10 @@ static fwu_boot_decision_t lastResort(const fwu_boot_inputs_t *in)
 }
 
 /* Where to restore from: the confirmed firmware's checked copy. With the record
- * that says so unreadable, an area that still names it: a copy with no
- * confirmed firmware on record, or a backup of the confirmed firmware whose
- * BACKUP_DONE is gone. copyToApp() checks its CRC before the erase. */
+ * that says so unreadable, an area that still names one: a copy (of firmware
+ * that was confirmed once, whatever the records confirm now, since an ADOPT
+ * that superseded it may be unreadable), or a backup of the confirmed firmware
+ * whose BACKUP_DONE is gone. copyToApp() checks its CRC before the erase. */
 static fwu_loc_t restoreSource(const fwu_state_t *state, const fwu_boot_inputs_t *in)
 {
   fwu_loc_t copy = ShimFwu_confirmedCopy(state);
@@ -157,7 +158,7 @@ static fwu_loc_t restoreSource(const fwu_state_t *state, const fwu_boot_inputs_t
     {
       continue;
     }
-    if ((a->status == FWU_AREA_COPY && !state->confirmedValid)
+    if (a->status == FWU_AREA_COPY
         || (a->status == FWU_AREA_BACKUP_PARTIAL && state->confirmedValid
             && a->crc == state->confirmedCrc))
     {
