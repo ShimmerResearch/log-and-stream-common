@@ -408,8 +408,14 @@ interrupted update no longer boots, so it cannot be sent to DFU.
   at `0x083F8000` in internal flash bank 2,
   [SHIMMER3_CONFIGURATION_INFOMEM.md](SHIMMER3_CONFIGURATION_INFOMEM.md)) and
   the update records. Read infomem out first and write it back after, or erase
-  only the pages being written. Consensys's dock route mass-erases and writes
-  the configuration and calibration back after the restart.
+  only the pages being written. Consensys's dock route mass-erases. It does not
+  put the calibration back, and puts the configuration back only with its
+  "Reload" option ticked, and not in every case
+  ([SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) section 7.4):
+  read the calibration out first. Through this route, or ST's DFU, flash only
+  the combined image (or a release from before the boot stage), never
+  `_update.hex`: with the chip erased, a file with nothing at `0x08000000`
+  leaves no code to start.
 
 The HIL rig does this in `Test/hil/rig/s3r_uart_bsl.py`, the steps being:
 
@@ -558,7 +564,10 @@ and IC. See
   option byte in the state the board revision needs. The protocol is whatever
   ST's bootloader speaks on the enumerated interface (USB DFU, or UART on
   `PA2`/`PA3` `BSL_TX`/`BSL_RX`); there is **no anti-rollback** — the system
-  bootloader has none and the application adds none.
+  bootloader has none. On the DEV-699 branches the update commands over USB
+  (and Bluetooth) refuse a release older than the first one with the boot stage
+  (`FWU_MIN_IMAGE_VERSION`), a version floor rather than full anti-rollback;
+  ST's bootloader and the dock still take any release.
 - ~~Which build-time symbols shipping builds define~~ — resolved from the two
   `.cproject` files: Shimmer3 (`Release`, the configuration that ships, and
   `Debug` alike) `__MSP430F5437A__ SHIMMER3`; Shimmer3R `Release`, the

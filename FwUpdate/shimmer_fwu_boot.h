@@ -24,14 +24,19 @@
 #define FWU_TRIAL_MAX_STARTS 2U
 #define FWU_BOOT_LOOP_LIMIT \
   10U /* starts in a row of a confirmed image that never got healthy */
-/* Tries of one copy into the app slot at a reset, before the boot stage gives
- * up on copying until the next reset */
+/* Tries of an install, and of a restore, into the app slot at a reset, before
+ * the boot stage gives up on that copy until the next reset */
 #define FWU_COPY_TRIES_PER_RESET 2U
 
 typedef struct
 {
-  bool stBootloaderRequested; /* 0x09 or the button hold, passed in RAM */
-  bool externalPower;         /* USB power or docked */
+  /* 0x09 or the button hold, passed in the hand-off block */
+  bool stBootloaderRequested;
+  bool externalPower; /* USB power or docked */
+  /* a debugger is attached: the start limit never sends the unit to ST's
+   * bootloader, so relaunching a debug session cannot (the starts still
+   * count) */
+  bool debuggerAttached;
   bool appValid;   /* the app slot's header checks out and its CRC matches */
   uint32_t appCrc; /* when appValid */
   uint32_t appLength;
@@ -39,15 +44,25 @@ typedef struct
   /* the ATTEMPT record for a trial start could not be written: the trial is not
    * started, because a start the records do not count could repeat for ever */
   bool trialBlocked;
+  /* the image on trial is in the app slot and the firmware found it healthy,
+   * but could not write its CONFIRM (handed to the boot stage, which could
+   * not write it either): with recordsBlocked, it is started as if
+   * confirmed */
+  bool trialHealthy;
   /* a record could not be written at this reset, even after a compaction:
-   * write nothing more. Start the confirmed firmware if it is in the app slot,
-   * else any valid image the records do not reject, else restore the confirmed
-   * firmware (a copy writes no record). Only with nothing to start is it ST's
-   * bootloader or the wait. */
+   * write nothing more. In order: the confirmed firmware in the app slot; a
+   * healthy trial (trialHealthy); an image flashed from outside whose ADOPT
+   * would not write; the confirmed firmware restored from its copy (a copy
+   * writes no record); any valid image the records do not reject. Only with
+   * none of that is it ST's bootloader or the wait. */
   bool recordsBlocked;
-  /* writing the app slot failed at this reset (an erase, a write, or the check
-   * after the copy): no more copies until the next reset */
-  bool copyBlocked;
+  /* installing has failed at this reset (writing the app slot failed
+   * FWU_COPY_TRIES_PER_RESET times): no more install copies until the next
+   * reset */
+  bool installBlocked;
+  /* restoring has failed at this reset (writing the app slot failed, or the
+   * copy read back bad): no more restore copies until the next reset */
+  bool restoreBlocked;
 } fwu_boot_inputs_t;
 
 typedef enum
@@ -57,25 +72,32 @@ typedef enum
   /* nothing to start and no power for ST's bootloader: Stop mode until USB
    * power, the dock or the button wakes the chip, then reset */
   FWU_BOOT_WAIT_FOR_POWER,
-  /* check the confirmed copy, then copy holding area `location` to the app
-   * slot (its source checked first) and write TRIAL(location). A source that
-   * fails its check is INVALIDATEd with RESULT(INCOMPLETE); a failure writing
-   * the app slot invalidates nothing. */
+  /* check the confirmed copy (if there is one), then copy holding area
+   * `location` to the app slot (its source checked first) and write
+   * TRIAL(location). A source that fails its check is INVALIDATEd with
+   * RESULT(INCOMPLETE). A failure writing the app slot is tried once more;
+   * after that the install is given up (INVALIDATE and RESULT(INCOMPLETE)) if
+   * there is a copy to restore, and kept for the next reset if there is
+   * not. */
   FWU_BOOT_INSTALL,
-  /* an install with no copy of the confirmed firmware to fall back on: write
-   * INVALIDATE(location) and RESULT(INCOMPLETE), install nothing */
+  /* an install with no copy of the confirmed firmware to fall back on, while
+   * the confirmed firmware is in the app slot: write INVALIDATE(location) and
+   * RESULT(INCOMPLETE), install nothing. (With the app slot not holding the
+   * confirmed firmware there is nothing to lose, and the install goes ahead.) */
   FWU_BOOT_REFUSE_INSTALL,
   /* write ATTEMPT(count), then start the trial image */
   FWU_BOOT_START_TRIAL,
   /* write TRIAL_FAILED; the next decision restores the confirmed firmware */
   FWU_BOOT_FAIL_TRIAL,
   /* copy holding area `location` (the confirmed copy) to the app slot. A copy
-   * that fails its check is INVALIDATEd; a failure writing the app slot
-   * invalidates nothing. */
+   * that fails its check is INVALIDATEd, and not tried again at this reset; a
+   * failure writing the app slot invalidates nothing. */
   FWU_BOOT_RESTORE,
   /* write ADOPT for the app slot's image, then start it. count 1: a new image
-   * programmed from outside, which starts with a clean count of failed
-   * starts */
+   * programmed from outside, which starts with a clean count of failed starts
+   * once its ADOPT is written. count 0: an image the records no longer
+   * confirm (its record became unreadable) that they do not reject either,
+   * taken back as the confirmed firmware. */
   FWU_BOOT_ADOPT_AND_START,
   /* start the image in the app slot: the confirmed firmware or, with
    * recordsBlocked, the best one left, without writing anything */
@@ -112,7 +134,12 @@ typedef enum
 typedef struct
 {
   /* in */
-  bool stBootloaderRequested;  /* 0x09 or the button hold */
+  bool stBootloaderRequested; /* 0x09 or the button hold */
+  bool debuggerAttached;
+  /* a copy started the boot stage's watchdog at the reset before, and that
+   * reset was only to leave without it (shimmer_fwu_handoff.h,
+   * FWU_REQUEST_NO_COPY): copy nothing at this reset */
+  bool noCopy;
   bool (*externalPower)(void); /* read at each step */
   /* the image in the app slot: header, stack pointer, reset vector and CRC */
   bool (*appImage)(uint32_t *crc, uint32_t *length);
@@ -128,6 +155,7 @@ typedef struct
   bool compactRequestServed; /* clear the request: compacted, or nothing to compact */
   bool pendingRecordServed; /* clear it: written, or no longer applies */
   bool zeroFailedStarts;    /* the image starts with a clean count */
+  bool copied; /* a copy into the app slot ran at this reset (it may have failed) */
 } fwu_boot_run_t;
 
 /* The boot stage's loop at a reset: compacts when asked or nearly full, writes

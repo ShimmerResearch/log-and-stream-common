@@ -29,7 +29,13 @@ static inline uint32_t ShimFwu_loadFlashWord(uint32_t addr)
 {
   uint32_t w;
 
+#if defined(SHIMMER_HOST_TEST)
+  /* the host tests use the fault checks below, never a load of flash */
+  (void) addr;
+  w = 0U;
+#else
   __asm volatile("ldr %0, [%1]" : "=r"(w) : "r"(addr) : "memory");
+#endif
   return w;
 }
 
@@ -61,7 +67,7 @@ static inline int ShimFwu_isFlashReadBusError(uint32_t cfsr, uint32_t bfar)
  * case the load was in an IT block after all */
 static inline void ShimFwu_stepOverLoad(uint32_t *frame)
 {
-  uint16_t op = *(const volatile uint16_t *) frame[6];
+  uint16_t op = *(const volatile uint16_t *) (uintptr_t) frame[6];
   uint32_t xpsr = frame[7];
   uint32_t it = ((xpsr >> 25) & 0x3U) | ((xpsr >> 8) & 0xFCU);
 

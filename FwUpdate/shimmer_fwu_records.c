@@ -111,6 +111,59 @@ void ShimFwu_stateInit(fwu_state_t *state)
   state->lastResult = FWU_RESULT_NONE;
 }
 
+/* The image crc/length becomes the confirmed firmware: the area that holds a
+ * checked copy of it (where it came from) becomes its copy, and the copy of
+ * the firmware before it is free for the next download */
+static void confirmImage(fwu_state_t *state, uint32_t crc, uint32_t length, uint8_t source)
+{
+  fwu_area_state_t *area;
+
+  state->confirmedValid = true;
+  state->confirmedCrc = crc;
+  state->confirmedLength = length;
+  for (uint8_t i = 0U; i < 2U; i++)
+  {
+    if (state->area[i].status == FWU_AREA_COPY)
+    {
+      state->area[i].status = FWU_AREA_EMPTY;
+    }
+  }
+  area = areaFor(state, source);
+  if (area == NULL)
+  {
+    /* the TRIAL that named the source is not readable: the area that held the
+     * image ready to install, or on trial, with this CRC */
+    for (uint8_t i = 0U; i < 2U && area == NULL; i++)
+    {
+      if ((state->area[i].status == FWU_AREA_READY || state->area[i].status == FWU_AREA_TRIAL_SOURCE)
+          && state->area[i].crc == crc && state->area[i].length == length)
+      {
+        area = &state->area[i];
+      }
+    }
+  }
+  if (area != NULL)
+  {
+    area->status = FWU_AREA_COPY;
+    area->crc = crc;
+    area->length = length;
+  }
+  if (state->installPending)
+  {
+    const fwu_area_state_t *inst = areaFor(state, state->installArea);
+    if (inst == NULL || inst->status != FWU_AREA_READY)
+    {
+      state->installPending = false;
+    }
+  }
+  state->trialActive = false;
+  if (state->failedTrialValid && state->failedTrialCrc == crc)
+  {
+    state->failedTrialValid = false;
+  }
+  state->lastResult = FWU_RESULT_SUCCESS;
+}
+
 void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
 {
   fwu_area_state_t *area = areaFor(state, rec->location);
@@ -120,6 +173,14 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
     case FWU_REC_DL_START:
       if (area != NULL)
       {
+        /* The firmware starts no download while the running image is on
+         * trial, so a trial still on record here was confirmed, and its
+         * CONFIRM is no longer readable */
+        if (state->trialActive)
+        {
+          confirmImage(state, state->trialCrc, state->trialLength, state->trialSource);
+          state->failedTrialValid = false;
+        }
         area->status = FWU_AREA_DOWNLOADING;
         area->crc = rec->imageCrc32;
         area->length = rec->imageLength;
@@ -171,28 +232,16 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
     case FWU_REC_CONFIRM:
       if (state->trialActive && rec->imageCrc32 == state->trialCrc)
       {
-        state->confirmedValid = true;
-        state->confirmedCrc = state->trialCrc;
-        state->confirmedLength = state->trialLength;
         /* the area the new firmware came from now holds its copy; the one
          * that held the previous firmware is free for the next download */
-        for (uint8_t i = 0U; i < 2U; i++)
-        {
-          if (state->area[i].status == FWU_AREA_COPY)
-          {
-            state->area[i].status = FWU_AREA_EMPTY;
-          }
-        }
-        area = areaFor(state, state->trialSource);
-        if (area != NULL)
-        {
-          area->status = FWU_AREA_COPY;
-          area->crc = state->trialCrc;
-          area->length = state->trialLength;
-        }
-        state->trialActive = false;
+        confirmImage(state, state->trialCrc, state->trialLength, state->trialSource);
         state->failedTrialValid = false;
-        state->lastResult = FWU_RESULT_SUCCESS;
+      }
+      else if (!state->trialActive && rec->imageLength != 0U)
+      {
+        /* the TRIAL before it is not readable (or a compaction never saw
+         * it): the record itself names the image, its CRC and length */
+        confirmImage(state, rec->imageCrc32, rec->imageLength, FWU_LOC_NONE);
       }
       break;
 
@@ -208,6 +257,31 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
         state->failedTrialCrc = state->trialCrc;
         state->trialActive = false;
         state->lastResult = FWU_RESULT_FAILED;
+      }
+      else if (rec->imageCrc32 != 0U)
+      {
+        /* the TRIAL before it is not readable: the record itself names the
+         * image that failed. Its download is no longer to be installed, or it
+         * would be tried again. */
+        for (uint8_t i = 0U; i < 2U; i++)
+        {
+          if ((state->area[i].status == FWU_AREA_READY || state->area[i].status == FWU_AREA_TRIAL_SOURCE)
+              && state->area[i].crc == rec->imageCrc32)
+          {
+            state->area[i].status = FWU_AREA_EMPTY;
+            if (state->installPending
+                && areaFor(state, state->installArea) == &state->area[i])
+            {
+              state->installPending = false;
+            }
+          }
+        }
+        if (!(state->confirmedValid && state->confirmedCrc == rec->imageCrc32))
+        {
+          state->failedTrialValid = true;
+          state->failedTrialCrc = rec->imageCrc32;
+          state->lastResult = FWU_RESULT_FAILED;
+        }
       }
       break;
 
@@ -458,7 +532,7 @@ compactInto(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_state_t *s
   store->sequence++;
   store->nextSlot = slot;
 
-  if (oldPage != 0U)
+  if (oldPage != 0U && oldPage != target)
   {
     (void) ops->erasePage(oldPage); /* a failure here leaves a lower page, which loses */
   }
@@ -473,8 +547,40 @@ bool ShimFwu_compact(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_s
     return compactInto(ops, store, state, FWU_STATUS_PAGE1_ADDR)
         || compactInto(ops, store, state, FWU_STATUS_PAGE2_ADDR);
   }
-  return compactInto(ops, store, state,
-      (store->page == FWU_STATUS_PAGE1_ADDR) ? FWU_STATUS_PAGE2_ADDR : FWU_STATUS_PAGE1_ADDR);
+  uint32_t other = (store->page == FWU_STATUS_PAGE1_ADDR) ? FWU_STATUS_PAGE2_ADDR :
+                                                            FWU_STATUS_PAGE1_ADDR;
+
+  if (compactInto(ops, store, state, other))
+  {
+    return true;
+  }
+  /* The header may have landed though its write reported a failure: then the
+   * other page is current already, and a compaction in place would give the
+   * old page the same sequence number (a tie, which page 1 wins whichever
+   * page the records then go to) */
+  fwu_store_t now;
+  fwu_state_t replay;
+  ShimFwu_scan(ops, &now, &replay);
+  if (now.page == other)
+  {
+    uint32_t oldPage = store->page;
+
+    *store = now;
+    (void) ops->erasePage(oldPage);
+    return true;
+  }
+  /* The other page will not take the records (a page that will not erase or
+   * program): compact into the current page itself, or the records would
+   * fill and stop every update for good. That has no commit: a power cut
+   * between the erase and the header loses the records, and the boot stage
+   * then adopts what is in the app slot, as after erasing the status pages.
+   * Harmless while the confirmed firmware runs; not during a trial, whose
+   * image would be adopted untried. */
+  if (state->trialActive)
+  {
+    return false;
+  }
+  return compactInto(ops, store, state, store->page);
 }
 
 fwu_loc_t ShimFwu_confirmedCopy(const fwu_state_t *state)

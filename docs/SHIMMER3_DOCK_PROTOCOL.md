@@ -336,9 +336,13 @@ Docking has side effects beyond the protocol:
   - At the start, `ShimSens_startSensing()` calls `DockUart_deinit()` while
     docked. On Shimmer3R it also calls `USB_deinit()` while USB-C is plugged
     in. The MCU then has the SD card to itself.
-  - At the stop, `ShimSens_stopSensing()` brings them back: `DockUart_init()`,
-    and `USB_init()`, with or without an SD card. A unit that streams and
-    logs at once stops sensing only when both have stopped.
+  - At the stop, `ShimSens_stopSensing()` brings back the link that owns the
+    SD card, and only that one (DEV-1650, `LogAndStream_restoreOwnerComms()`):
+    `DockUart_init()` when the dock owns it, or on Shimmer3R `USB_init()`,
+    with or without an SD card, when USB-C does. A stream that a dock change
+    stops brings the owner's link back too (`LogAndStream_setupDock()`). A unit
+    that streams and logs at once stops sensing only when both have
+    stopped.
   - A dock or USB-C connection made during a Bluetooth stream is not brought
     up until the stream ends (`LogAndStream_allowDockComms`).
   - On either platform, requests over the dock UART go unanswered for the

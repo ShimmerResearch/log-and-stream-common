@@ -27,18 +27,29 @@
 
 /* ---- simulated flash ----------------------------------------------------- */
 
-#define FLASH_BASE_ADDR 0x08000000UL
-#define FLASH_BYTES     0x00400000UL
+#define FLASH_BASE_ADDR           0x08000000UL
+#define FWU_INFOMEM_ADDR_FOR_TEST (FWU_STATUS_PAGE2_ADDR + FWU_FLASH_PAGE_SIZE)
+#define FLASH_BYTES               0x00400000UL
 
 static uint8_t *mem;
 static uint8_t *written; /* per 16-byte write unit */
 static uint32_t writes;
 static uint32_t failFrom; /* writes and erases from here ... */
 static uint32_t failTo;   /* ... to here fail (a fault in that flash) */
+static int failCount = -1; /* how many of them fail before the fault passes; -1 = all */
+static bool lieOnStatusWrite; /* the next status-page write lands, but reports failure */
 
 static bool failing(uint32_t addr)
 {
-  return addr >= failFrom && addr < failTo;
+  if (addr < failFrom || addr >= failTo || failCount == 0)
+  {
+    return false;
+  }
+  if (failCount > 0)
+  {
+    failCount--;
+  }
+  return true;
 }
 
 static bool inFlash(uint32_t addr, uint32_t len)
@@ -67,6 +78,11 @@ static bool simWrite16(uint32_t addr, const void *src)
   written[off / 16U] = 1U;
   memcpy(&mem[off], src, 16U);
   writes++;
+  if (lieOnStatusWrite && addr >= FWU_STATUS_PAGE1_ADDR && addr < FWU_INFOMEM_ADDR_FOR_TEST)
+  {
+    lieOnStatusWrite = false;
+    return false;
+  }
   return true;
 }
 
@@ -121,7 +137,8 @@ static void platReset(void)
 
 static int compactionsAsked;
 static uint32_t keptRecord;
-static int restartsForRecords;
+static bool hostCard;           /* a host is using the card */
+static bool compactionFailedAt; /* the boot stage could not compact at this start */
 
 static void platRecordWriteFailed(void)
 {
@@ -133,9 +150,14 @@ static void platKeepRecord(uint32_t pending)
   keptRecord = pending;
 }
 
-static void platRestartForRecords(void)
+static bool platHostUsingCard(void)
 {
-  restartsForRecords++;
+  return hostCard;
+}
+
+static bool platCompactionFailed(void)
+{
+  return compactionFailedAt;
 }
 
 static const fwu_session_platform_t platform = {
@@ -147,7 +169,8 @@ static const fwu_session_platform_t platform = {
   platReset,
   platRecordWriteFailed,
   platKeepRecord,
-  platRestartForRecords,
+  platHostUsingCard,
+  platCompactionFailed,
 };
 
 /* ---- images ----------------------------------------------------------------- */
@@ -199,6 +222,22 @@ static void putImage(uint32_t addr, const uint8_t *img)
 static uint32_t crcOld;
 static uint32_t crcNew;
 
+/* Time passes with nothing else happening: long enough for a battery reading
+ * to be trusted after external power went (FWU_BATTERY_SETTLE_S), and for the
+ * firmware's restarts to see a quiet unit */
+static void ticks(uint32_t n)
+{
+  for (uint32_t i = 0U; i < n; i++)
+  {
+    ShimFwu_sessionTick1s();
+  }
+}
+
+static void settle(void)
+{
+  ticks(FWU_BATTERY_SETTLE_S);
+}
+
 /* A unit with the old firmware, adopted by the boot stage, and a boot stage
  * version marker */
 static void freshUnit(void)
@@ -207,6 +246,10 @@ static void freshUnit(void)
   fwu_state_t st;
   uint32_t marker[2] = { FWU_BOOT_VERSION_MAGIC, 7U };
 
+  /* no fault left over from the last test, before anything is written */
+  failFrom = failTo = 0U;
+  failCount = -1;
+  lieOnStatusWrite = false;
   memset(mem, 0xFF, FLASH_BYTES);
   memset(written, 0, FLASH_BYTES / 16U);
   simWrite16(FWU_BOOT_VERSION_ADDR, (uint8_t[16]){ 0 }); /* placeholder, rewritten below */
@@ -222,11 +265,12 @@ static void freshUnit(void)
   batteryMv = 4000U;
   runsQueued = 0;
   resets = 0;
-  failFrom = failTo = 0U;
   compactionsAsked = 0;
   keptRecord = 0U;
-  restartsForRecords = 0;
+  hostCard = false;
+  compactionFailedAt = false;
   ShimFwu_sessionInit(&platform);
+  settle();
 }
 
 static void
@@ -347,7 +391,7 @@ static void test_good_update(void)
 
   testCase("test_good_update");
   freshUnit();
-  ShimFwu_sessionStatus(st);
+  ShimFwu_sessionStatus(FWU_LINK_USB, st);
   expectU("running state confirmed", st[7], 0U);
   expectU("running version patch 40", st[11], 40U);
 
@@ -366,7 +410,7 @@ static void test_good_update(void)
   readState(&rec);
   expectU("backup done", rec.area[0].status, FWU_AREA_COPY);
   expectTrue("install pending in area 2", rec.installPending && rec.installArea == FWU_LOC_AREA2);
-  ShimFwu_sessionStatus(st);
+  ShimFwu_sessionStatus(FWU_LINK_USB, st);
   expectU("status: verified", st[0], FWU_SESSION_VERIFIED);
   expectU("no reset before the reply has gone", resets, 0);
   ShimFwu_sessionTick1s();
@@ -376,11 +420,11 @@ static void test_good_update(void)
   /* the boot stage installs and starts the trial; the firmware gets healthy */
   bootStageInstall();
   ShimFwu_sessionInit(&platform);
-  ShimFwu_sessionStatus(st);
+  ShimFwu_sessionStatus(FWU_LINK_USB, st);
   expectU("running on trial", st[7], 1U);
   expectU("running the new version", st[11], 41U);
   ShimFwu_sessionHealthy();
-  ShimFwu_sessionStatus(st);
+  ShimFwu_sessionStatus(FWU_LINK_USB, st);
   expectU("confirmed", st[7], 0U);
   expectU("last update succeeded", st[6], FWU_RESULT_SUCCESS);
 
@@ -426,7 +470,7 @@ static void test_resume_and_repeats(void)
   expectU("block 0 from another image: mismatch",
       sendBlock(FWU_LINK_USB, imgOld, 0U, 112U), FWU_MISMATCH);
   expectU("a gap: bad offset", sendBlock(FWU_LINK_USB, imgNew, 448U, 112U), FWU_BAD_OFFSET);
-  ShimFwu_sessionStatus(st);
+  ShimFwu_sessionStatus(FWU_LINK_USB, st);
   uint32_t next;
   memcpy(&next, &st[2], 4U);
   expectU("status gives the offset to resume from", next, 224U);
@@ -616,7 +660,7 @@ static fwu_result_code_t backupThenStart(void)
 static uint8_t statusByte(uint32_t i)
 {
   uint8_t st[FWU_STATUS_REPLY_LEN];
-  ShimFwu_sessionStatus(st);
+  ShimFwu_sessionStatus(FWU_LINK_USB, st);
   return st[i];
 }
 
@@ -638,15 +682,73 @@ static void test_backup_failures(void)
   expectU("the copy is in area 2", rec.area[1].status, FWU_AREA_COPY);
   expectU("the download goes to area 1", rec.area[0].status, FWU_AREA_DOWNLOADING);
 
-  /* both areas fail: Start says so instead of answering busy for ever */
+  /* both areas keep failing: each is tried twice, then Start says it is a
+   * lasting fault (18) instead of answering busy for ever */
   freshUnit();
   failFrom = FWU_AREA1_ADDR;
   failTo = FWU_STATUS_PAGE1_ADDR;
-  expectU("first backup", startNew(FWU_LINK_USB), FWU_BUSY);
+  int backups = 0;
+  fwu_result_code_t r = FWU_BUSY;
+  for (int i = 0; i < 10 && (r = startNew(FWU_LINK_USB)) == FWU_BUSY; i++)
+  {
+    backups++;
+    ShimFwu_sessionRun();
+    expectTrue("each failure answers 11, then 18",
+        statusByte(1) == FWU_FLASH_ERROR || statusByte(1) == FWU_FLASH_FAULT);
+  }
+  expectU("both areas failed twice: 18", r, FWU_FLASH_FAULT);
+  expectU("after two tries of each", backups, 4);
+
+  /* a passing fault in each area: the next Start makes the backup (round 2,
+   * item 7: the areas that failed once are tried again, not shut out until a
+   * restart) */
+  freshUnit();
+  failFrom = FWU_AREA1_ADDR;
+  failTo = FWU_AREA2_ADDR;
+  expectU("backup in area 1", startNew(FWU_LINK_USB), FWU_BUSY);
   ShimFwu_sessionRun();
-  expectU("second backup", startNew(FWU_LINK_USB), FWU_BUSY);
+  failFrom = FWU_AREA2_ADDR;
+  failTo = FWU_STATUS_PAGE1_ADDR;
+  expectU("backup in area 2", startNew(FWU_LINK_USB), FWU_BUSY);
   ShimFwu_sessionRun();
-  expectU("both areas failed: 11", startNew(FWU_LINK_USB), FWU_FLASH_ERROR);
+  failFrom = failTo = 0U;
+  expectU("both failed once: tried again", backupThenStart(), FWU_OK);
+}
+
+/* Round 2, item 7: one holding area keeps failing. The backup goes to the good
+ * area, so the download has to use the bad one: its first failure gives the
+ * download up with 11 (Start again), its second is lasting (18), and Start
+ * then says so at once. A download that works clears the count. */
+static void test_bad_download_area(void)
+{
+  fwu_state_t rec;
+
+  testCase("test_bad_download_area");
+  freshUnit();
+  failFrom = FWU_AREA1_ADDR;
+  failTo = FWU_AREA2_ADDR;
+  expectU("backup in area 1 fails", startNew(FWU_LINK_USB), FWU_BUSY);
+  ShimFwu_sessionRun();
+  expectU("then made in area 2", backupThenStart(), FWU_OK);
+  expectU("Data into area 1: given up, Start again",
+      sendBlock(FWU_LINK_USB, imgNew, 0U, 112U), FWU_FLASH_FAULT);
+  readState(&rec);
+  expectU("the download is given up", rec.area[0].status, FWU_AREA_EMPTY);
+  expectU("and reported", rec.lastResult, FWU_RESULT_INCOMPLETE);
+  expectU("the session ended", statusByte(0), FWU_SESSION_IDLE);
+  expectU("Start: a lasting fault", startNew(FWU_LINK_USB), FWU_FLASH_FAULT);
+
+  /* a single passing failure in the download area: 11, and the next try
+   * works */
+  freshUnit();
+  expectU("download open", backupThenStart(), FWU_OK);
+  failFrom = FWU_AREA2_ADDR;
+  failTo = FWU_STATUS_PAGE1_ADDR;
+  expectU("a failed write: 11", sendBlock(FWU_LINK_USB, imgNew, 0U, 112U), FWU_FLASH_ERROR);
+  expectU("a block after it: no session",
+      sendBlock(FWU_LINK_USB, imgNew, 112U, 112U), FWU_NO_SESSION);
+  failFrom = failTo = 0U;
+  expectU("Start again, and the whole update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
 }
 
 static void test_backup_sensing_and_timeout(void)
@@ -709,13 +811,19 @@ static void test_records_cannot_write(void)
   }
   failFrom = FWU_STATUS_PAGE1_ADDR;
   failTo = FWU_STATUS_PAGE2_ADDR + FWU_FLASH_PAGE_SIZE;
-  expectU("INSTALL will not write: 11", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_FLASH_ERROR);
+  expectU("INSTALL will not write: 14", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_RECORDS_FULL);
   expectTrue("the boot stage is asked to compact", compactionsAsked > 0);
   expectX("the RESULT goes to the boot stage", keptRecord,
       FWU_PENDING_RESULT | FWU_RESULT_INCOMPLETE);
-  expectU("Start refused until then", startNew(FWU_LINK_USB), FWU_FLASH_ERROR);
+  expectU("Start refused until then", startNew(FWU_LINK_USB), FWU_RECORDS_FULL);
   ShimFwu_sessionTick1s();
-  expectTrue("restarted for the compaction", restartsForRecords > 0);
+  expectU("not before the reply has gone", resets, 0);
+  hostCard = true;
+  ticks(FWU_RESTART_QUIET_S);
+  expectU("not while a host uses the card", resets, 0);
+  hostCard = false;
+  ShimFwu_sessionTick1s();
+  expectTrue("restarted for the compaction", resets > 0);
   failFrom = failTo = 0U;
   readState(&rec);
   expectFalse("nothing to install", rec.installPending);
@@ -728,8 +836,21 @@ static void test_records_cannot_write(void)
     ShimFwu_append(&flashOps, &store, FWU_REC_RESULT, FWU_LOC_NONE, 0U, 0U, 0U);
   }
   expectU("records nearly full: 14", startNew(FWU_LINK_USB), FWU_RECORDS_FULL);
-  ShimFwu_sessionTick1s();
-  expectTrue("restarted for the compaction", restartsForRecords > 0);
+  ticks(FWU_RESTART_QUIET_S);
+  expectTrue("restarted for the compaction", resets > 0);
+
+  /* the boot stage could not compact at this start: no restart (it would not
+   * help), and Start says it is a lasting fault */
+  freshUnit();
+  compactionFailedAt = true;
+  ShimFwu_scan(&flashOps, &store, &rec);
+  while (store.nextSlot <= FWU_SLOTS_PER_PAGE - 8U)
+  {
+    ShimFwu_append(&flashOps, &store, FWU_REC_RESULT, FWU_LOC_NONE, 0U, 0U, 0U);
+  }
+  expectU("records full, compaction failed: 18", startNew(FWU_LINK_USB), FWU_FLASH_FAULT);
+  ticks(3U * FWU_RESTART_QUIET_S);
+  expectU("and no restart", resets, 0);
 
   /* the CONFIRM will not write: handed to the boot stage */
   freshUnit();
@@ -755,7 +876,7 @@ static void test_running_not_on_record(void)
   ShimFwu_scan(&flashOps, &store, &st);
   ShimFwu_append(&flashOps, &store, FWU_REC_ADOPT, FWU_LOC_APP, 0U, 0x12345678UL, IMG_LEN);
   ShimFwu_sessionInit(&platform);
-  expectU("Start: 11", startNew(FWU_LINK_USB), FWU_FLASH_ERROR);
+  expectU("Start: 14", startNew(FWU_LINK_USB), FWU_RECORDS_FULL);
   expectTrue("and the boot stage is asked to compact", compactionsAsked > 0);
 }
 
@@ -802,6 +923,7 @@ static void test_session_keepalive_and_reset_power(void)
    * waits for charge */
   freshUnit();
   externalPower = true;
+  ticks(FWU_RESTART_POWER_STABLE_S);
   batteryMv = 3500U;
   expectU("update on USB power", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
   externalPower = false;
@@ -811,9 +933,337 @@ static void test_session_keepalive_and_reset_power(void)
   }
   expectU("no reset on a low battery", resets, 0);
   batteryMv = 4000U;
-  ShimFwu_sessionTick1s();
-  ShimFwu_sessionTick1s();
-  expectU("reset once charged", resets, 1);
+  ticks(FWU_BATTERY_SETTLE_S - 11U);
+  expectU("nor on one just off charge", resets, 0);
+  ticks(FWU_RESET_DELAY_S + 2U);
+  expectTrue("reset once it reads true and above the limit", resets > 0);
+
+  /* a reset held for the battery, then a cable: not at once, while a host
+   * finds the unit and opens its drive (round 2, item 28) */
+  freshUnit();
+  externalPower = true;
+  ticks(FWU_RESTART_POWER_STABLE_S);
+  batteryMv = 3500U;
+  expectU("update on USB power", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  externalPower = false;
+  ticks(5U);
+  expectU("held for the battery", resets, 0);
+  externalPower = true;
+  ticks(FWU_RESTART_POWER_STABLE_S - 1U);
+  expectU("no reset while power settles", resets, 0);
+  ticks(FWU_RESET_DELAY_S + 2U);
+  expectTrue("reset once settled", resets > 0);
+
+  /* only the session's own link keeps it alive (round 2, item 21) */
+  freshUnit();
+  expectU("download open", backupThenStart(), FWU_OK);
+  for (uint32_t i = 0U; i < FWU_SESSION_TIMEOUT_S; i++)
+  {
+    uint8_t st[FWU_STATUS_REPLY_LEN];
+    ShimFwu_sessionTick1s();
+    ShimFwu_sessionStatus(FWU_LINK_BLUETOOTH, st);
+  }
+  expectU("another link's polls do not keep it", statusByte(0), FWU_SESSION_IDLE);
+}
+
+/* Round 2, item 26: the INSTALL write lands but the flash reports a failure.
+ * The records are what the boot stage goes by, so End reads them back: the
+ * install stands, and the host is told so, not 11 for an image that installs
+ * anyway. */
+static void test_install_lands_but_reports_failure(void)
+{
+  fwu_state_t rec;
+
+  testCase("test_install_lands_but_reports_failure");
+  freshUnit();
+  expectU("download open", backupThenStart(), FWU_OK);
+  for (uint32_t off = 0U; off < IMG_LEN; off += 112U)
+  {
+    uint32_t n = (IMG_LEN - off < 112U) ? IMG_LEN - off : 112U;
+    sendBlock(FWU_LINK_USB, imgNew, off, n);
+  }
+  lieOnStatusWrite = true;
+  expectU("End: the install stands", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_OK);
+  expectU("install recorded", statusByte(0), FWU_SESSION_VERIFIED);
+  readState(&rec);
+  expectTrue("the records say install", rec.installPending);
+  expectU("status byte 6: install pending (round 2, item 24)", statusByte(6),
+      FWU_STATUS_INSTALL_PENDING);
+}
+
+/* Round 2, items 9 and 19: when the firmware's other planned resets (the
+ * Bluetooth reboots) must wait, and that the wait ends after an Abort, a
+ * timeout, and a trial's healthy point */
+static void test_reset_must_wait(void)
+{
+  testCase("test_reset_must_wait");
+  freshUnit();
+  expectFalse("nothing open: no wait", ShimFwu_resetMustWait());
+  expectU("download open", backupThenStart(), FWU_OK);
+  expectTrue("a session open: wait", ShimFwu_resetMustWait());
+  ShimFwu_sessionAbort(FWU_LINK_USB);
+  expectFalse("after Abort: no wait", ShimFwu_resetMustWait());
+
+  expectU("download open again", backupThenStart(), FWU_OK);
+  ticks(FWU_SESSION_TIMEOUT_S);
+  expectFalse("after the timeout: no wait", ShimFwu_resetMustWait());
+
+  /* the running image on trial: wait until it is healthy */
+  freshUnit();
+  expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  bootStageInstall();
+  ShimFwu_sessionInit(&platform);
+  expectTrue("a trial not yet healthy: wait", ShimFwu_resetMustWait());
+  ShimFwu_sessionHealthy();
+  expectFalse("healthy: no wait", ShimFwu_resetMustWait());
+}
+
+/* Round 2, item 20: a rollback to the same version reads as a rollback (byte 6
+ * = 2), whatever the version says */
+static void test_same_version_rollback_status(void)
+{
+  fwu_store_t store;
+  fwu_state_t st;
+
+  testCase("test_same_version_rollback_status");
+  freshUnit();
+  expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  bootStageInstall();
+  ShimFwu_scan(&flashOps, &store, &st);
+  ShimFwu_append(&flashOps, &store, FWU_REC_TRIAL_FAILED, FWU_LOC_APP, 0U, crcNew, 0U);
+  putImage(FWU_APP_ADDR, imgOld); /* restored */
+  ShimFwu_sessionInit(&platform);
+  expectU("last update: failed and rolled back", statusByte(6), FWU_RESULT_FAILED);
+  expectU("running: confirmed", statusByte(7), 0U);
+}
+
+/* Round 2, items 8 and 20: a host that does exactly what section 7.4 says,
+ * through each fault. It always ends with the install recorded or a clear
+ * final answer (18), never waiting for ever. On 14 it waits for the unit to
+ * restart by itself (the boot stage compacts the records), then starts
+ * again; on 11 it sends Start again. */
+static int hostRestarts;
+
+static void unitRestarts(void)
+{
+  fwu_store_t store;
+  fwu_state_t st;
+  int before = resets;
+
+  ticks(FWU_RESTART_QUIET_S + FWU_RESTART_POWER_STABLE_S);
+  expectTrue("14: the unit restarts by itself", resets > before);
+  hostRestarts++;
+  /* the boot stage at that restart: a compaction, or a note that it failed */
+  ShimFwu_scan(&flashOps, &store, &st);
+  compactionFailedAt = !ShimFwu_compact(&flashOps, &store, &st);
+  ShimFwu_sessionInit(&platform);
+  settle();
+}
+
+static int followHost(void)
+{
+  for (int attempt = 0; attempt < 12; attempt++)
+  {
+    fwu_result_code_t r = startNew(FWU_LINK_USB);
+    for (int i = 0; i < 400 && r == FWU_BUSY; i++)
+    {
+      ShimFwu_sessionRun();
+      r = startNew(FWU_LINK_USB);
+    }
+    for (uint32_t off = 0U; r == FWU_OK && off < IMG_LEN; off += 112U)
+    {
+      uint32_t n = (IMG_LEN - off < 112U) ? IMG_LEN - off : 112U;
+      r = sendBlock(FWU_LINK_USB, imgNew, off, n);
+    }
+    if (r == FWU_OK)
+    {
+      r = ShimFwu_sessionEnd(FWU_LINK_USB);
+      if (r == FWU_OK)
+      {
+        return 0;
+      }
+    }
+    if (r == FWU_FLASH_FAULT)
+    {
+      return FWU_FLASH_FAULT;
+    }
+    if (r == FWU_RECORDS_FULL)
+    {
+      unitRestarts();
+    }
+    else if (r != FWU_FLASH_ERROR)
+    {
+      return -(int) r; /* no branch in section 7.4 for it */
+    }
+  }
+  return -1;
+}
+
+static void test_host_follows_the_doc(void)
+{
+  fwu_store_t store;
+  fwu_state_t st;
+
+  testCase("test_host_follows_the_doc");
+
+  freshUnit();
+  expectU("no fault: installed", (uint32_t) followHost(), 0U);
+
+  /* a passing fault in the download area: 11, Start again, done */
+  freshUnit();
+  expectU("backup first", backupThenStart(), FWU_OK);
+  ShimFwu_sessionAbort(FWU_LINK_USB);
+  failFrom = FWU_AREA2_ADDR;
+  failTo = FWU_STATUS_PAGE1_ADDR;
+  failCount = 1;
+  expectU("a passing download fault: installed", (uint32_t) followHost(), 0U);
+
+  /* a lasting fault in the download area: a clear answer */
+  freshUnit();
+  expectU("backup first", backupThenStart(), FWU_OK);
+  ShimFwu_sessionAbort(FWU_LINK_USB);
+  failFrom = FWU_AREA2_ADDR;
+  failTo = FWU_STATUS_PAGE1_ADDR;
+  expectU("a lasting download fault: 18", (uint32_t) followHost(), FWU_FLASH_FAULT);
+
+  /* both areas will not take the backup: a clear answer */
+  freshUnit();
+  failFrom = FWU_AREA1_ADDR;
+  failTo = FWU_STATUS_PAGE1_ADDR;
+  expectU("no area takes the backup: 18", (uint32_t) followHost(), FWU_FLASH_FAULT);
+
+  /* the records nearly full: 14, the unit restarts, the boot stage compacts,
+   * Start again, done */
+  freshUnit();
+  ShimFwu_scan(&flashOps, &store, &st);
+  while (store.nextSlot <= FWU_SLOTS_PER_PAGE - 8U)
+  {
+    ShimFwu_append(&flashOps, &store, FWU_REC_RESULT, FWU_LOC_NONE, 0U, 0U, 0U);
+  }
+  ShimFwu_sessionInit(&platform);
+  settle();
+  hostRestarts = 0;
+  expectU("records full: installed after the restart", (uint32_t) followHost(), 0U);
+  expectU("one restart", (uint32_t) hostRestarts, 1U);
+
+  /* the records full and neither page will take a compaction: a clear answer
+   * after one restart */
+  freshUnit();
+  ShimFwu_scan(&flashOps, &store, &st);
+  while (store.nextSlot <= FWU_SLOTS_PER_PAGE - 8U)
+  {
+    ShimFwu_append(&flashOps, &store, FWU_REC_RESULT, FWU_LOC_NONE, 0U, 0U, 0U);
+  }
+  ShimFwu_sessionInit(&platform);
+  settle();
+  failFrom = FWU_STATUS_PAGE1_ADDR;
+  failTo = FWU_INFOMEM_ADDR_FOR_TEST;
+  expectU("records cannot be compacted: 18", (uint32_t) followHost(), FWU_FLASH_FAULT);
+}
+
+/* Round 2, item 34: session rules no earlier test pinned */
+static uint8_t imgWithVectors(uint8_t *img, uint32_t sp, uint32_t pc, uint32_t *crcOut)
+{
+  memcpy(img, imgNew, IMG_LEN);
+  uint32_t vec[2] = { sp, pc };
+  memcpy(img, vec, sizeof(vec));
+  uint32_t c = ShimFwu_imageCrc(img, IMG_LEN);
+  memcpy(&img[FWU_IMAGE_HEADER_OFFSET + 16U], &c, 4U);
+  *crcOut = c;
+  return 0U;
+}
+
+static void test_pins_session(void)
+{
+  fwu_state_t rec;
+  uint8_t a[FWU_START_ARGS_LEN];
+
+  testCase("test_pins_session");
+
+  /* a failed backup is invalidated, not left half made */
+  freshUnit();
+  failFrom = FWU_AREA1_ADDR;
+  failTo = FWU_AREA2_ADDR;
+  startNew(FWU_LINK_USB);
+  ShimFwu_sessionRun();
+  readState(&rec);
+  expectU("the failed backup's area is emptied", rec.area[0].status, FWU_AREA_EMPTY);
+
+  /* the backup: a page a run, then the check two pages a run, and what
+   * Status says after it */
+  freshUnit();
+  expectU("backup begins", startNew(FWU_LINK_USB), FWU_BUSY);
+  int runs = 0;
+  while (statusByte(0) == FWU_SESSION_BACKUP && runs < 100)
+  {
+    expectTrue("the backup keeps the session active", ShimFwu_sessionActive());
+    ShimFwu_sessionRun();
+    runs++;
+  }
+  uint32_t pages = (IMG_LEN + FWU_FLASH_PAGE_SIZE - 1U) / FWU_FLASH_PAGE_SIZE;
+  uint32_t checks = (IMG_LEN + 2U * FWU_FLASH_PAGE_SIZE - 1U) / (2U * FWU_FLASH_PAGE_SIZE);
+  expectU("a page a run, then two pages of the check a run", (uint32_t) runs, pages + checks);
+  expectU("after the backup: ok, not busy", statusByte(1), FWU_OK);
+
+  /* a backup that does not read back as the running image fails */
+  freshUnit();
+  startNew(FWU_LINK_USB);
+  for (uint32_t i = 0U; i < pages; i++)
+  {
+    ShimFwu_sessionRun(); /* the copy */
+  }
+  mem[FWU_AREA1_ADDR - FLASH_BASE_ADDR + 100U] ^= 0x01U;
+  for (uint32_t i = 0U; i < checks; i++)
+  {
+    ShimFwu_sessionRun(); /* the check */
+  }
+  expectU("a backup that differs fails", statusByte(1), FWU_FLASH_ERROR);
+  readState(&rec);
+  expectU("and is no copy", rec.area[0].status, FWU_AREA_EMPTY);
+
+  /* End checks the reset vector both ways, as the boot stage does */
+  uint8_t bad[IMG_LEN];
+  uint32_t c;
+  freshUnit();
+  imgWithVectors(bad, 0x20030000UL, FWU_APP_ADDR + IMG_LEN + 0x101UL, &c);
+  startArgs(a, IMG_LEN, 1U, 1U, 41U, c, 0U);
+  expectU("reset vector past the image: 13", sendClaimed(a, bad), FWU_BAD_IMAGE);
+  freshUnit();
+  imgWithVectors(bad, 0x20030000UL, FWU_APP_ADDR - 0x100UL + 1U, &c);
+  startArgs(a, IMG_LEN, 1U, 1U, 41U, c, 0U);
+  expectU("reset vector before the image: 13", sendClaimed(a, bad), FWU_BAD_IMAGE);
+
+  /* a session does not time out while sensing holds USB off */
+  freshUnit();
+  expectU("download open", backupThenStart(), FWU_OK);
+  sensing = true;
+  ticks(2U * FWU_SESSION_TIMEOUT_S);
+  sensing = false;
+  expectU("still open after sensing", statusByte(0), FWU_SESSION_RECEIVING);
+
+  /* a DL_START that will not write: no download is opened */
+  freshUnit();
+  expectU("backup", backupThenStart(), FWU_OK);
+  ShimFwu_sessionAbort(FWU_LINK_USB);
+  failFrom = FWU_STATUS_PAGE1_ADDR;
+  failTo = FWU_STATUS_PAGE2_ADDR + FWU_FLASH_PAGE_SIZE;
+  expectU("DL_START will not write: 14", startNew(FWU_LINK_USB), FWU_RECORDS_FULL);
+  expectU("no session", statusByte(0), FWU_SESSION_IDLE);
+
+  /* after End the session is active until the reset; End from another link
+   * is not this session's */
+  freshUnit();
+  expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  expectTrue("installed, reset coming: active", ShimFwu_sessionActive());
+  expectU("End from the other link: no session",
+      ShimFwu_sessionEnd(FWU_LINK_BLUETOOTH), FWU_NO_SESSION);
+
+  /* the floor: one below it is refused, whatever the flags */
+  freshUnit();
+  startArgs(a, IMG_LEN, FWU_MIN_IMAGE_VERSION_MAJOR, FWU_MIN_IMAGE_VERSION_MINOR,
+      (uint8_t) (FWU_MIN_IMAGE_VERSION_PATCH - 1U), crcNew, FWU_START_FLAG_ALLOW_OLDER);
+  expectU("below the floor: 15", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_REFUSED_BELOW_FLOOR);
+  expectU("the floor is v1.01.032", FWU_MIN_IMAGE_VERSION_PATCH, 32U);
 }
 
 int main(void)
@@ -833,6 +1283,12 @@ int main(void)
   test_links();
   test_refusals();
   test_bad_image();
+  test_bad_download_area();
+  test_install_lands_but_reports_failure();
+  test_reset_must_wait();
+  test_same_version_rollback_status();
+  test_host_follows_the_doc();
+  test_pins_session();
   test_backup_failures();
   test_backup_sensing_and_timeout();
   test_abort_and_after_end();

@@ -100,8 +100,11 @@ def _enter_dfu(usb_serial: str, timeout_s: float) -> None:
 
 def flash_dfu(cli: Path, image: Path, usb_serial: str, timeout_s: float = 30) -> str:
     _enter_dfu(usb_serial, timeout_s)
-    # -s with no address starts the application from the vector table the image set.
-    return _run(cli, ["-c", "port=USB1", "-w", str(image), "-v", "-s"])
+    # -s with the address of the unit's first vector table (the boot stage's,
+    # on a Shimmer3R that has one): -s with no address may start at the
+    # image's first address, which for an update image (0x08008000) would skip
+    # the boot stage (DEV-699)
+    return _run(cli, ["-c", "port=USB1", "-w", str(image), "-v", "-s", APP_START])
 
 
 def _recover_from_dfu_leave(cli: Path, usb_serial: str, stlink_serial: str | None,

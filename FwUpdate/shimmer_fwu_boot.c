@@ -9,23 +9,32 @@
  *      image flashed after End overrides, and with a clean count of failed
  *      starts: the starts so far were the previous firmware's.
  *   3. an install that is pending: copy it in, if there is a checked copy of
- *      the confirmed firmware to fall back on
+ *      the confirmed firmware to fall back on, or if the app slot does not
+ *      hold the confirmed firmware (then there is nothing to lose)
  *   4. a trial that is on: start it again, or fail it after
  *      FWU_TRIAL_MAX_STARTS starts
  *   5. the confirmed firmware, if it is in the app slot
  *   6. restore the confirmed firmware from its copy
- *   7. nothing valid: ST's bootloader with external power, else wait for it
+ *   7. a valid app image the records neither confirm nor reject (the record
+ *      that confirmed it became unreadable): take it back as confirmed
+ *   8. any valid app image, even one the records reject: it may still partly
+ *      work, and its starts count towards the start limit
+ *   9. nothing valid: ST's bootloader with external power, else wait for it
  *
  * When a record will not write even after a compaction (recordsBlocked), the
  * boot stage writes nothing more at this reset: it starts the confirmed
- * firmware, else restores it from its copy, else starts any valid image the
- * records do not reject, and goes to ST's bootloader or waits only when none
- * of that works. When writing the app slot fails (copyBlocked), it copies nothing
- * more at this reset, so a fault in the app slot costs a reset, not a loop.
+ * firmware, else a healthy trial whose CONFIRM is pending, else an image from
+ * outside whose ADOPT would not write, else restores the confirmed firmware
+ * from its copy, else starts any valid image the records do not reject, then
+ * any valid image at all, and goes to ST's bootloader or waits only when
+ * there is none. An install
+ * or a restore that cannot write the app slot is tried twice per reset; a
+ * failed install is then given up if there is a copy to restore.
  *
  * A confirmed image that has started FWU_BOOT_LOOP_LIMIT times in a row without
  * reaching the healthy point goes to ST's bootloader, but only with external
- * power: on battery it keeps starting, because it may still partly work.
+ * power and no debugger: on battery it keeps starting, because it may still
+ * partly work.
  */
 
 #include "shimmer_fwu_boot.h"
@@ -99,19 +108,39 @@ static bool appIsConfirmed(const fwu_state_t *state, const fwu_boot_inputs_t *in
   return in->appValid && state->confirmedValid && in->appCrc == state->confirmedCrc;
 }
 
-static fwu_boot_decision_t startOrLeave(const fwu_boot_inputs_t *in, fwu_boot_action_t start)
+static fwu_boot_decision_t
+startOrLeave(const fwu_boot_inputs_t *in, fwu_boot_action_t start, uint8_t count)
 {
-  if (in->failedStarts >= FWU_BOOT_LOOP_LIMIT && in->externalPower)
+  if (in->failedStarts >= FWU_BOOT_LOOP_LIMIT && in->externalPower && !in->debuggerAttached)
   {
     return make(FWU_BOOT_ENTER_ST_BOOTLOADER, FWU_LOC_NONE, 0U);
   }
-  return make(start, FWU_LOC_APP, 0U);
+  return make(start, FWU_LOC_APP, count);
 }
 
 static fwu_boot_decision_t nothingToStart(const fwu_boot_inputs_t *in)
 {
   return in->externalPower ? make(FWU_BOOT_ENTER_ST_BOOTLOADER, FWU_LOC_NONE, 0U) :
                              make(FWU_BOOT_WAIT_FOR_POWER, FWU_LOC_NONE, 0U);
+}
+
+/* Nothing the records allow can start: a valid image in the app slot starts
+ * all the same, even one they reject (a failed trial, with no copy left to
+ * restore), since it may still partly work; its starts count towards the start
+ * limit. Only with no valid image is it ST's bootloader or the wait. */
+static fwu_boot_decision_t lastResort(const fwu_boot_inputs_t *in)
+{
+  if (in->appValid)
+  {
+    return startOrLeave(in, FWU_BOOT_START, 0U);
+  }
+  return nothingToStart(in);
+}
+
+/* The app slot holds the image on trial */
+static bool appIsTrial(const fwu_state_t *state, const fwu_boot_inputs_t *in)
+{
+  return in->appValid && state->trialActive && in->appCrc == state->trialCrc;
 }
 
 fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inputs_t *in)
@@ -124,28 +153,37 @@ fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inpu
     return make(FWU_BOOT_ENTER_ST_BOOTLOADER, FWU_LOC_NONE, 0U);
   }
 
-  /* the records cannot be written at this reset: the confirmed firmware,
-   * started or restored (a copy writes no record), comes first. A new image
-   * copied in whose TRIAL would not write is restored over, not started
-   * untried. Only with neither is it any valid image the records do not
-   * reject: a trial image or a checked download was checked by End, and
-   * started here its start is not counted (SHIMMER3R_FIRMWARE_UPDATE.md
-   * section 5). */
+  /* the records cannot be written at this reset. In order: the confirmed
+   * firmware; a trial the firmware found healthy (its CONFIRM is pending); an
+   * image flashed from outside (its ADOPT would not write); the confirmed
+   * firmware restored (a copy writes no record). A new image copied in whose
+   * TRIAL would not write is restored over, not started untried. Only with
+   * none of those is it any valid image the records do not reject: a trial
+   * image or a checked download was checked by End. None of these starts
+   * writes a record (SHIMMER3R_FIRMWARE_UPDATE.md section 5). */
   if (in->recordsBlocked)
   {
     if (appIsConfirmed(state, in))
     {
-      return startOrLeave(in, FWU_BOOT_START);
+      return startOrLeave(in, FWU_BOOT_START, 0U);
     }
-    if (copy != FWU_LOC_NONE && !in->copyBlocked)
+    if (appIsTrial(state, in) && in->trialHealthy)
+    {
+      return startOrLeave(in, FWU_BOOT_START, 0U);
+    }
+    if (in->appValid && !ShimFwu_namedByRecords(state, in->appCrc))
+    {
+      return startOrLeave(in, FWU_BOOT_START, 0U);
+    }
+    if (copy != FWU_LOC_NONE && !in->restoreBlocked)
     {
       return make(FWU_BOOT_RESTORE, copy, 0U);
     }
     if (in->appValid && !rejected(state, in->appCrc))
     {
-      return startOrLeave(in, FWU_BOOT_START);
+      return startOrLeave(in, FWU_BOOT_START, 0U);
     }
-    return nothingToStart(in);
+    return lastResort(in);
   }
 
   /* 2 */
@@ -154,12 +192,14 @@ fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inpu
     return make(FWU_BOOT_ADOPT_AND_START, FWU_LOC_APP, 1U);
   }
 
-  /* 3: installing erases the app slot, so only with a copy to fall back on */
-  if (state->installPending && !in->copyBlocked)
+  /* 3: installing erases the app slot, so only with a copy to fall back on,
+   * or with nothing in the app slot worth keeping (a copy cut short, or a
+   * failed trial): then the download is the only image left to start */
+  if (state->installPending && !in->installBlocked)
   {
     fwu_loc_t install = (fwu_loc_t) state->installArea;
 
-    if (copy != FWU_LOC_NONE && copy != install)
+    if ((copy != FWU_LOC_NONE && copy != install) || !appIsConfirmed(state, in))
     {
       return make(FWU_BOOT_INSTALL, install, 0U);
     }
@@ -170,7 +210,7 @@ fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inpu
    * see its image as named by the records and restore the previous firmware. */
   if (state->trialActive && !in->trialBlocked)
   {
-    if (in->appValid && in->appCrc == state->trialCrc && state->attempts < FWU_TRIAL_MAX_STARTS)
+    if (appIsTrial(state, in) && state->attempts < FWU_TRIAL_MAX_STARTS)
     {
       return make(FWU_BOOT_START_TRIAL, FWU_LOC_APP, (uint8_t) (state->attempts + 1U));
     }
@@ -180,17 +220,27 @@ fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inpu
   /* 5 */
   if (appIsConfirmed(state, in))
   {
-    return startOrLeave(in, FWU_BOOT_START);
+    return startOrLeave(in, FWU_BOOT_START, 0U);
   }
 
   /* 6 */
-  if (copy != FWU_LOC_NONE && !in->copyBlocked)
+  if (copy != FWU_LOC_NONE && !in->restoreBlocked)
   {
     return make(FWU_BOOT_RESTORE, copy, 0U);
   }
 
-  /* 7 */
-  return nothingToStart(in);
+  /* 7. A valid image the records name but no longer confirm: the record that
+   * confirmed it (an ADOPT or CONFIRM) became unreadable, and its backup still
+   * names it. Taken back as confirmed, unless the records reject it (a failed
+   * trial, an unchecked download) or it is the trial image (whose start could
+   * not be recorded). */
+  if (in->appValid && !rejected(state, in->appCrc) && !appIsTrial(state, in))
+  {
+    return startOrLeave(in, FWU_BOOT_ADOPT_AND_START, 0U);
+  }
+
+  /* 8 */
+  return lastResort(in);
 }
 
 /* ---- the boot stage's loop ------------------------------------------------- */
@@ -247,6 +297,22 @@ static bool writePendingRecord(const fwu_flash_ops_t *ops,
   return true;
 }
 
+/* A pending CONFIRM for the image on trial, which is in the app slot */
+static bool pendingConfirmsTrial(const fwu_state_t *state, const fwu_boot_inputs_t *in, uint32_t pending)
+{
+  return (pending & FWU_PENDING_TAG_MASK) == FWU_PENDING_CONFIRM
+      && appIsTrial(state, in) && (state->trialCrc & 0xFFFFU) == (pending & 0xFFFFU);
+}
+
+/* One compaction, then the records read again: a compaction that failed part
+ * way may have moved nothing, or (in place) everything */
+static bool compactAndScan(const fwu_flash_ops_t *ops, fwu_store_t *store, fwu_state_t *state)
+{
+  bool ok = ShimFwu_compact(ops, store, state);
+  ShimFwu_scan(ops, store, state);
+  return ok;
+}
+
 fwu_boot_decision_t ShimFwu_bootRun(const fwu_flash_ops_t *ops,
     fwu_store_t *store,
     fwu_state_t *state,
@@ -254,17 +320,20 @@ fwu_boot_decision_t ShimFwu_bootRun(const fwu_flash_ops_t *ops,
 {
   bool trialBlocked = false;
   bool recordsBlocked = false;
-  bool copyBlocked = false;
+  bool installBlocked = run->noCopy;
+  bool restoreBlocked = run->noCopy;
   bool compacted = false;
   bool compactRequested = run->compactRequested;
   bool pendingLeft = run->pendingRecord != 0U;
   bool appKnown = false;
-  uint32_t copyTries = 0U;
+  uint32_t installTries = 0U;
+  uint32_t restoreTries = 0U;
   fwu_boot_inputs_t in;
 
   run->compactRequestServed = false;
   run->pendingRecordServed = false;
   run->zeroFailedStarts = false;
+  run->copied = false;
   memset(&in, 0, sizeof(in));
 
   for (uint32_t step = 0U; step < MAX_STEPS_PER_RESET; step++)
@@ -285,7 +354,7 @@ fwu_boot_decision_t ShimFwu_bootRun(const fwu_flash_ops_t *ops,
       else if (run->failedStarts < 2U)
       {
         compacted = true;
-        run->compactRequestServed = ShimFwu_compact(ops, store, state);
+        run->compactRequestServed = compactAndScan(ops, store, state);
       }
     }
     /* a nearly full page, with the same start-loop limit, once per reset */
@@ -293,7 +362,7 @@ fwu_boot_decision_t ShimFwu_bootRun(const fwu_flash_ops_t *ops,
         && run->failedStarts < 2U)
     {
       compacted = true;
-      (void) ShimFwu_compact(ops, store, state);
+      (void) compactAndScan(ops, store, state);
     }
 
     /* the app slot is read once, and again only after a copy has written it */
@@ -316,8 +385,7 @@ fwu_boot_decision_t ShimFwu_bootRun(const fwu_flash_ops_t *ops,
       if (!compacted)
       {
         compacted = true;
-        ShimFwu_scan(ops, store, state);
-        recordsBlocked = !ShimFwu_compact(ops, store, state);
+        recordsBlocked = !compactAndScan(ops, store, state);
       }
       else
       {
@@ -328,10 +396,13 @@ fwu_boot_decision_t ShimFwu_bootRun(const fwu_flash_ops_t *ops,
 
     in.stBootloaderRequested = run->stBootloaderRequested;
     in.externalPower = run->externalPower();
+    in.debuggerAttached = run->debuggerAttached;
     in.failedStarts = run->failedStarts;
     in.trialBlocked = trialBlocked;
+    in.trialHealthy = pendingConfirmsTrial(state, &in, run->pendingRecord);
     in.recordsBlocked = recordsBlocked;
-    in.copyBlocked = copyBlocked;
+    in.installBlocked = installBlocked;
+    in.restoreBlocked = restoreBlocked;
 
     fwu_boot_decision_t d = ShimFwu_decide(state, &in);
     bool recordFailed = false;
@@ -346,14 +417,19 @@ fwu_boot_decision_t ShimFwu_bootRun(const fwu_flash_ops_t *ops,
       {
         const fwu_area_state_t *src = areaState(state, d.location);
         fwu_loc_t copyLoc = ShimFwu_confirmedCopy(state);
-        const fwu_area_state_t *bak = areaState(state, copyLoc);
 
         /* the copy to fall back on must read back whole before the app
-         * slot is erased: a copy that does not is no copy */
-        if (!run->areaIntact(areaAddr(copyLoc), bak->length, bak->crc))
+         * slot is erased: a copy that does not is no copy. With no copy, the
+         * app slot holds nothing worth keeping (ShimFwu_decide, step 3). */
+        if (copyLoc != FWU_LOC_NONE && copyLoc != d.location)
         {
-          recordFailed = !record(ops, store, FWU_REC_INVALIDATE, copyLoc, 0U, 0U, 0U);
-          break;
+          const fwu_area_state_t *bak = areaState(state, copyLoc);
+
+          if (!run->areaIntact(areaAddr(copyLoc), bak->length, bak->crc))
+          {
+            recordFailed = !record(ops, store, FWU_REC_INVALIDATE, copyLoc, 0U, 0U, 0U);
+            break;
+          }
         }
         /* already copied (a reset came before TRIAL was written): just the
          * record */
@@ -363,6 +439,7 @@ fwu_boot_decision_t ShimFwu_bootRun(const fwu_flash_ops_t *ops,
               ops, store, FWU_REC_TRIAL, d.location, 0U, src->crc, src->length);
           break;
         }
+        run->copied = true;
         fwu_copy_result_t r = run->copyToApp(areaAddr(d.location), src->length, src->crc);
         appKnown = false;
         if (r == FWU_COPY_OK)
@@ -377,11 +454,20 @@ fwu_boot_decision_t ShimFwu_bootRun(const fwu_flash_ops_t *ops,
               || !record(ops, store, FWU_REC_RESULT, FWU_LOC_NONE,
                   FWU_RESULT_INCOMPLETE, 0U, 0U);
         }
-        else if (++copyTries >= FWU_COPY_TRIES_PER_RESET)
+        else if (++installTries >= FWU_COPY_TRIES_PER_RESET)
         {
-          /* the app slot will not take it: the download stays, and so does
-           * the copy; tried again at the next reset */
-          copyBlocked = true;
+          /* the app slot will not take the new image. With a copy to
+           * restore, the update is given up and the copy restored (the next
+           * step), so the unit runs again; the download would only fail the
+           * same way at every reset. With no copy, it stays for the next
+           * reset: it is the only image there is. */
+          installBlocked = true;
+          if (copyLoc != FWU_LOC_NONE && copyLoc != d.location)
+          {
+            recordFailed = !record(ops, store, FWU_REC_INVALIDATE, d.location, 0U, 0U, 0U)
+                || !record(ops, store, FWU_REC_RESULT, FWU_LOC_NONE,
+                    FWU_RESULT_INCOMPLETE, 0U, 0U);
+          }
         }
         break;
       }
@@ -399,17 +485,20 @@ fwu_boot_decision_t ShimFwu_bootRun(const fwu_flash_ops_t *ops,
 
       case FWU_BOOT_RESTORE:
       {
+        run->copied = true;
         fwu_copy_result_t r = run->copyToApp(
             areaAddr(d.location), state->confirmedLength, state->confirmedCrc);
         appKnown = false;
         if (r == FWU_COPY_SOURCE_BAD)
         {
-          /* the copy itself reads back wrong */
+          /* the copy itself reads back wrong: not tried again at this reset,
+           * even if its INVALIDATE will not write */
+          restoreBlocked = true;
           recordFailed = !record(ops, store, FWU_REC_INVALIDATE, d.location, 0U, 0U, 0U);
         }
-        else if (r == FWU_COPY_FAILED && ++copyTries >= FWU_COPY_TRIES_PER_RESET)
+        else if (r == FWU_COPY_FAILED && ++restoreTries >= FWU_COPY_TRIES_PER_RESET)
         {
-          copyBlocked = true;
+          restoreBlocked = true;
         }
         break;
       }
@@ -432,12 +521,17 @@ fwu_boot_decision_t ShimFwu_bootRun(const fwu_flash_ops_t *ops,
       case FWU_BOOT_ADOPT_AND_START:
         /* if the record will not write, compact and try again like any other
          * record; if it still will not write after a compaction, the image is
-         * started anyway, and adopted again at the next reset */
-        if (!record(ops, store, FWU_REC_ADOPT, FWU_LOC_APP, 0U, in.appCrc, in.appLength)
-            && !compacted)
+         * started anyway (the next reset finds the records blocked, and starts
+         * it again). Its count starts clean only once ADOPT is written: else
+         * the start limit could never be reached. */
+        if (!record(ops, store, FWU_REC_ADOPT, FWU_LOC_APP, 0U, in.appCrc, in.appLength))
         {
-          recordFailed = true;
-          break;
+          if (!compacted)
+          {
+            recordFailed = true;
+            break;
+          }
+          return startOrLeave(&in, FWU_BOOT_START, 0U);
         }
         run->zeroFailedStarts = (d.count != 0U);
         return d;
@@ -457,7 +551,7 @@ fwu_boot_decision_t ShimFwu_bootRun(const fwu_flash_ops_t *ops,
       {
         compacted = true;
         ShimFwu_scan(ops, store, state);
-        if (!ShimFwu_compact(ops, store, state))
+        if (!compactAndScan(ops, store, state))
         {
           recordsBlocked = true;
         }

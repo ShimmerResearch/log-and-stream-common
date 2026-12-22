@@ -5,7 +5,8 @@
  * other across a reset. They sit in the RTC backup registers 24-31
  * (TAMP_BKP24R to TAMP_BKP31R), which keep their contents across every reset
  * and for as long as the battery powers the backup domain. The firmware's own
- * backup registers are 0 and 19 (rtc.c).
+ * backup registers are 0, 18 (the Bluetooth reboot count, DEV-1824) and 19
+ * (rtc.c).
  *
  * - resetCause: RCC_CSR as the boot stage found it. The boot stage clears the
  *   flags, so the firmware reads the cause from here.
@@ -15,6 +16,11 @@
  *   FWU_REQUEST_PLAIN_RESET: a reset the firmware chose (a Bluetooth module
  *   restart, the reset after an update's End, the restart for a compaction).
  *   The boot stage does not count that start as a failed one.
+ *   FWU_REQUEST_NO_COPY: set by the boot stage itself. A copy into the app
+ *   slot starts the watchdog (a flash operation that never ends would
+ *   otherwise hang it); when the boot stage then has nothing to start, it
+ *   resets to leave the watchdog behind, and this tells the next start to copy
+ *   nothing and go straight to ST's bootloader or the wait.
  * - failedStarts: starts in a row of the confirmed firmware that did not
  *   reach the healthy point. The boot stage counts up; the firmware clears it
  *   once healthy.
@@ -55,6 +61,7 @@
 #define FWU_REQUEST_ST_BOOTLOADER 0xB0071D0FUL
 #define FWU_REQUEST_PLAIN_RESET   0x5E1F2E57UL
 #define FWU_REQUEST_COMPACT       0xC0A9AC75UL
+#define FWU_REQUEST_NO_COPY       0x0C0B1E55UL
 /* pendingRecord: a tag in the high 16 bits, a value in the low 16 */
 #define FWU_PENDING_TAG_MASK      0xFFFF0000UL
 #define FWU_PENDING_CONFIRM       0xC0F10000UL /* | (image CRC & 0xFFFF) */

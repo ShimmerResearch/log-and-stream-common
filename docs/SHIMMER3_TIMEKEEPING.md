@@ -133,10 +133,12 @@ means differs by generation:
 | Calendar after the clear | counter + zero offset, so near the Unix epoch | `MX_RTC_Init` restarts it at **2000-01-01 00:00:00** |
 
 Shimmer3R's other backup registers: DR0 holds `0x32F2` once `MX_RTC_Init` has
-set the RTC up, and DR24-DR31 are the firmware update's hand-off block, written
-by the boot stage and the firmware
-([SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) section 6). A
-backup-domain reset clears all of them.
+set the RTC up, DR18 counts the Bluetooth reboots in a row (DEV-1824), and
+DR24-DR31 are the firmware update's hand-off block, written by the boot stage
+and the firmware ([SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md)
+section 6). A backup-domain reset clears all of them; the firmware keeps DR18
+and DR24-DR31 across the ones it forces itself (the LSE recovery and an RTC
+clock change).
 
 Shimmer3R `v1.01.020` and earlier answered from a date threshold instead, and
 got it wrong — see §6.

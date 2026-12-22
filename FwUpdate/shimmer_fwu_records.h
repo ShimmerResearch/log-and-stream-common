@@ -169,8 +169,10 @@ bool ShimFwu_append(const fwu_flash_ops_t *ops,
     uint32_t imageLength);
 
 /* Boot stage only: writes state to the other page and makes it current (with
- * no current page, page 1, else page 2). Returns false if a write failed; the
- * old page then stays current. */
+ * no current page, page 1, else page 2). If the other page will not take it,
+ * and no trial is on, the current page is compacted in place (erased and
+ * rewritten, with no commit: a power cut in between loses the records).
+ * Returns false if that failed too. Scan again afterwards. */
 bool ShimFwu_compact(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_state_t *state);
 
 /* Applies one record to a state (what scan does for each slot). Exposed for

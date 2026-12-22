@@ -155,10 +155,18 @@ The rest of bank 2, below infomem, belongs to the firmware update (DEV-699,
 Nothing in the update touches infomem: the firmware's update writes are limited
 to the holding areas and the status pages, the boot stage never writes it, and
 neither release file covers it. A firmware update keeps the configuration and
-the calibration. A mass erase does not: it wipes infomem with the rest of the flash. A tool that
-uses one must read the configuration and calibration out first and write them
-back after, as Consensys's dock route does (it mass-erases, then writes them
-back over the dock once the unit has restarted).
+the calibration. A mass erase does not: it wipes infomem with the rest of the
+flash. A tool that uses one must read the configuration and calibration out
+first and write them back after. Consensys's dock route mass-erases and does
+not do this in full: it never puts the calibration back, and puts the
+configuration back only with its "Reload" option ticked, and not in every case
+([SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) section 7.4).
+
+A settings save cut by a power cut can leave a word that fails the flash's
+error check. The firmware reads infomem with the update's flagged reads, so
+such a word reads as blank and is reported, and the configuration falls back
+to its defaults (`Configuration/shimmer_config_load.c`, DEV-699), as for a
+blank page; the calibration read reports it too.
 
 ### 1.4 Bluetooth transfer
 

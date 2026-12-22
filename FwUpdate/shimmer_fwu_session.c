@@ -51,16 +51,24 @@ static struct
   uint32_t backupOffset;
   uint32_t crcOffset;
   uint32_t crcSoFar;
-  /* holding areas a backup failed in since this start (bit 0 area 1, bit 1
-   * area 2): the next backup uses the other one, and with both failed Start
-   * answers 11 */
-  uint8_t backupFailed;
-  /* a record would not write: until the next reset, Start answers 11 before
-   * it erases anything, and once nothing is running the firmware restarts so
+  /* flash failures in each holding area since this start ([0] area 1, [1]
+   * area 2), cleared by a backup or download that works there. A backup goes
+   * to the area with fewer; an area with FWU_AREA_FAULT_LIMIT is not written
+   * again until a restart, and Start answers 18 if it is needed. */
+  uint8_t areaFailures[2];
+  /* a record would not write: until the next reset, Start answers 14 before
+   * it erases anything, and once the unit is quiet the firmware restarts so
    * the boot stage can compact the records */
   bool recordsFailed;
   uint16_t minBatteryMv;
+  uint32_t sinceCommandS; /* since the last update command, any link */
+  uint32_t powerStableS;  /* since external power last came or went */
+  bool lastPower;
+  bool runningOnTrial; /* the running image is the trial image */
+  bool healthy;        /* the firmware has reached its healthy point */
 } s;
+
+#define FWU_AREA_FAULT_LIMIT 2U
 
 /* ---- helpers --------------------------------------------------------------- */
 
@@ -69,9 +77,29 @@ static uint32_t areaAddr(uint8_t loc)
   return (loc == FWU_LOC_AREA2) ? FWU_AREA2_ADDR : FWU_AREA1_ADDR;
 }
 
-static uint8_t areaBit(uint8_t loc)
+static uint8_t areaIdx(uint8_t loc)
 {
-  return (loc == FWU_LOC_AREA2) ? 2U : 1U;
+  return (loc == FWU_LOC_AREA2) ? 1U : 0U;
+}
+
+static void areaFailed(uint8_t loc)
+{
+  if (s.areaFailures[areaIdx(loc)] < 0xFFU)
+  {
+    s.areaFailures[areaIdx(loc)]++;
+  }
+}
+
+static bool areaBad(uint8_t loc)
+{
+  return s.areaFailures[areaIdx(loc)] >= FWU_AREA_FAULT_LIMIT;
+}
+
+/* 11 for a first failure in an area (Start again), 18 once it has failed
+ * again */
+static fwu_result_code_t areaCode(uint8_t loc)
+{
+  return areaBad(loc) ? FWU_FLASH_FAULT : FWU_FLASH_ERROR;
 }
 
 static void recordsFailed(void)
@@ -80,6 +108,14 @@ static void recordsFailed(void)
    * until the records are compacted, which only the boot stage does */
   s.recordsFailed = true;
   plat->recordWriteFailed();
+}
+
+/* The answer while the records need the boot stage: 14, the unit restarts for
+ * it; 18 if the boot stage could not compact them at this start, when a
+ * restart would not help */
+static fwu_result_code_t recordsCode(void)
+{
+  return plat->compactionFailed() ? FWU_FLASH_FAULT : FWU_RECORDS_FULL;
 }
 
 static bool append(fwu_rec_type_t type, fwu_loc_t loc, uint8_t count, uint32_t crc, uint32_t len)
@@ -153,9 +189,17 @@ static bool imageCrcInFlash(uint32_t addr, uint32_t length, uint32_t *crcOut)
   return imageCrcPart(addr, 0U, length, crcOut);
 }
 
+/* On external power, or on a battery that has been off charge long enough to
+ * read true and is above the limit */
 static bool batteryOk(void)
 {
-  return plat->externalPower() || plat->batteryMv() >= s.minBatteryMv;
+  if (plat->externalPower())
+  {
+    return true;
+  }
+  /* external power went since the last tick: just off charge */
+  return !s.lastPower && s.powerStableS >= FWU_BATTERY_SETTLE_S
+      && plat->batteryMv() >= s.minBatteryMv;
 }
 
 static uint32_t getU32(const uint8_t *p)
@@ -195,12 +239,13 @@ static void abandonDownload(void)
   endSession();
 }
 
-static void backupFailed(fwu_result_code_t code)
+static void backupFailed(void)
 {
-  s.backupFailed |= areaBit(s.backupDest);
+  areaFailed(s.backupDest);
   append(FWU_REC_INVALIDATE, (fwu_loc_t) s.backupDest, 0U, 0U, 0U);
   endSession();
-  s.lastCode = code;
+  /* 11: the next Start makes it again, in the area with fewer failures */
+  s.lastCode = areaCode(s.backupDest);
 }
 
 /* The stack pointer and reset vector of an image linked for the app slot point
@@ -232,10 +277,16 @@ void ShimFwu_sessionSetMinBatteryPercent(uint8_t percent)
 
 void ShimFwu_sessionInit(const fwu_session_platform_t *platform)
 {
+  fwu_image_header_t running;
+
   plat = platform;
   memset(&s, 0, sizeof(s));
   ShimFwu_sessionSetMinBatteryPercent(FWU_MIN_BATTERY_PERCENT);
   ShimFwu_scan(plat->flash, &store, &rec);
+  s.lastPower = plat->externalPower();
+  s.sinceCommandS = FWU_RESTART_QUIET_S;
+  s.runningOnTrial = rec.trialActive && readRunningHeader(&running)
+      && running.imageCrc32 == rec.trialCrc;
 }
 
 fwu_result_code_t ShimFwu_sessionStart(fwu_link_t link, const uint8_t *args)
@@ -248,6 +299,7 @@ fwu_result_code_t ShimFwu_sessionStart(fwu_link_t link, const uint8_t *args)
   uint32_t crc = getU32(&args[8]);
   uint8_t flags = args[12];
 
+  s.sinceCommandS = 0U;
   if (s.state != FWU_SESSION_IDLE && s.owner != link)
   {
     return done(FWU_REFUSED_OTHER_LINK);
@@ -267,7 +319,7 @@ fwu_result_code_t ShimFwu_sessionStart(fwu_link_t link, const uint8_t *args)
   }
   if (s.recordsFailed)
   {
-    return done(FWU_FLASH_ERROR); /* before any erase: the records cannot take DL_START */
+    return done(recordsCode()); /* before any erase: the records cannot take DL_START */
   }
   ShimFwu_scan(plat->flash, &store, &rec);
   if (length > FWU_IMAGE_MAX_BYTES)
@@ -292,7 +344,7 @@ fwu_result_code_t ShimFwu_sessionStart(fwu_link_t link, const uint8_t *args)
     /* a trial on record while another image runs: the boot stage could not
      * write the trial's start, so the records need compacting */
     recordsFailed();
-    return done(FWU_FLASH_ERROR);
+    return done(recordsCode());
   }
   /* the boot stage records the running image as confirmed before it starts
    * it, unless that record would not write (an image flashed from outside
@@ -301,7 +353,7 @@ fwu_result_code_t ShimFwu_sessionStart(fwu_link_t link, const uint8_t *args)
   if (!rec.confirmedValid || rec.confirmedCrc != running.imageCrc32)
   {
     recordsFailed();
-    return done(FWU_FLASH_ERROR);
+    return done(recordsCode());
   }
   if (belowFloor(major, minor, patch))
   {
@@ -322,18 +374,19 @@ fwu_result_code_t ShimFwu_sessionStart(fwu_link_t link, const uint8_t *args)
   {
     /* the boot stage compacts at the restart this asks for */
     recordsFailed();
-    return done(FWU_RECORDS_FULL);
+    return done(recordsCode());
   }
 
   /* the previous firmware must be kept before anything is received */
   fwu_loc_t copy = ShimFwu_confirmedCopy(&rec);
   if (copy == FWU_LOC_NONE)
   {
-    uint8_t dest = ((s.backupFailed & 1U) == 0U) ? FWU_LOC_AREA1 : FWU_LOC_AREA2;
+    /* the area with fewer failures since this start, area 1 on a tie */
+    uint8_t dest = (s.areaFailures[1] < s.areaFailures[0]) ? FWU_LOC_AREA2 : FWU_LOC_AREA1;
 
-    if ((s.backupFailed & areaBit(dest)) != 0U)
+    if (areaBad(dest))
     {
-      return done(FWU_FLASH_ERROR); /* both areas failed a backup since this start */
+      return done(FWU_FLASH_FAULT); /* both areas have failed twice since this start */
     }
     s.state = FWU_SESSION_BACKUP;
     s.owner = link;
@@ -346,12 +399,18 @@ fwu_result_code_t ShimFwu_sessionStart(fwu_link_t link, const uint8_t *args)
             rec.confirmedCrc, rec.confirmedLength))
     {
       endSession();
-      return done(FWU_FLASH_ERROR);
+      return done(recordsCode());
     }
     plat->queueRun();
     return done(FWU_BUSY);
   }
 
+  /* the download goes to the area that is not the copy: if that one keeps
+   * failing, the unit cannot take an update until it is restarted */
+  if (areaBad((copy == FWU_LOC_AREA1) ? FWU_LOC_AREA2 : FWU_LOC_AREA1))
+  {
+    return done(FWU_FLASH_FAULT);
+  }
   s.state = FWU_SESSION_RECEIVING;
   s.owner = link;
   s.dest = (copy == FWU_LOC_AREA1) ? FWU_LOC_AREA2 : FWU_LOC_AREA1;
@@ -364,13 +423,23 @@ fwu_result_code_t ShimFwu_sessionStart(fwu_link_t link, const uint8_t *args)
   if (!append(FWU_REC_DL_START, (fwu_loc_t) s.dest, 0U, crc, length))
   {
     endSession();
-    return done(FWU_FLASH_ERROR);
+    return done(recordsCode());
   }
   return done(FWU_OK);
 }
 
+static fwu_result_code_t dataFailed(void)
+{
+  uint8_t dest = s.dest;
+
+  areaFailed(dest);
+  abandonDownload();
+  return done(areaCode(dest));
+}
+
 fwu_result_code_t ShimFwu_sessionData(fwu_link_t link, const uint8_t *args, uint16_t argsLen)
 {
+  s.sinceCommandS = 0U;
   if (s.state != FWU_SESSION_RECEIVING || s.owner != link)
   {
     return done(FWU_NO_SESSION);
@@ -422,17 +491,21 @@ fwu_result_code_t ShimFwu_sessionData(fwu_link_t link, const uint8_t *args, uint
   for (uint32_t i = 0U; i < n; i += FWU_FLASH_WRITE_SIZE)
   {
     uint32_t at = offset + i;
+    /* A write or erase that fails gives the download up: the slot it was
+     * writing may be half written, and could never take the block again. A new
+     * Start begins on erased pages; a second failure in the same area is
+     * lasting (18). */
     if (at >= s.erasedTo)
     {
       if (!plat->flash->erasePage(base + s.erasedTo))
       {
-        return done(FWU_FLASH_ERROR);
+        return dataFailed();
       }
       s.erasedTo += FWU_FLASH_PAGE_SIZE;
     }
     if (!plat->flash->write16(base + at, &data[i]))
     {
-      return done(FWU_FLASH_ERROR);
+      return dataFailed();
     }
     s.nextOffset = at + FWU_FLASH_WRITE_SIZE;
   }
@@ -446,6 +519,7 @@ fwu_result_code_t ShimFwu_sessionEnd(fwu_link_t link)
   uint32_t crc;
   uint32_t base = areaAddr(s.dest);
 
+  s.sinceCommandS = 0U;
   if (s.state == FWU_SESSION_VERIFIED && s.owner == link)
   {
     return done(FWU_OK);
@@ -492,14 +566,18 @@ fwu_result_code_t ShimFwu_sessionEnd(fwu_link_t link)
   {
     return done(FWU_REFUSED_BATTERY); /* the session stays: End again once charged */
   }
-  if (!append(FWU_REC_INSTALL, (fwu_loc_t) s.dest, 0U, s.crc, s.length))
+  if (!append(FWU_REC_INSTALL, (fwu_loc_t) s.dest, 0U, s.crc, s.length)
+      && !(rec.installPending && rec.installArea == s.dest
+          && rec.area[areaIdx(s.dest)].crc == s.crc))
   {
-    /* the write may have landed all the same: take the image back out of
-     * the records, so the boot stage cannot install what the host was told
-     * failed */
+    /* it did not land: take the image back out of the records, so the boot
+     * stage cannot install what the host is told failed. (One that reports
+     * a failure but reads back as written is taken as written: the records
+     * are what the boot stage goes by.) */
     abandonDownload();
-    return done(FWU_FLASH_ERROR);
+    return done(recordsCode());
   }
+  s.areaFailures[areaIdx(s.dest)] = 0U;
   s.state = FWU_SESSION_VERIFIED;
   s.resetInS = FWU_RESET_DELAY_S;
   return done(FWU_OK);
@@ -507,6 +585,7 @@ fwu_result_code_t ShimFwu_sessionEnd(fwu_link_t link)
 
 fwu_result_code_t ShimFwu_sessionAbort(fwu_link_t link)
 {
+  s.sinceCommandS = 0U;
   if (s.state == FWU_SESSION_IDLE || s.owner != link)
   {
     return done(FWU_NO_SESSION);
@@ -526,19 +605,22 @@ fwu_result_code_t ShimFwu_sessionAbort(fwu_link_t link)
   return done(FWU_OK);
 }
 
-uint16_t ShimFwu_sessionStatus(uint8_t *dst)
+uint16_t ShimFwu_sessionStatus(fwu_link_t link, uint8_t *dst)
 {
   fwu_image_header_t running;
   bool haveRunning = readRunningHeader(&running);
 
-  if (s.state == FWU_SESSION_RECEIVING || s.state == FWU_SESSION_BACKUP)
+  s.sinceCommandS = 0U;
+  if ((s.state == FWU_SESSION_RECEIVING || s.state == FWU_SESSION_BACKUP) && s.owner == link)
   {
-    s.quietS = 0U; /* any command keeps the session, Status included */
+    s.quietS = 0U; /* the session's own link keeps it, Status included */
   }
   dst[0] = (uint8_t) s.state;
   dst[1] = (uint8_t) s.lastCode;
   putU32(&dst[2], s.nextOffset);
-  dst[6] = rec.lastResult;
+  /* an install on record that the boot stage has not done yet: neither this
+   * update's outcome nor the last one's */
+  dst[6] = rec.installPending ? FWU_STATUS_INSTALL_PENDING : rec.lastResult;
   if (!haveRunning)
   {
     dst[7] = 2U;
@@ -608,7 +690,7 @@ void ShimFwu_sessionRun(void)
     {
       if (!plat->flash->erasePage(base + s.backupOffset))
       {
-        backupFailed(FWU_FLASH_ERROR);
+        backupFailed();
         return;
       }
       for (uint32_t i = 0U; i < FWU_FLASH_PAGE_SIZE && s.backupOffset < len; i += FWU_FLASH_WRITE_SIZE)
@@ -616,7 +698,7 @@ void ShimFwu_sessionRun(void)
         if (!plat->flash->read(FWU_APP_ADDR + s.backupOffset, quad, sizeof(quad))
             || !plat->flash->write16(base + s.backupOffset, quad))
         {
-          backupFailed(FWU_FLASH_ERROR);
+          backupFailed();
           return;
         }
         s.backupOffset += FWU_FLASH_WRITE_SIZE;
@@ -634,7 +716,7 @@ void ShimFwu_sessionRun(void)
   }
   if (!imageCrcPart(base, s.crcOffset, to, &s.crcSoFar))
   {
-    backupFailed(FWU_FLASH_ERROR);
+    backupFailed();
     return;
   }
   s.crcOffset = to;
@@ -645,25 +727,55 @@ void ShimFwu_sessionRun(void)
   }
   if (s.crcSoFar != rec.confirmedCrc)
   {
-    backupFailed(FWU_FLASH_ERROR);
+    backupFailed();
     return;
   }
-  append(FWU_REC_BACKUP_DONE, (fwu_loc_t) s.backupDest, 0U, rec.confirmedCrc, len);
+  if (!append(FWU_REC_BACKUP_DONE, (fwu_loc_t) s.backupDest, 0U, rec.confirmedCrc, len))
+  {
+    endSession();
+    s.lastCode = recordsCode();
+    return;
+  }
+  s.areaFailures[areaIdx(s.backupDest)] = 0U;
   endSession(); /* the host's next Start goes ahead */
   s.lastCode = FWU_OK;
 }
 
+/* The firmware's own restarts wait for a quiet unit: nothing sensing, no host
+ * using the card, and external power steady for a while (a host that has just
+ * found the unit opens its drive) */
+static bool quietForRestart(void)
+{
+  return !plat->isSensing() && !plat->hostUsingCard()
+      && s.powerStableS >= FWU_RESTART_POWER_STABLE_S;
+}
+
 void ShimFwu_sessionTick1s(void)
 {
+  bool power = plat->externalPower();
+
+  if (power != s.lastPower)
+  {
+    s.lastPower = power;
+    s.powerStableS = 0U;
+  }
+  else if (s.powerStableS < 0xFFFFFFFFUL)
+  {
+    s.powerStableS++;
+  }
+  if (s.sinceCommandS < 0xFFFFFFFFUL)
+  {
+    s.sinceCommandS++;
+  }
+
   if (s.state == FWU_SESSION_VERIFIED)
   {
-    if (plat->isSensing())
+    /* the reset waits until logging or streaming stops, for a host using the
+     * card, for power to settle, and, if external power went after End, for
+     * the battery to read above the limit; then FWU_RESET_DELAY_S more */
+    if (!quietForRestart() || !batteryOk())
     {
-      return; /* the reset waits until logging or streaming stops */
-    }
-    if (!batteryOk())
-    {
-      return; /* external power went after End: the copy waits for charge */
+      return;
     }
     if (s.resetInS == 0U || --s.resetInS == 0U)
     {
@@ -688,9 +800,13 @@ void ShimFwu_sessionTick1s(void)
   {
     endSession(); /* nobody is waiting for it: the next Start begins it again */
   }
-  if (s.recordsFailed && s.state == FWU_SESSION_IDLE && !plat->isSensing())
+  /* the restart so the boot stage compacts the records: once the reply that
+   * said so has gone, and not if the boot stage could not do it at this
+   * start (Start answers 18 then) */
+  if (s.recordsFailed && !ShimFwu_resetMustWait() && !plat->compactionFailed()
+      && s.sinceCommandS >= FWU_RESTART_QUIET_S && quietForRestart())
   {
-    plat->restartForRecords();
+    plat->reset();
   }
 }
 
@@ -699,10 +815,16 @@ bool ShimFwu_sessionActive(void)
   return s.state != FWU_SESSION_IDLE;
 }
 
+bool ShimFwu_resetMustWait(void)
+{
+  return s.state != FWU_SESSION_IDLE || (s.runningOnTrial && !s.healthy);
+}
+
 void ShimFwu_sessionHealthy(void)
 {
   fwu_image_header_t running;
 
+  s.healthy = true;
   ShimFwu_scan(plat->flash, &store, &rec);
   if (rec.trialActive && readRunningHeader(&running) && running.imageCrc32 == rec.trialCrc)
   {

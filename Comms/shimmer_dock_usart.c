@@ -71,7 +71,7 @@ static void processFwUpdateCmd(void)
   }
   else if (uartAction == UART_GET && prop == UART_PROP_FWU_STATUS)
   {
-    uartFwuRspLen = (uint8_t) ShimFwu_sessionStatus(uartFwuRsp);
+    uartFwuRspLen = (uint8_t) ShimFwu_sessionStatus(FWU_LINK_USB, uartFwuRsp);
   }
   else if (uartAction == UART_SET
       && (prop == UART_PROP_FWU_START || prop == UART_PROP_FWU_DATA
@@ -92,7 +92,7 @@ static void processFwUpdateCmd(void)
         (void) ShimFwu_sessionAbort(FWU_LINK_USB);
         break;
     }
-    uartFwuRspLen = (uint8_t) ShimFwu_sessionStatus(uartFwuRsp);
+    uartFwuRspLen = (uint8_t) ShimFwu_sessionStatus(FWU_LINK_USB, uartFwuRsp);
   }
   else
   {
