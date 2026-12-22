@@ -284,6 +284,17 @@ def replay(layout: int, records: list[Record]) -> Replay:
             if lo is None:
                 continue
             if r.type == DL_START:
+                if rp.trial_loc is not None and rp.trial_loc != r.loc:
+                    # Start is refused on trial, so that trial was confirmed and its CONFIRM is
+                    # the record that could not be read (common 229b607)
+                    for n, other in rp.locs.items():
+                        if n != rp.trial_loc and other.state == "confirmed":
+                            other.state = "fallback"
+                    rp.locs[rp.trial_loc].state = "confirmed"
+                    rp.confirmed_crc, rp.confirmed_loc = rp.trial_crc, rp.trial_loc
+                    rp.trial_loc = rp.trial_crc = None
+                    rp.attempts = 0
+                    rp.last_result, rp.last_route = fwu.LAST_OK, rp.pending_route
                 lo.state, lo.crc, lo.length = "downloading", r.crc, r.length
             elif r.type == INSTALL:
                 lo.state, lo.crc, lo.length = "ready", r.crc, r.length
@@ -405,10 +416,11 @@ class Decision:
 
 
 def predict(rp: Replay, images: dict[int, FlashImage], request_st: bool, external_power: bool,
-            failed_starts: int = 0) -> Decision:
+            failed_starts: int = 0, healthy_trial_loc: int | None = None) -> Decision:
     """What the boot stage must do at the next reset (section 5 of the layout's doc).
 
-    `images` maps each record location to what is in flash there."""
+    `images` maps each record location to what is in flash there. `healthy_trial_loc`
+    (layout 1, Handoff.healthy_trial_loc): the trial slot whose last start got healthy."""
     def ok(loc, crc=None):
         im = images.get(loc)
         return im is not None and im.valid and (crc is None or im.crc == crc)
@@ -422,6 +434,9 @@ def predict(rp: Replay, images: dict[int, FlashImage], request_st: bool, externa
     if rp.layout == fwu.LAYOUT_AB:
         if rp.install_loc is not None and ok(rp.install_loc, rp.install_crc) and rp.install_crc != rp.confirmed_crc:
             return Decision("trial", rp.install_loc, rp.install_crc, "install pending: first start on trial")
+        if rp.trial_loc is not None and rp.attempts and healthy_trial_loc == rp.trial_loc \
+                and ok(rp.trial_loc, rp.trial_crc):
+            return Decision("confirm", rp.trial_loc, rp.trial_crc, "its last start got healthy: CONFIRM written, started")
         if rp.trial_loc is not None and rp.attempts < TRIAL_STARTS and ok(rp.trial_loc, rp.trial_crc):
             return Decision("trial", rp.trial_loc, rp.trial_crc, f"trial on, {rp.attempts} start(s) so far")
         for loc in (1, 2):
@@ -435,6 +450,11 @@ def predict(rp: Replay, images: dict[int, FlashImage], request_st: bool, externa
         fb = rp.fallback()
         if fb is not None and ok(fb, rp.locs[fb].crc):
             return Decision("adopt", fb, rp.locs[fb].crc, "the confirmed firmware is damaged: the fallback")
+        for loc in (1, 2):                   # last resort (common 229b607)
+            if rp.locs[loc].state == "rejected" and ok(loc, rp.locs[loc].crc):
+                if failed_starts >= BOOT_LOOP_LIMIT and external_power:
+                    return Decision("st_bootloader", why=f"{failed_starts} starts in a row never got healthy")
+                return Decision("start", loc, rp.locs[loc].crc, "only a rejected image is left")
         return nothing()
 
     # layout 2, copy-install (ShimFwu_decide at common 1b53f86, in its order)
@@ -494,7 +514,9 @@ class Handoff:
     reset_cause: int = 0
     request: int = 0
     failed_starts: int = 0
-    entered_st: int = 0     # word 5 (option 1 from fw e2a8eac9): ENTERED_ST_BOOTLOADER, outside the check
+    # word 5, outside the check, option 1: what the boot stage last started. ENTERED_ST_BOOTLOADER
+    # from fw e2a8eac9; from ca6929e9 also STARTED_TRIAL | slot, and 0 for any other start
+    entered_st: int = 0
 
     @property
     def causes(self) -> list[str]:
@@ -508,6 +530,13 @@ class Handoff:
     def st_entered_marker(self) -> bool:
         return self.entered_st == ENTERED_ST_BOOTLOADER
 
+    @property
+    def healthy_trial_loc(self) -> int | None:
+        """The trial slot started last, if the firmware has cleared the start count since."""
+        if self.valid and self.failed_starts == 0 and self.entered_st & 0xFFFF0000 == STARTED_TRIAL:
+            return self.entered_st & 0xFF
+        return None
+
     def text(self) -> str:
         if not self.valid:
             return "hand-off block not valid (defaults: no request, count 0)"
@@ -518,6 +547,7 @@ class Handoff:
 
 
 ENTERED_ST_BOOTLOADER = 0x57B1E7E5
+STARTED_TRIAL = 0x7A1A0000      # | the slot, 1 A or 2 B (option 1 from fw ca6929e9)
 
 
 def decode_handoff(raw: bytes) -> Handoff:
@@ -1583,7 +1613,7 @@ def _main(argv: list[str]) -> int:
         print("status:", st.text() if st else f"none ({b.unit_state()})")
         rp = snap.replay
         print("next reset:", predict(rp, snap.images, snap.handoff.st_requested, b.usb_present(),
-                                     snap.handoff.failed_starts).text())
+                                     snap.handoff.failed_starts, snap.handoff.healthy_trial_loc).text())
     elif a.command == "switch":
         if not a.hex or not a.layout:
             ap.error("switch needs HEX and --layout")

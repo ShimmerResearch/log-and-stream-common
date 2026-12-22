@@ -263,6 +263,27 @@ class PredictAB(unittest.TestCase):
         d = fb.predict(self.rp(E(fb.ADOPT, 1, 0, OLD)), {1: img(1, OLD), 2: img(2, OTHER)}, False, True)
         self.assertEqual((d.action, d.loc, d.crc), ("adopt", 2, OTHER))
 
+    def test_a_lost_confirm_does_not_roll_back(self):
+        # common 229b607: on trial by the records, but its last start got healthy
+        rp, imgs = self.rp(*AB_UPDATE[:5]), {1: img(1, OLD), 2: img(2, NEW)}
+        d = fb.predict(rp, imgs, False, True, 0, 2)
+        self.assertEqual((d.action, d.loc, d.crc), ("confirm", 2, NEW))
+        self.assertEqual(fb.predict(rp, imgs, False, True, 0, 1).action, "trial")
+        after = self.rp(*AB_UPDATE[:5], E(fb.DL_START, 1, 0, OTHER))    # refused on trial: so it was confirmed
+        self.assertEqual((after.confirmed_loc, after.confirmed_crc, after.trial_loc), (2, NEW, None))
+        self.assertEqual(after.locs[1].state, "downloading")
+
+    def test_a_rejected_image_is_the_last_resort(self):
+        rp = self.rp(*AB_UPDATE[:5], E(fb.TRIAL_FAILED, 2, 0, NEW))
+        imgs = {1: img(1, 0, valid=False), 2: img(2, NEW)}
+        self.assertEqual((lambda d: (d.action, d.loc))(fb.predict(rp, imgs, False, True)), ("start", 2))
+        self.assertEqual(fb.predict(rp, imgs, False, True, 10).action, "st_bootloader")
+
+    def test_handoff_healthy_trial(self):
+        self.assertEqual(fb.Handoff(True, 0, 0, 0, fb.STARTED_TRIAL | 2).healthy_trial_loc, 2)
+        self.assertIsNone(fb.Handoff(True, 0, 0, 1, fb.STARTED_TRIAL | 2).healthy_trial_loc)
+        self.assertIsNone(fb.Handoff(True, 0, 0, 0, fb.ENTERED_ST_BOOTLOADER).healthy_trial_loc)
+
     def test_rejected_image_flashed_again_is_not_adopted(self):
         rp = self.rp(*AB_UPDATE[:5], E(fb.ATTEMPT, 2, 2, NEW), E(fb.TRIAL_FAILED, 2, 0, NEW))
         d = fb.predict(rp, {1: img(1, OLD), 2: img(2, NEW)}, False, True)

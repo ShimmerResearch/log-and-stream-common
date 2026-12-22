@@ -106,7 +106,7 @@ If none of these brings the unit back, the run stops and reports it out of servi
 | 2 | Resets `delay` x 4 loop passes after a settings save starts programming that block (from RAM) | `settings_cut` |
 | 3 | Pulses the Bluetooth module's reset, so the module restarts unasked | `bt_module_restart` |
 
-TAMP_BKP17R counts the settings reads that really failed the flash error check, so `settings_cut` also shows whether a reset can tear a write. `settings_bad_block`, `settings_cut`, `bt_reboot` and `bt_module_restart` cover two faults found by review on 22 Dec 2026. Option 1 at fw 5407f7aa / common 6ac6cfc is expected to fail them.
+TAMP_BKP17R counts the settings reads that really failed the flash error check, so `settings_cut` also shows whether a reset can tear a write. `settings_bad_block`, `settings_cut`, `bt_reboot` and `bt_module_restart` cover two faults found by review on 22 Dec 2026. `settings_cut` also covers a page written only part-way: the blocks after the cut read blank, with no flash error.
 
 **What the bench taught (option 1, unit C, 10-11 Dec 2026).** The suite has run on a unit. These are how it behaves now, and why:
 
