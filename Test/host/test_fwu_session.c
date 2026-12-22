@@ -1150,6 +1150,36 @@ static void test_update_after_last_resort(void)
   expectU("an update from it is accepted", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_OK);
 }
 
+/* The reset after End waits while the host writes the USB drive, for a minute
+ * at most (review, final batch part 2 item 1) */
+static void test_reset_waits_for_drive(void)
+{
+  testCase("test_reset_waits_for_drive");
+  freshUnit();
+  expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  usbDriveIdle = false;
+  for (uint32_t i = 0U; i < FWU_RESET_DELAY_S + 10U; i++)
+  {
+    ShimFwu_sessionTick1s();
+  }
+  expectU("no reset while the drive is in use", resets, 0);
+  usbDriveIdle = true;
+  ShimFwu_sessionTick1s();
+  expectU("reset once it is idle", resets, 1);
+
+  /* a PC that never leaves the drive alone does not hold the update for ever */
+  freshUnit();
+  expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  usbDriveIdle = false;
+  for (uint32_t i = 0U; i < FWU_RESET_DELAY_S + FWU_RESET_DRIVE_WAIT_S - 1U; i++)
+  {
+    ShimFwu_sessionTick1s();
+  }
+  expectU("still waiting just before the limit", resets, 0);
+  ShimFwu_sessionTick1s();
+  expectU("reset at the limit", resets, 1);
+}
+
 int main(void)
 {
   mem = malloc(FLASH_BYTES);
@@ -1184,6 +1214,7 @@ int main(void)
   test_major_version();
   test_reboot_when_idle();
   test_update_after_last_resort();
+  test_reset_waits_for_drive();
   return hostTestReport("fwu_session");
 }
 

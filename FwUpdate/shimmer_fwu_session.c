@@ -49,6 +49,7 @@ static struct
   uint32_t erasedTo; /* bytes of the destination erased so far */
   uint32_t quietS;
   uint32_t resetInS;
+  uint32_t driveWaitS; /* seconds the reset after End has waited for the drive */
   bool allowOlder;
   bool headerChecked; /* the image header has arrived and passed its checks */
   /* a record would not write: until the next reset, Start answers 11 before it
@@ -492,6 +493,7 @@ fwu_result_code_t ShimFwu_sessionEnd(fwu_link_t link)
   }
   s.state = FWU_SESSION_VERIFIED;
   s.resetInS = FWU_RESET_DELAY_S;
+  s.driveWaitS = 0U;
   return done(FWU_OK);
 }
 
@@ -584,7 +586,15 @@ void ShimFwu_sessionTick1s(void)
      * waits for external power or a charge */
     if (s.resetInS == 0U && !plat->isSensing() && batteryOk())
     {
-      plat->reset();
+      /* nor while the host is writing the USB drive, for a minute at most */
+      if (plat->usbDriveIdle() || s.driveWaitS >= FWU_RESET_DRIVE_WAIT_S)
+      {
+        plat->reset();
+      }
+      else
+      {
+        s.driveWaitS++;
+      }
     }
     return;
   }

@@ -219,10 +219,12 @@ rather than half recorded, and:
   hand-off block, section 6), and hands over a `CONFIRM` or `RESULT` that would
   not write, which the boot stage writes after the compaction. A trial that
   proved healthy is so confirmed without another counted start;
-- once no session is open, nothing is sensing and the host has left the USB
-  drive alone for 10 s (so no write of its is cut), the firmware restarts
-  itself (a reset keeps the hand-off block, which a switch-off may not), and
-  the boot stage compacts. It does not restart again if a compaction asked for before
+- once no session is open, nothing is sensing, the host has left the USB
+  drive alone for 10 s (so no write of its is cut) and the dock does not have
+  the SD card (start-up would take it back from a PC writing it through the
+  dock), the firmware restarts itself (a reset keeps the hand-off block, which
+  a switch-off may not), and the boot stage compacts. A Bluetooth SD file
+  transfer is not waited for: the restart ends it, as a disconnect does. It does not restart again if a compaction asked for before
   its start was not done: the boot stage could not, and a restart would only
   loop.
 
@@ -453,7 +455,7 @@ end, abort or GET with the wrong number of argument bytes.
 | `0x00` capability | GET | none | Reply: protocol version 1, layout 1 (A/B slots), boot stage version (2), largest image (4), largest data block (2: 112 over USB), **running slot** (1: 1 = A, 2 = B), 1 byte 0 |
 | `0x01` start | SET | image length (4), version major (2), minor (1), patch (1), image CRC-32 (4), flags (1: bit 0 = allow an older version) | Starts a session for this link, into the slot the unit is not running from |
 | `0x02` data | SET | offset (4), then 16 to 112 bytes, a multiple of 16 | Writes the block at the offset the unit expects. A block it already has is compared, not written again. The block that completes the image header (at `+0x400`) is followed by the header checks: slot, length and CRC against start, version |
-| `0x03` end | SET | none | Checks the image (the header checks again, the CRC of the whole image, battery), records the install, and resets about 2 s later |
+| `0x03` end | SET | none | Checks the image (the header checks again, the CRC of the whole image, battery), records the install, and resets about 2 s later: once the host has left the USB drive alone for 10 s, for a minute at most |
 | `0x04` abort | SET | none | Ends the session. After end the install is already recorded: abort, like start, then answers 1 and changes nothing |
 | `0x06` status | GET | none | The status reply |
 
@@ -481,7 +483,8 @@ the image length; end before the whole image has arrived), 10 a repeated block d
 13 bad image, 14 the records are full (reset first), 15 older than the floor
 (section 7.3), 16 the build for the slot the unit runs from (section 7.3), 1
 start or abort after end: nothing changed, the install is recorded and the
-unit restarts about 2 s after end. What a host does on 11 is in section 7.4.
+unit restarts about 2 s after end (later while the host writes the USB drive:
+up to a minute). What a host does on 11 is in section 7.4.
 
 ### 7.3 Rules
 
@@ -544,7 +547,9 @@ the first frame of a USB transfer (as before this work,
 3. Send start.
 4. Send the blocks, each at the offset the last reply gave. After a dropped
    link, read status and carry on from its offset.
-5. Send end. The unit resets about 2 s later.
+5. Send end. The unit resets about 2 s later, or once the host has left the
+   USB drive alone for 10 s: a PC writing the drive delays it, for a minute at
+   most.
 6. Wait about 30 to 40 s, then read the version (`UART_PROP_VER`) and the
    status. New version and confirmed: done. New version on trial: read again
    shortly. Old version and last update "failed": rolled back. Old version and
@@ -630,13 +635,22 @@ such a file to a unit that has a boot stage, but must not refuse it:
   and happen once it ends, nothing is sensing and the host has left the USB
   drive alone for 10 s (`ShimFwu_sessionRebootWhenIdle()`), so they cut
   neither a flash write nor a write to the drive, and are not lost. While
-  sensing they are skipped, as before. DEV-1824's limit on advertising
-  reboots still applies, and its count (backup register 18) is kept across
-  the backup-domain resets like the hand-off block.
-- The SD card's power-up is bracketed as a long operation with a 90 s limit,
-  so a card that is slow to finish it stalls the unit, as before the
+  sensing they are skipped, as before. One that falls due while an installed
+  update waits for a charge (section 7.3) waits with it, until the unit is
+  charged, plugged in or restarted. DEV-1824's limit on advertising reboots
+  applies to every reboot after a module restart, not only those during
+  advertising (the count is cleared once advertising has started), and its
+  count (backup register 18) is kept across the backup-domain resets like the
+  hand-off block.
+- The SD card's power-up, and its identification at FatFs's first access
+  (`BSP_SD_Init()`), are bracketed as long operations with a 90 s limit, so
+  a card that is slow to finish them stalls the unit, as before the
   watchdog, instead of resetting it or costing a trial start, and a set-up
   that never returns is still reset.
+- The factory test runs as a long operation with a 300 s limit (a normal run
+  is well under a minute: the LED test is 34 s), and its Bluetooth report
+  stops waiting when the link drops or after 5 s, so a report sent into a
+  dropped link or a pulled cable ends in a reset, not a hang.
 - The hand-off block is saved and put back across the firmware's two
   backup-domain resets (DEV-866).
 - `nBOOT0` is left alone at a start whose daughter card ID was not read, rather

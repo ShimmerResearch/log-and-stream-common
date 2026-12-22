@@ -30,6 +30,9 @@
 #define FWU_SESSION_TIMEOUT_S    60U /* a session whose link has gone quiet ends */
 #define FWU_RESET_DELAY_S \
   2U /* after a successful End, time for the reply to go */
+/* the most the reset after End waits for the host to leave the USB drive
+ * alone, so a PC that keeps touching it cannot hold the update for ever */
+#define FWU_RESET_DRIVE_WAIT_S      60U
 /* Install refused below this charge (percent) unless on external power.
  * Changeable at run time with ShimFwu_sessionSetMinBatteryPercent(). */
 #define FWU_MIN_BATTERY_PERCENT     40U
