@@ -184,13 +184,16 @@ class ReplayCopyInstall(unittest.TestCase):
         self.assertEqual(rp.confirmed_crc, NEW)
         self.assertEqual(rp.locs[2].state, "copy")
         self.assertEqual(rp.copy_of_confirmed(), 2)
-        self.assertFalse(rp.named(1, NEW), "a confirmed image is no longer only named")
+        # its copy names it too; the boot stage asks "is it the confirmed firmware" first
+        self.assertTrue(rp.named(1, NEW))
+        d = fb.predict(rp, {1: img(1, NEW, CI), 2: img(2, NEW, CI), 3: img(3, OLD, CI)}, False, True)
+        self.assertEqual(d.action, "start")
 
     def test_adopt_supersedes_everything_before(self):
         rp = fb.replay(CI, recs(CI, *CI_UPDATE[:5], E(fb.ADOPT, 1, 0, OTHER)))
         self.assertEqual(rp.confirmed_crc, OTHER)
         self.assertIsNone(rp.install_loc)
-        self.assertEqual(rp.named_crcs, set())
+        self.assertFalse(rp.named(1, NEW) or rp.named(1, OLD))
         self.assertIsNone(rp.copy_of_confirmed())
 
     def test_failed_trial_names_the_image(self):
@@ -198,6 +201,33 @@ class ReplayCopyInstall(unittest.TestCase):
         self.assertEqual(rp.confirmed_crc, OLD)
         self.assertTrue(rp.named(1, NEW))
         self.assertEqual(rp.copy_of_confirmed(), 3)
+
+    def test_an_unfinished_download_or_backup_names_nothing(self):
+        rp = fb.replay(CI, recs(CI, E(fb.ADOPT, 1, 0, OLD), E(fb.BACKUP_START, 3, 0, OTHER), E(fb.DL_START, 2, 0, NEW)))
+        self.assertFalse(rp.named(1, NEW) or rp.named(1, OTHER))
+        rp = fb.replay(CI, recs(CI, E(fb.ADOPT, 1, 0, OLD), E(fb.DL_START, 2, 0, NEW), E(fb.INSTALL, 2, 0, NEW)))
+        self.assertTrue(rp.named(1, NEW))
+
+    def test_a_new_download_clears_the_last_result(self):
+        rp = fb.replay(CI, recs(CI, *CI_UPDATE, E(fb.DL_START, 3, 0, OTHER)))
+        self.assertEqual(rp.last_result, fwu.LAST_NONE)
+        rp = fb.replay(CI, recs(CI, *CI_UPDATE, E(fb.DL_START, 3, 0, OTHER), E(fb.INVALIDATE, 3, 0, 0),
+                                E(fb.RESULT, 0, fwu.LAST_ABANDONED)))
+        self.assertEqual((rp.last_result, rp.locs[3].state), (fwu.LAST_ABANDONED, "empty"))
+
+    def test_confirm_frees_the_old_copy_and_only_a_matching_trial_confirms(self):
+        rp = fb.replay(CI, recs(CI, *CI_UPDATE))
+        self.assertEqual(rp.locs[3].state, "empty")
+        rp = fb.replay(CI, recs(CI, E(fb.ADOPT, 1, 0, OLD), E(fb.CONFIRM, 1, 0, NEW)))
+        self.assertEqual(rp.confirmed_crc, OLD)
+
+    def test_i4_judges_an_adopt_by_the_records_before_it(self):
+        images = {1: img(1, NEW, CI), 2: img(2, 0, CI, valid=False), 3: img(3, 0, CI, valid=False)}
+        before = snap([E(fb.ADOPT, 1, 0, OLD)], images, CI)
+        dl = [E(fb.ADOPT, 1, 0, OLD), E(fb.DL_START, 2, 0, NEW)]
+        i4 = lambda *e: [x for x in fb.check_invariants(before, snap(list(e), images, CI), None, {1, 2, 3}) if x.startswith("I4")]
+        self.assertEqual(i4(*dl, E(fb.ADOPT, 1, 0, NEW)), [], "a download never finished does not name its image")
+        self.assertEqual(len(i4(*dl, E(fb.INSTALL, 2, 0, NEW), E(fb.ADOPT, 1, 0, NEW))), 1)
 
 
 class PredictAB(unittest.TestCase):
@@ -283,6 +313,14 @@ class PredictCopyInstall(unittest.TestCase):
     def test_unnamed_image_adopted(self):
         d = fb.predict(self.rp(*CI_START), self.imgs(OTHER), False, True)
         self.assertEqual((d.action, d.crc), ("adopt", OTHER))
+
+    def test_an_outside_image_overrides_a_pending_install(self):
+        d = fb.predict(self.rp(*CI_UPDATE[:5]), self.imgs(OTHER, NEW), False, True)
+        self.assertEqual((d.action, d.crc), ("adopt", OTHER))
+
+    def test_a_download_that_reads_back_wrong_is_not_installed(self):
+        d = fb.predict(self.rp(*CI_UPDATE[:5]), self.imgs(OLD, OTHER), False, True)
+        self.assertEqual((d.action, d.crc), ("start", OLD))
 
     def test_confirmed_starts(self):
         d = fb.predict(self.rp(*CI_UPDATE), self.imgs(NEW, NEW, OLD), False, False)
@@ -625,6 +663,14 @@ class SuiteShape(unittest.TestCase):
         attended = {cls.item_name(fn) for cls, fn in self.items() if suite.selected("option1-attended", cls, fn)}
         self.assertEqual(len(attended), 13)
         self.assertEqual(attended | unattended, suite.OPTION1)
+
+    def test_option2_run_is_the_same_38_and_busy_backup(self):
+        run = lambda name: {cls.item_name(fn) for cls, fn in self.items() if suite.selected(name, cls, fn)}
+        self.assertEqual(run("option2"), suite.OPTION1 | {"fwu.g3.busy_backup"})
+        self.assertEqual((len(run("option2-unattended")), len(run("option2-attended"))), (26, 13))
+        self.assertEqual(run("option2-unattended") | run("option2-attended"), run("option2"))
+        by_item = {fn.item: fn for _cls, fn in self.items()}
+        self.assertTrue(all(2 in by_item[i].layouts for i in suite.OPTION2), "an option 2 item that layout 2 skips")
 
     def test_without_a_bench_every_case_skips(self):
         suite.BenchCase.bench = None

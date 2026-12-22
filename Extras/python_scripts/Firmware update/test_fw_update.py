@@ -85,6 +85,8 @@ OPTION1 = {
     "fwu.g5.cmd_0x09", "fwu.g5.no_image", "fwu.g5.button", "fwu.g5.battery_no_dfu", "fwu.g5.boot_loop",
     "fwu.g5.consensys", "fwu.g5.dock_regression",
 }
+# Option 2 (copy-install) runs the same 38, and the one case only its layout has: 39.
+OPTION2 = OPTION1 | {"fwu.g3.busy_backup"}
 
 # Bluetooth commands outside the update (BT_COMMUNICATION_PROTOCOL)
 GET_FW_VERSION, FW_VERSION_RESPONSE = 0x2E, 0x2F
@@ -207,7 +209,7 @@ class BenchCase(unittest.TestCase):
         return fwu.bumped(self.bench.release_for(cap or self.cap))
 
     def target_locs(self, cap=None) -> set:
-        """What an update may write: A/B the other slot; copy-install the app and both areas."""
+        """What an update may write: A/B the other slot; copy-install the app slot and both areas."""
         cap = cap or self.cap
         if cap.layout == fwu.LAYOUT_AB:
             return {2 if cap.running_slot == 1 else 1}
@@ -267,19 +269,12 @@ class BenchCase(unittest.TestCase):
     def records_of(self, snap: fb.Snapshot, crc: int) -> list[int]:
         return [r.type for r in snap.records.records if r.crc == crc]
 
-    def expects_a69a34b1(self) -> bool:
-        """Behaviour option 1 has from fw a69a34b1 / common 06762ba: Start erases the
-        destination's first page; End and Status keep a session; 0x09 and the button hold
-        are ignored on battery; the boot stage resets first when jumped to. Asserted on
-        layout 1; on layout 2 the cases only record what they see."""
-        return self.bench.cfg.layout == fwu.LAYOUT_AB
-
     def check(self, ok: bool, msg: str) -> None:
-        """An a69a34b1 check: a failure on layout 1, a note on layout 2."""
-        if self.expects_a69a34b1():
-            self.assertTrue(ok, msg)
-        elif not ok:
-            self.bench.say(f"layout 2, noted only: {msg}")
+        """Behaviour added in the review rounds: option 1 from fw a69a34b1 / common 06762ba,
+        option 2 from fw 0d046394 / common 1b53f86. The boot stage resets first when jumped to;
+        0x09 and the button hold are ignored on battery; Start and Abort after End answer busy.
+        (Until 22 Dec 2026 option 2 lacked it, and these were only noted there.)"""
+        self.assertTrue(ok, msg)
 
     def assert_reset_after_jump(self, dev1316_before: int) -> None:
         """Left ST's bootloader by its Go (DFU leave): the boot stage was jumped to, so it
@@ -497,16 +492,21 @@ class G1BootStage(BenchCase):
     @case("fwu.g1.wdg_idle", how="P", needs=("classic", "battery"))
     def test_wdg_idle(self):
         """Undocked and idle for 5 minutes, Bluetooth connected: the link never drops."""
+        # The idle time is the bench file's timeouts.wdg_idle_s (default 300). The shortest
+        # that still means something is 90 s: the 10 s watchdog nine times over, and one of
+        # the battery checks that run every 60 s undocked (BATT_INTERVAL_SECS_UNDOCKED).
         import serial
         b = self.bench
+        idle_s = float(b.timeouts.get("wdg_idle_s", 300.0))
+        self.assertGreaterEqual(idle_s, 90.0, "wdg_idle_s under 90 s misses the 60 s battery check")
         b.prompt("Unplug the USB-C cable (the unit runs on its battery).")
         p = serial.Serial(b.cfg.bt_classic_port, 1000000, timeout=3.0)
         try:
             p.write(bytes([GET_FW_VERSION]))
             self.assertEqual(p.read(1), bytes([fwu.BT_ACK]), "no ACK at the start")
             p.read(64)
-            b.say("idle for 5 minutes with the Bluetooth link up")
-            time.sleep(300)
+            b.say(f"idle for {idle_s:.0f} s with the Bluetooth link up")
+            time.sleep(idle_s)
             p.reset_input_buffer()
             p.write(bytes([GET_FW_VERSION]))
             self.assertEqual(p.read(1), bytes([fwu.BT_ACK]), "the link dropped, or the unit reset, while idle")
@@ -819,6 +819,9 @@ class G3UsbUpdate(BenchCase):
         cap = b.capability()
         back = b.release_for(cap)
         self.before = mid
+        with b.usb() as d:         # without the flag the older release is refused (5), nothing changed
+            self.assert_result(fwu.FwuLink(d).start_raw(back.length, back.version, back.crc), fwu.OLDER,
+                               "the older release without allow-older")
         _, out = self.update_usb(back, allow_older=True)
         self.assert_settled(out, b.release_version, fwu.LAST_OK)
         self.assert_invariants(out.status, changed=self.target_locs(cap))
@@ -973,9 +976,12 @@ class G3UsbUpdate(BenchCase):
         too) must start the confirmed slot, and adopt nothing."""
         b = self.bench
         cap = b.capability()
-        dest = self.target_locs(cap).pop()
-        old = b.read_image(dest)
         before = b.snapshot(f"before_start_{how}", full=False)
+        if cap.layout == fwu.LAYOUT_AB:
+            dest = self.target_locs(cap).pop()
+        else:           # the area without the confirmed copy; with none yet, Start backs up into area 1
+            dest = 2 if before.replay.copy_of_confirmed() == 3 else 3
+        old = b.read_image(dest)
         b.say(f"destination before Start: {old.text()}")
         with b.usb() as d:
             fl = fwu.FwuLink(d)
@@ -995,7 +1001,10 @@ class G3UsbUpdate(BenchCase):
         self.assert_settled(out, self.st0.version)
         self.assertEqual(b.capability().running_slot, cap.running_slot, f"Start then {how}: another slot runs")
         snap = b.snapshot(f"start_then_{how}", full=False)
-        if old.valid:
+        if cap.layout == fwu.LAYOUT_COPY_INSTALL:
+            n = [sum(r.type == fb.ADOPT for r in x.records.records) for x in (before, snap)]
+            self.check(n[1] == n[0], f"Start then {how}: an image was adopted")
+        elif old.valid:
             adopts = (self.records_of(before, old.crc).count(fb.ADOPT), self.records_of(snap, old.crc).count(fb.ADOPT))
             self.check(adopts[1] == adopts[0], f"Start then {how}: the destination's old image was adopted")
         else:
@@ -1018,7 +1027,8 @@ class G3UsbUpdate(BenchCase):
             fl.abort()
         b.say(f"first Start: {fwu.RESULTS.get(first.result)}; OK after {busy_s:.1f} s")
         b.ev.log("busy_backup", first=first.result, busy_s=round(busy_s, 1))
-        self.assertIn(first.result, (fwu.BUSY, fwu.OK))
+        # cleared records and a flash from outside: no copy exists, so the first Start must make one
+        self.assertEqual(first.result, fwu.BUSY, "the first Start did not start a backup")
         rp = b.read_records()
         self.assertIsNotNone(fb.replay(2, rp.records).copy_of_confirmed(), "no checked backup copy on record")
 
@@ -1822,9 +1832,15 @@ class G5Recovery(BenchCase):
         # the limit (unit E, 16 Dec 2026: the earlier check of a count of 10 after the entry
         # could never pass). ST's ROM leaves the RTC APB clock off: read clocked.
         b = self.bench
+        # Option 2 has no marker, and does not count a start under a debugger: there the SWD
+        # stays off the unit during the loop, and the app slot's valid image shows afterwards
+        # that it was the limit and not an empty slot.
+        ab = b.cfg.layout == fwu.LAYOUT_AB
         b.flash_file(b.cfg.test_builds["crash_loop"])
         b.hard_reset()
-        seen, end = [], time.monotonic() + b.timeouts["boot_loop"]
+        if not ab:
+            b.release_debug()
+        seen, end = [], time.monotonic() + (b.timeouts["boot_loop"] if ab else 0.0)
         while time.monotonic() < end and not b.dfu_present():
             try:
                 h = b.handoff_clocked()[1]
@@ -1832,15 +1848,20 @@ class G5Recovery(BenchCase):
                     seen.append(h.failed_starts)
             except fwu.FwuError:
                 pass
-        self.assertTrue(b.wait_dfu(True, 10.0), "no ST's DFU after the crash loop")
+        self.assertTrue(b.wait_dfu(True, 10.0 if ab else b.timeouts["boot_loop"]), "no ST's DFU after the crash loop"
+                        + ("" if ab else ": are the starts counted? (they are not with the debugger enabled)"))
         raw, h = b.handoff_clocked()
         b.say(f"start counts seen while looping: {sorted(set(seen))}; after: {h.text()} [{raw}]")
         self.assertTrue(h.valid, "no hand-off block after the crash loop")
         self.assertFalse(h.st_requested, "ST's bootloader was requested: not the boot-loop limit")
-        self.assertTrue(h.st_entered_marker, "the boot stage did not record entering ST's bootloader")
         self.assertEqual(h.failed_starts, 0, "the count was not zeroed on entering ST's bootloader")
-        self.assertGreaterEqual(max(seen, default=0), fb.BOOT_LOOP_LIMIT // 2,
-                                f"the start count was not seen climbing: {sorted(set(seen))}")
+        if ab:
+            self.assertTrue(h.st_entered_marker, "the boot stage did not record entering ST's bootloader")
+            self.assertGreaterEqual(max(seen, default=0), fb.BOOT_LOOP_LIMIT // 2,
+                                    f"the start count was not seen climbing: {sorted(set(seen))}")
+        else:
+            app = b.read_image(1)
+            self.assertTrue(app.valid, f"the app slot has no valid image, so this was not the limit: {app.text()}")
 
     @case("fwu.g5.battery_no_dfu", how="P", needs=("battery",))
     def test_battery_no_dfu(self):
@@ -1950,6 +1971,12 @@ def selected(run: str, cls, fn) -> bool:
         return item in OPTION1 and "P" not in how
     if run == "option1-attended":
         return item in OPTION1 and "P" in how
+    if run == "option2":
+        return item in OPTION2
+    if run == "option2-unattended":
+        return item in OPTION2 and "P" not in how
+    if run == "option2-attended":
+        return item in OPTION2 and "P" in how
     if run == "automated":
         return "P" not in how and "V" not in how and not item.startswith("fwu.g4.")
     if run == "attended":
@@ -2053,7 +2080,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="DEV-1667 firmware update bench suite")
     ap.add_argument("--run", default="first-pass",
                     choices=["first-pass", "automated", "attended", "verdicts", "bluetooth", "all",
-                             "option1", "option1-unattended", "option1-attended"])
+                             "option1", "option1-unattended", "option1-attended",
+                             "option2", "option2-unattended", "option2-attended"])
     ap.add_argument("-k", dest="patterns", action="append", default=[], help="keep items containing this")
     ap.add_argument("--list", action="store_true", help="list the cases and exit")
     ap.add_argument("-v", dest="verbose", action="store_true")

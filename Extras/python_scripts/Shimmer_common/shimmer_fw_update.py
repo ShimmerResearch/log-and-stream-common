@@ -81,8 +81,9 @@ ROUTE_NONE, ROUTE_USB, ROUTE_BT, ROUTE_ST_BOOTLOADER, ROUTE_DOCK = range(5)
 RUNNING_CONFIRMED, RUNNING_TRIAL, RUNNING_UNKNOWN = 0, 1, 2
 
 # The floor per layout, as shimmer_fwu_session.h has it (FWU_MIN_IMAGE_VERSION): option 1
-# (A/B) v1.01.030 from fw 5407f7aa / common 6ac6cfc; option 2 (copy-install) still v1.01.028.
-FLOORS = {LAYOUT_AB: (1, 1, 30), LAYOUT_COPY_INSTALL: (1, 1, 28)}
+# (A/B) v1.01.030 from fw 5407f7aa / common 6ac6cfc; option 2 (copy-install) v1.01.032 from
+# fw 0d046394 / common 1b53f86.
+FLOORS = {LAYOUT_AB: (1, 1, 30), LAYOUT_COPY_INSTALL: (1, 1, 32)}
 FLOOR = FLOORS[LAYOUT_AB]
 
 # --- flash layout (shimmer_fwu_layout.h, both layouts) ---------------------------
