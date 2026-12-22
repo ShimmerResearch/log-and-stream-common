@@ -273,7 +273,10 @@ backup-domain reset clears the registers. The firmware's LSE recovery
 before and puts it back after; a flat battery, a switch-off or a tamper event
 clears it for good. The block then reads as invalid and the next start uses
 defaults: no request, a count of 0. The firmware's own backup registers are 0
-and 19 ([timekeeping](SHIMMER3_TIMEKEEPING.md)).
+and 19 ([timekeeping](SHIMMER3_TIMEKEEPING.md)) and 18 (the Bluetooth
+advertising-start reboot count, DEV-1824). The reboots that count makes, like
+the Bluetooth module-restart reboot, are planned resets and wait while an update
+session is open.
 
 `scripts/fwu_make_images.py` (firmware repository) stamps the firmware's
 header with its length and CRC and writes `LogAndStream_Shimmer3R_update.hex`
