@@ -24,8 +24,8 @@ import serial
 from rig import dock
 from rig.dock import (BAD_ARG, BAD_CMD, BAD_CRC, CMD_GET, CMD_SET, COMP_BAT, COMP_BLUETOOTH,
                       COMP_D_ACCEL, COMP_DAUGHTER_CARD, COMP_GSR, COMP_SHIMMER, COMP_TEST, PROP_BAT_VALUE,
-                      PROP_BT_VER, PROP_CARD_ID, PROP_CARD_MEM, PROP_CURR_TIME, PROP_ENTER_BOOTLOADER,
-                      PROP_GPIO_EXTERNAL, PROP_INFOMEM, PROP_LED0_STATE, PROP_MAC, PROP_RWC_CFG_TIME, PROP_VER,
+                      PROP_BT_VER, PROP_CALIB_DUMP, PROP_CARD_ID, PROP_CARD_MEM, PROP_CURR_TIME,
+                      PROP_ENTER_BOOTLOADER, PROP_GPIO_EXTERNAL, PROP_INFOMEM, PROP_LED0_STATE, PROP_MAC, PROP_RWC_CFG_TIME, PROP_VER,
                       TICKS_PER_S, frame)
 
 S3R, S3 = "shimmer3r", "shimmer3"
@@ -195,6 +195,30 @@ def gets(w: Walk, mac: str | None, version: str | None) -> dict:
         w.got.add("GPIO_EXTERNAL")
         w.check(len(r.data) == 1 and r.data[0] <= dock.GPIO_EXT_NOT_READ,
                 f"GPIO_EXTERNAL gave {r.data.hex()}, expected one byte 0-2")
+
+    # The calibration image in RAM, and whether undocking will write it over the
+    # card's file (§4.5): a flags byte and a change count lead every reply.
+    # Firmware from before the request answers BAD_CMD, and the note's GET count
+    # is then one fewer.
+    r = d.request(CMD_GET, COMP_SHIMMER, PROP_CALIB_DUMP, struct.pack("<BH", 0, 0))
+    seen["calib_dump"] = r.code == dock.CMD_RSP
+    if r.code != BAD_CMD and w.check(
+            r.code == dock.CMD_RSP and (r.comp, r.prop) == (COMP_SHIMMER, PROP_CALIB_DUMP),
+            f"CALIB_DUMP gave {r.name} {r.comp:#x}/{r.prop:#x}"):
+        w.got.add("CALIB_DUMP")
+        if w.check(len(r.data) == 2 and not r.data[0] & ~dock.CALIB_DUMP_FLAG_RAM_NEWER & 0xFF,
+                   f"CALIB_DUMP of length 0 gave {r.data.hex()}, expected the flags (bit 0 only) and the count"):
+            seen["calib_flags"] = r.data[0]
+            flags, image = d.read_calib_dump()
+            declared = struct.unpack_from("<H", image)[0]
+            w.check(declared <= dock.CALIB_RAM_SIZE - 2,
+                    f"the calibration image declares {declared} bytes, more than the RAM holds")
+            w.check(d.calib_dump_page(100, 100)[2] == image[100:200],
+                    "CALIB_DUMP (100 at 100) differs from the image")
+            w.check(d.calib_dump_page(dock.CALIB_RAM_SIZE - 1, 1)[2] == image[-1:],
+                    "CALIB_DUMP's last byte differs")
+            if flags & dock.CALIB_DUMP_FLAG_RAM_NEWER:
+                w.facts.append("calibration RAM newer than the card")
     return seen
 
 
@@ -256,6 +280,15 @@ def errors(w: Walk, seen: dict) -> None:
     # Firmware without the request never gets as far as its LEN.
     w.expect("GET GPIO_EXTERNAL with a byte too many", frame(G, COMP_SHIMMER, PROP_GPIO_EXTERNAL, b"\x00"),
              BAD_ARG if seen.get("gpio_external") else BAD_CMD)
+    # CALIB_DUMP's SET only clears the flag. Each refused one is chosen so that
+    # a firmware which wrongly took it would leave the flag as it is: the flag's
+    # own value 1 while it is set, a clear with a byte too many while it is not.
+    calib = BAD_ARG if seen.get("calib_dump") else BAD_CMD
+    if seen.get("calib_flags", 0) & dock.CALIB_DUMP_FLAG_RAM_NEWER:
+        w.expect("SET CALIB_DUMP 1 (only 0 clears)", frame(S, COMP_SHIMMER, PROP_CALIB_DUMP, b"\x01"), calib)
+    else:
+        w.expect("SET CALIB_DUMP with a byte too many", frame(S, COMP_SHIMMER, PROP_CALIB_DUMP, b"\x00\x00"),
+                 calib)
     w.expect("SET RWC_CFG_TIME with 7 bytes", frame(S, COMP_SHIMMER, PROP_RWC_CFG_TIME, bytes(7)), BAD_ARG)
     w.expect("SET RWC_CFG_TIME with 9 bytes", frame(S, COMP_SHIMMER, PROP_RWC_CFG_TIME, bytes(9)), BAD_ARG)
 
@@ -271,6 +304,10 @@ def errors(w: Walk, seen: dict) -> None:
     for length, offset in [(129, 0), (1, 2032), (2, 2031)]:
         w.expect(f"GET CARD_MEM {length} at {offset}",
                  frame(G, COMP_DAUGHTER_CARD, PROP_CARD_MEM, rng(length, offset)), BAD_ARG)
+    size = dock.CALIB_RAM_SIZE
+    for length, offset in [(129, 0), (1, size), (2, size - 1)]:
+        w.expect(f"GET CALIB_DUMP {length} at {offset}",
+                 frame(G, COMP_SHIMMER, PROP_CALIB_DUMP, rng(length, offset)), calib)
     w.expect("SET INFOMEM 1 at 512", frame(S, COMP_SHIMMER, PROP_INFOMEM, rng(1, 512) + im[-1:]), BAD_ARG)
     w.expect("SET INFOMEM 2 at 511", frame(S, COMP_SHIMMER, PROP_INFOMEM, rng(2, 511) + im[-1:] + b"\xFF"), BAD_ARG)
     w.expect("SET CARD_ID 2 at 15",
@@ -278,11 +315,11 @@ def errors(w: Walk, seen: dict) -> None:
     w.expect("SET CARD_MEM of length 0", frame(S, COMP_DAUGHTER_CARD, PROP_CARD_MEM, rng(0, 0)), BAD_ARG)
     w.expect("SET CARD_MEM 2 at 2031",
              frame(S, COMP_DAUGHTER_CARD, PROP_CARD_MEM, rng(2, 2031) + eeprom[-1:] + b"\xFF"), BAD_ARG)
-    arg_lengths(w)
+    arg_lengths(w, seen)
 
 
-def arg_lengths(w: Walk) -> None:
-    """The variable-length GETs - INFOMEM, CARD_ID and CARD_MEM - sent with a LEN
+def arg_lengths(w: Walk, seen: dict) -> None:
+    """The variable-length GETs - INFOMEM, CARD_ID, CARD_MEM and CALIB_DUMP - sent with a LEN
     that does not match their arguments: none, one byte short, one byte over.
 
     Each must be refused with BAD_ARG, as the fixed-length properties are
@@ -299,14 +336,17 @@ def arg_lengths(w: Walk) -> None:
     configuration or the expansion-board EEPROM on firmware without the check.
     """
     G = CMD_GET
-    for comp, prop, label, args, over in [(COMP_SHIMMER, PROP_INFOMEM, "INFOMEM", 3, 1),
-                                          (COMP_DAUGHTER_CARD, PROP_CARD_ID, "CARD_ID", 2, 2),
-                                          (COMP_DAUGHTER_CARD, PROP_CARD_MEM, "CARD_MEM", 3, 1)]:
+    # Firmware without CALIB_DUMP never gets as far as its LEN.
+    calib = BAD_ARG if seen.get("calib_dump") else BAD_CMD
+    for comp, prop, label, args, over, code in [(COMP_SHIMMER, PROP_INFOMEM, "INFOMEM", 3, 1, BAD_ARG),
+                                                (COMP_DAUGHTER_CARD, PROP_CARD_ID, "CARD_ID", 2, 2, BAD_ARG),
+                                                (COMP_DAUGHTER_CARD, PROP_CARD_MEM, "CARD_MEM", 3, 1, BAD_ARG),
+                                                (COMP_SHIMMER, PROP_CALIB_DUMP, "CALIB_DUMP", 3, 1, calib)]:
         # A real request's arguments, one byte at a time: 1 byte to read from offset 0.
         real = bytes([1, 0, 0])[:args]
         for data, how in [(b"", "no arguments"), (real[:-1], "one argument byte short"),
                           (real + bytes(over), f"{'one argument byte' if over == 1 else f'{over} argument bytes'} over")]:
-            w.expect(f"GET {label} with {how} (LEN {2 + len(data)})", frame(G, comp, prop, data), BAD_ARG)
+            w.expect(f"GET {label} with {how} (LEN {2 + len(data)})", frame(G, comp, prop, data), code)
     w.expect("GET CARD_ID with a 2-byte offset (LEN 5, as pyshimmer sends it)",
              frame(G, COMP_DAUGHTER_CARD, PROP_CARD_ID, struct.pack("<BH", 0, 0)), dock.CMD_RSP)
 
@@ -403,6 +443,15 @@ def sets(w: Walk, seen: dict) -> None:
     region = seen["eeprom"][:16]
     d.write_card_mem(region, 0)
     w.check(d.read_card_mem(0, 16) == region, "CARD_MEM 0-15 does not read back after rewriting it")
+
+    # The calibration flag's clear, sent only while the flag is already clear.
+    # Set, it marks a calibration written over Bluetooth that undocking will
+    # file, and clearing it would lose that calibration.
+    if seen.get("calib_dump") and seen.get("calib_flags") == 0:
+        w.wrote.add("CALIB_DUMP")
+        d.clear_calib_ram_newer()
+        w.check(not d.calib_dump_page()[0] & dock.CALIB_DUMP_FLAG_RAM_NEWER,
+                "CALIB_DUMP's flag is set after clearing it")
 
 
 def bootloader_cancel(w: Walk, recover: Callable[[], str] | None) -> None:

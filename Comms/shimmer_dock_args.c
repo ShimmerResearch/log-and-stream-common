@@ -16,6 +16,8 @@
 #define ARGS_CARD_ID    2U /* length, offset (1 byte) */
 #define ARGS_CARD_MEM   3U /* length, offset (2 bytes) */
 #define ARGS_BOOTLOADER 1U /* seconds */
+#define ARGS_CALIB_DUMP 3U /* GET: length, offset (2 bytes) */
+#define ARGS_CALIB_CLR  1U /* SET: the flags to leave, only 0 */
 
 /* A SET with `args` bytes of length and offset, then that many data bytes. */
 static uint8_t setLenOk(uint8_t len, uint8_t args, uint8_t dataLen)
@@ -30,6 +32,10 @@ uint8_t ShimDock_isArgLenOk(uint8_t action, uint8_t comp, uint8_t prop, uint8_t 
     if (comp == UART_COMP_SHIMMER && prop == UART_PROP_INFOMEM)
     {
       return len == LEN_HEAD + ARGS_INFOMEM;
+    }
+    if (comp == UART_COMP_SHIMMER && prop == UART_PROP_CALIB_DUMP)
+    {
+      return len == LEN_HEAD + ARGS_CALIB_DUMP;
     }
     if (comp == UART_COMP_DAUGHTER_CARD && prop == UART_PROP_CARD_ID)
     {
@@ -49,6 +55,10 @@ uint8_t ShimDock_isArgLenOk(uint8_t action, uint8_t comp, uint8_t prop, uint8_t 
     if (comp == UART_COMP_SHIMMER && prop == UART_PROP_INFOMEM)
     {
       return setLenOk(len, ARGS_INFOMEM, firstArg);
+    }
+    if (comp == UART_COMP_SHIMMER && prop == UART_PROP_CALIB_DUMP)
+    {
+      return len == LEN_HEAD + ARGS_CALIB_CLR;
     }
 #if defined(SHIMMER3R)
     if (comp == UART_COMP_SHIMMER && prop == UART_PROP_ENTER_BOOTLOADER)
