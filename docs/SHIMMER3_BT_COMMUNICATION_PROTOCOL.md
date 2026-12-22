@@ -337,11 +337,12 @@ with the stored `0x07` and works, and the firmware then stores that image's own
 flags.
 
 > `shimmer3r-firmware` `Shimmer_Driver/CYW20820/CYW20820.c`: the
-> `START_BT_ADVERTISING` boot stage (`bt_set_parameters`), `BT_sbtpFlags()`, and
-> the `EZS_IDX_RSP_BT_SET_PARAMETERS` handler for the resend. Earlier Shimmer3R
-> firmware sets the flags to 1 (sniff disable only) on v1.4.17+, and firmware
-> before November 2026 never sets F=4. **Not in the pinned `shimmer3r-firmware`
-> revision**: see
+> `STORE_BT_FLAGS` boot stage (`bt_set_parameters`), which also runs on a unit in
+> SD sync mode, `BT_sbtpFlags()`, and the `EZS_IDX_RSP_BT_SET_PARAMETERS` handler
+> for the resend. Firmware without that stage stores the flags in
+> `START_BT_ADVERTISING`. Earlier Shimmer3R firmware sets the flags to 1 (sniff
+> disable only) on v1.4.17+, and firmware before November 2026 never sets F=4.
+> **Not in the pinned `shimmer3r-firmware` revision**: see
 > [Still unverified](#still-unverified--not-found-in-code).
 
 **Module status strings (Shimmer3).** The RN41/RN42/RN4678 modules can be
@@ -487,6 +488,10 @@ the module stops serving a BLE link that is already up, and the link times out.
 With a stream started as soon as the link was up, 9 of 10 power-ons lost it, all
 within 20 ms of the same moment after the boot message (v1.4.16.16). A link made
 after that moment is not affected.
+
+If the module stops answering or restarts while advertising starts, the unit
+restarts itself to set the module up again. It does so at most twice in a row,
+and not during a recording.
 
 **Firmware without the delay can be connected to about 3.5 s sooner, before that
 moment.** With such firmware, wait until about 8 s after power-on before
