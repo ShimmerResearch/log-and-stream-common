@@ -28,21 +28,17 @@
 #include "stm32u5xx_hal_uart.h"
 #include "ux_device_cdc_acm.h"
 #endif
-#define EN_CALIB_DUMP_RSP 0
 
 volatile uint8_t uartSteps, uartArgSize, uartArg2Wait, uartCrc2Wait, uartAction;
 volatile uint8_t dockRxBuf[UART_DATA_LEN_MAX];
 volatile uint8_t uartSendRspMac, uartSendRspVer, uartSendRspBat,
-    uartSendRspRtcConfigTime, uartSendRspCurrentTime, uartSendRspGdi,
-    uartSendRspGdm, uartSendRspGim, uartSendRspBtVer, uartSendRspGpioExt,
+    uartSendRspRtcConfigTime, uartSendRspCurrentTime, uartSendRspGdi, uartSendRspGdm,
+    uartSendRspGim, uartSendRspBtVer, uartSendRspGpioExt, uartSendRspCalibDump,
     uartSendRspAck, uartSendRspBadCmd, uartSendRspBadArg, uartSendRspBadCrc;
-#if EN_CALIB_DUMP_RSP
-uint8_t uartSendRspCalibDump;
-#endif
 uint8_t uartRespBuf[UART_RSP_PACKET_SIZE];
 
-uint8_t uartDcMemLength, uartInfoMemLength;
-uint16_t uartDcMemOffset, uartInfoMemOffset;
+uint8_t uartDcMemLength, uartInfoMemLength, uartCalibRamLength;
+uint16_t uartDcMemOffset, uartInfoMemOffset, uartCalibRamOffset;
 volatile uint64_t uartTimeStart;
 
 void ShimDock_resetVariables(void)
@@ -65,9 +61,7 @@ void ShimDock_resetVariables(void)
   uartSendRspGdi = 0;
   uartSendRspGdm = 0;
   uartSendRspGim = 0;
-#if EN_CALIB_DUMP_RSP
   uartSendRspCalibDump = 0;
-#endif
   uartSendRspBtVer = 0;
   uartSendRspGpioExt = 0;
 
@@ -272,8 +266,9 @@ void ShimDock_processCmd(void)
                 uartSendRspBadArg = 1;
               }
               break;
-#if EN_CALIB_DUMP_RSP
             case UART_PROP_CALIB_DUMP:
+              /* The bounds ShimCalib_ramRead() and Bluetooth's GET_CALIB_DUMP
+               * have. Length 0 is a read of the two leading bytes alone. */
               uartCalibRamLength = dockRxBuf[UART_RXBUF_DATA];
               uartCalibRamOffset = (uint16_t) dockRxBuf[UART_RXBUF_DATA + 1]
                   + (((uint16_t) dockRxBuf[UART_RXBUF_DATA + 2]) << 8);
@@ -288,7 +283,6 @@ void ShimDock_processCmd(void)
                 uartSendRspBadArg = 1;
               }
               break;
-#endif
             default:
               uartSendRspBadCmd = 1;
               break;
@@ -418,20 +412,14 @@ void ShimDock_processCmd(void)
                 uartSendRspBadArg = 1;
               }
               break;
-#if EN_CALIB_DUMP_RSP
             case UART_PROP_CALIB_DUMP:
-              uartCalibRamLength = dockRxBuf[UART_RXBUF_DATA];
-              uartCalibRamOffset = (uint16_t) dockRxBuf[UART_RXBUF_DATA + 1]
-                  + (((uint16_t) dockRxBuf[UART_RXBUF_DATA + 2]) << 8);
-              if ((uartCalibRamLength <= 128)
-                  && (uartCalibRamOffset <= SHIMMER_CALIB_RAM_MAX - 1)
-                  && (uartCalibRamLength + uartCalibRamOffset <= SHIMMER_CALIB_RAM_MAX))
+              /* The host has written the card's calibration file, so it is
+               * current: undocking loads it rather than writing the RAM image
+               * over it. Only a clear: the image is written over Bluetooth,
+               * not over the dock. */
+              if (dockRxBuf[UART_RXBUF_DATA] == 0)
               {
-                if (ShimmerCalib_ramWrite(dockRxBuf + UART_RXBUF_DATA + 3,
-                        uartCalibRamLength, uartCalibRamOffset)
-                    == 1)
-                {
-                }
+                ShimConfig_setRamCalibFlag(0);
                 uartSendRspAck = 1;
               }
               else
@@ -439,7 +427,6 @@ void ShimDock_processCmd(void)
                 uartSendRspBadArg = 1;
               }
               break;
-#endif
 #if defined(SHIMMER3R)
             case UART_PROP_ENTER_BOOTLOADER:
               /* Cancel any pending reboot-to-bootloader operation */
@@ -671,22 +658,28 @@ void ShimDock_sendRsp(void)
     }
     uart_resp_len += uartInfoMemLength;
   }
-#if EN_CALIB_DUMP_RSP
   else if (uartSendRspCalibDump)
   {
     uartSendRspCalibDump = 0;
     *(uartRespBuf + uart_resp_len++) = '$';
     *(uartRespBuf + uart_resp_len++) = UART_RESPONSE;
-    *(uartRespBuf + uart_resp_len++) = uartCalibRamLength + 2;
+    *(uartRespBuf + uart_resp_len++) = 2U + UART_CALIB_LEAD_LEN + uartCalibRamLength;
     *(uartRespBuf + uart_resp_len++) = UART_COMP_SHIMMER;
     *(uartRespBuf + uart_resp_len++) = UART_PROP_CALIB_DUMP;
+    /* The image in RAM, which is what undocking writes to the card while the
+     * flag is set, so a host reads what will be filed. Each page carries the
+     * flag and the count, so a host paging the image sees a Bluetooth write
+     * that lands between two of its reads. At most 7 + 128 bytes, then the
+     * CRC: inside UART_RSP_PACKET_SIZE. */
+    *(uartRespBuf + uart_resp_len++)
+        = ShimConfig_getRamCalibFlag() ? UART_CALIB_RAM_NEWER : 0U;
+    *(uartRespBuf + uart_resp_len++) = ShimCalib_getRamChangeCount();
     if ((uartCalibRamLength + uart_resp_len) < UART_RSP_PACKET_SIZE)
     {
-      InfoMem_readCalib(uartRespBuf + uart_resp_len, uartCalibRamOffset, uartCalibRamLength);
+      ShimCalib_ramRead(uartRespBuf + uart_resp_len, uartCalibRamLength, uartCalibRamOffset);
     }
     uart_resp_len += uartCalibRamLength;
   }
-#endif
   else if (uartSendRspBtVer)
   {
     uartSendRspBtVer = 0;

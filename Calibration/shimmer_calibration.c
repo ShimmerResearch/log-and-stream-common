@@ -43,6 +43,13 @@ uint8_t ShimCalib_findLength(sc_t *sc1);
 uint8_t shimmerCalib_ram[SHIMMER_CALIB_RAM_MAX], shimmerCalib_macId[5],
     shimmerCalib_ramTemp[SHIMMER_CALIB_RAM_MAX];
 uint16_t shimmerCalib_ramLen, shimmerCalib_ramTempLen, shimmerCalib_ramTempMax;
+/* ShimCalib_getRamChangeCount() */
+static uint8_t shimmerCalib_ramChangeCount;
+
+uint8_t ShimCalib_getRamChangeCount(void)
+{
+  return shimmerCalib_ramChangeCount;
+}
 
 void ShimCalib_init(void)
 {
@@ -52,6 +59,7 @@ void ShimCalib_init(void)
   shimmerCalib_macId[4] = 0;
 
   memset(shimmerCalib_ram, 0, SHIMMER_CALIB_RAM_MAX);
+  shimmerCalib_ramChangeCount++;
   shimmerCalib_ram[SC_OFFSET_LENGTH_L] = shimmerCalib_ramLen & 0xff;
   shimmerCalib_ram[SC_OFFSET_LENGTH_H] = (shimmerCalib_ramLen >> 8) & 0xff;
   ShimCalib_initVer();
@@ -326,6 +334,9 @@ uint8_t ShimCalib_file2Ram(void)
   ShimSdPower_acquire(SD_HOLD_CALIB_FILE);
   ret = ShimCalib_file2RamFromCard();
   ShimSdPower_release(SD_HOLD_CALIB_FILE);
+  /* Counted whatever the result: a read that fails part way has already
+   * cleared the image. */
+  shimmerCalib_ramChangeCount++;
   return ret;
 }
 
@@ -368,6 +379,7 @@ uint8_t ShimCalib_singleSensorWrite(const sc_t *sc1)
       //setup RTC time as calib timestamp
       memcpy(shimmerCalib_ram + cnt + SC_OFFSET_SENSOR_TIMESTAMP, sc1->ts, SC_TIMESTAMP_LENGTH);
       memcpy(shimmerCalib_ram + cnt + SC_OFFSET_SENSOR_DATA, sc1->data.raw, copyLen);
+      shimmerCalib_ramChangeCount++;
       sensor_found = 1;
       break;
     }
@@ -386,6 +398,7 @@ uint8_t ShimCalib_singleSensorWrite(const sc_t *sc1)
         SC_OFFSET_SENSOR_DATA + sc1->data_len);
     shimmerCalib_ramLen += SC_OFFSET_SENSOR_DATA + sc1->data_len;
     *(uint16_t *) shimmerCalib_ram = min(shimmerCalib_ramLen, SHIMMER_CALIB_RAM_MAX - 2);
+    shimmerCalib_ramChangeCount++;
   }
   return 0;
 }
@@ -532,6 +545,7 @@ uint8_t ShimCalib_ramWrite(const uint8_t *buf, uint8_t length, uint16_t offset)
   if (shimmerCalib_ramTempLen >= shimmerCalib_ramTempMax)
   {
     memcpy(shimmerCalib_ram, shimmerCalib_ramTemp, shimmerCalib_ramTempMax);
+    shimmerCalib_ramChangeCount++;
 
     ShimCalib_initVer();
     ShimCalib_ramTempInit();

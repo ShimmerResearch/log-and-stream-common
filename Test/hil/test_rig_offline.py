@@ -2716,13 +2716,16 @@ class DockArgLengths(unittest.TestCase):
     """dock_protocol.arg_lengths: which frames it sends, and how it judges the replies."""
 
     class Link:
-        """Answers as firmware with the DEV-1279 check does, or with data to everything."""
+        """Answers as firmware with the DEV-1279 check does, or with data to everything.
+        Without CALIB_DUMP (before DEV-1826), its requests are BAD_CMD."""
 
-        def __init__(self, checks):
-            self.checks, self.sent = checks, []
+        def __init__(self, checks, calib_dump=True):
+            self.checks, self.calib_dump, self.sent = checks, calib_dump, []
 
         def exchange(self, raw, timeout_s=None):
             self.sent.append(raw)
+            if (raw[3], raw[4]) == (dock.COMP_SHIMMER, dock.PROP_CALIB_DUMP) and not self.calib_dump:
+                return dock.Reply(dock.BAD_CMD)
             pyshimmer_card_id = (raw[3], raw[4], raw[2]) == (dock.COMP_DAUGHTER_CARD, dock.PROP_CARD_ID, 5)
             if self.checks and not pyshimmer_card_id:
                 return dock.Reply(dock.BAD_ARG)
@@ -2731,10 +2734,10 @@ class DockArgLengths(unittest.TestCase):
         def request(self, cmd, comp, prop, data=b""):
             return dock.Reply(dock.CMD_RSP, comp, prop, bytes(7))
 
-    def walk(self, checks):
+    def walk(self, checks, calib_dump=True):
         from rig import dock_protocol
-        w = dock_protocol.Walk(self.Link(checks), dock_protocol.S3)
-        dock_protocol.arg_lengths(w)
+        w = dock_protocol.Walk(self.Link(checks, calib_dump), dock_protocol.S3)
+        dock_protocol.arg_lengths(w, {"calib_dump": calib_dump})
         return w
 
     def test_each_variable_length_get_is_sent_short_and_long(self):
@@ -2748,6 +2751,9 @@ class DockArgLengths(unittest.TestCase):
                                 (2, dock.COMP_DAUGHTER_CARD, dock.PROP_CARD_MEM),
                                 (4, dock.COMP_DAUGHTER_CARD, dock.PROP_CARD_MEM),
                                 (6, dock.COMP_DAUGHTER_CARD, dock.PROP_CARD_MEM),
+                                (2, dock.COMP_SHIMMER, dock.PROP_CALIB_DUMP),
+                                (4, dock.COMP_SHIMMER, dock.PROP_CALIB_DUMP),
+                                (6, dock.COMP_SHIMMER, dock.PROP_CALIB_DUMP),
                                 (5, dock.COMP_DAUGHTER_CARD, dock.PROP_CARD_ID)])
         self.assertTrue(all(f[1] == dock.CMD_GET for f in w.link.sent), "only GETs: a short SET writes stale bytes")
         self.assertEqual(w.failures, [])
@@ -2758,8 +2764,16 @@ class DockArgLengths(unittest.TestCase):
 
     def test_an_answer_with_data_is_a_failure(self):
         w = self.walk(checks=False)
-        self.assertEqual(len(w.failures), 9)
+        self.assertEqual(len(w.failures), 12)
         self.assertIn("GET INFOMEM with no arguments (LEN 2): RSP, expected BAD_ARG", w.failures[0])
+
+    def test_firmware_without_calib_dump_is_held_to_bad_cmd(self):
+        self.assertEqual(self.walk(checks=True, calib_dump=False).failures, [])
+        # A firmware that has it but is taken for one without: its BAD_ARGs are caught.
+        from rig import dock_protocol
+        w = dock_protocol.Walk(self.Link(True, True), dock_protocol.S3)
+        dock_protocol.arg_lengths(w, {"calib_dump": False})
+        self.assertIn("GET CALIB_DUMP with no arguments (LEN 2): BAD_ARG, expected BAD_CMD", w.failures)
 
 
 def _fleet_module():

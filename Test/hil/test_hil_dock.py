@@ -65,6 +65,8 @@ class FirmwareModel:
     honours_cancel = True           # ENTER_BOOTLOADER 0 cancels a pending reboot
     checks_arg_len = True           # the LEN check before dispatch (Comms/shimmer_dock_args.c, DEV-1279)
     has_gpio_external = True        # GET GPIO_EXTERNAL, pin 10 (firmware before it answers BAD_CMD)
+    has_calib_dump = True           # GET/SET CALIB_DUMP, DEV-1826 (firmware before it answers BAD_CMD)
+    clears_on_any_value = False     # SET CALIB_DUMP takes any value as a clear, not only 0
 
     def __init__(self, clock: FakeTime, platform: str = "shimmer3r", card=(48, 6, 0)):
         self.clock = clock
@@ -87,6 +89,11 @@ class FirmwareModel:
         self.silent_after = None                        # stop answering after this many frames
         self.frames = []                                # (cmd, comp, prop) of each one processed
         self.pin10 = bytes([1])                         # nothing sinks pin 10: high with the pull-up
+        self.calib_ram = bytearray(dock.CALIB_RAM_SIZE)  # a 300-byte dump, then zeros
+        self.calib_ram[0:2] = struct.pack("<H", 298)
+        self.calib_ram[2:300] = bytes((i * 11) & 0xFF for i in range(298))
+        self.calib_flags = 0                            # no Bluetooth write while docked
+        self.calib_count = 7
 
     # --- the serial side -----------------------------------------------------
 
@@ -181,8 +188,12 @@ class FirmwareModel:
         """ShimDock_isArgLenOk: the LEN each variable-length request must carry."""
         if cmd == dock.CMD_GET:
             want = {(1, 6): {5}, (3, 2): {4, 5}, (3, 3): {5}}.get((comp, prop))
+            if (comp, prop) == (1, 0x0D) and self.has_calib_dump:
+                want = {5}
             return want is None or n in want
         if (comp, prop) == (1, 9) and self.platform == "shimmer3r":
+            return n == 3
+        if (comp, prop) == (1, 0x0D) and self.has_calib_dump:
             return n == 3
         if comp == dock.COMP_TEST:
             return n == 2
@@ -210,6 +221,24 @@ class FirmwareModel:
         if not self.has_gpio_external:
             return self._reply(self.unknown_code)
         self._fixed(n, 2, c, p, self.pin10)
+
+    def _get_01_0d(self, c, p, n, d):
+        if not self.has_calib_dump:
+            return self._reply(self.unknown_code)
+        length, offset = d[0], d[1] | d[2] << 8
+        size = dock.CALIB_RAM_SIZE
+        if length <= 128 and offset <= size - 1 and length + offset <= size:
+            return self._reply(dock.CMD_RSP, c, p, bytes([self.calib_flags, self.calib_count])
+                               + bytes(self.calib_ram[offset:offset + length]))
+        self._reply(BAD_ARG)
+
+    def _set_01_0d(self, c, p, n, d):
+        if not self.has_calib_dump:
+            return self._reply(self.unknown_code)
+        if d[0] == 0 or self.clears_on_any_value:
+            self.calib_flags = 0
+            return self._reply(ACK)
+        self._reply(BAD_ARG)
 
     def _get_01_06(self, c, p, n, d):
         length, offset = d[0], d[1] | d[2] << 8
@@ -305,7 +334,7 @@ class Walks(unittest.TestCase):
         infomem, eeprom = bytes(m.infomem), bytes(m.eeprom)
         note, failures = self.run_walk(m)
         self.assertEqual(failures, [])
-        self.assertIn("USB CDC: 10 GETs, 4 SETs, 58 errors, 4 framing", note)
+        self.assertIn("USB CDC: 11 GETs, 5 SETs, 65 errors, 4 framing", note)
         self.assertIn("card SR48-6-0", note)
         self.assertIn("clock -3.2 s", note)
         self.assertIn("pipelined: VER+MAC", note)
@@ -320,14 +349,57 @@ class Walks(unittest.TestCase):
         m.version = (3, 3, 1, 1, 22)
         note, failures = self.run_walk(m)
         self.assertEqual(failures, [])
-        self.assertIn("10 GETs, 3 SETs, 59 errors", note)
+        self.assertIn("11 GETs, 4 SETs, 66 errors", note)
         sets = [f for f in m.frames if f and f[0] == dock.CMD_SET and f[2] == dock.PROP_ENTER_BOOTLOADER]
         self.assertEqual(len(sets), 1, "a Shimmer3 should be sent ENTER_BOOTLOADER once, to be refused")
 
     def test_firmware_without_the_pin_10_request_passes_with_a_get_fewer(self):
         note, failures = self.run_walk(self.model(has_gpio_external=False))
         self.assertEqual(failures, [])
-        self.assertIn("9 GETs, 4 SETs, 58 errors", note)
+        self.assertIn("10 GETs, 5 SETs, 65 errors", note)
+
+    def test_firmware_without_the_calibration_request_passes_with_a_get_and_a_set_fewer(self):
+        m = self.model(has_calib_dump=False)
+        note, failures = self.run_walk(m)
+        self.assertEqual(failures, [])
+        self.assertIn("10 GETs, 4 SETs, 65 errors", note)
+
+    def test_a_pending_calibration_is_read_and_not_cleared(self):
+        m = self.model()
+        m.calib_flags = dock.CALIB_DUMP_FLAG_RAM_NEWER
+        note, failures = self.run_walk(m)
+        self.assertEqual(failures, [])
+        self.assertIn("11 GETs, 4 SETs, 65 errors", note)
+        self.assertIn("calibration RAM newer than the card", note)
+        self.assertEqual(m.calib_flags, dock.CALIB_DUMP_FLAG_RAM_NEWER, "the walk cleared a pending calibration")
+
+    def test_a_clear_that_takes_any_value_is_caught_and_changes_nothing(self):
+        m = self.model(clears_on_any_value=True)
+        m.calib_flags = dock.CALIB_DUMP_FLAG_RAM_NEWER
+        _, failures = self.run_walk(m)
+        self.assertIn("SET CALIB_DUMP 1 (only 0 clears): ACK, expected BAD_ARG", failures)
+
+    def test_reserved_calibration_flags_are_caught(self):
+        m = self.model()
+        m.calib_flags = 0x02
+        _, failures = self.run_walk(m)
+        self.assertIn("CALIB_DUMP of length 0 gave 0207, expected the flags (bit 0 only) and the count", failures)
+
+    def test_a_calibration_image_that_changes_while_read_is_read_again(self):
+        m = self.model()
+        d = link_to(m)
+        pages = []
+        real = m._get_01_0d
+
+        def bump_once(c, p, n, data):
+            pages.append(data[1] | data[2] << 8)
+            if len(pages) == 3:
+                m.calib_count += 1      # a Bluetooth write between pages
+            real(c, p, n, data)
+        m._get_01_0d = bump_once
+        flags, image = d.read_calib_dump()
+        self.assertEqual(image, bytes(m.calib_ram))
+        self.assertGreater(len(pages), 1 + dock.CALIB_RAM_SIZE // dock.CALIB_DUMP_CHUNK, "it was not read again")
 
     def test_each_pin_10_value_passes_and_anything_else_is_caught(self):
         for value in (0, 1, 2):
@@ -335,7 +407,7 @@ class Walks(unittest.TestCase):
             m.pin10 = bytes([value])
             note, failures = self.run_walk(m)
             self.assertEqual(failures, [], value)
-            self.assertIn("10 GETs", note)
+            self.assertIn("11 GETs", note)
         m = self.model()
         m.pin10 = bytes([3])
         _, failures = self.run_walk(m)
@@ -454,6 +526,14 @@ class Replies(unittest.TestCase):
         m.has_gpio_external = False
         with self.assertRaisesRegex(dock.DockError, "bad command"):
             d.gpio_external()
+        m.calib_flags = dock.CALIB_DUMP_FLAG_RAM_NEWER
+        self.assertEqual(d.calib_dump_page(), (1, 7, b""))
+        self.assertEqual(d.read_calib_dump(), (1, bytes(m.calib_ram)))
+        d.clear_calib_ram_newer()
+        self.assertEqual(d.calib_dump_page()[0], 0)
+        m.has_calib_dump = False
+        with self.assertRaisesRegex(dock.DockError, "bad command"):
+            d.calib_dump_page()
 
 
 if __name__ == "__main__":

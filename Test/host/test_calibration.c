@@ -717,6 +717,83 @@ static void test_ram_write_multi_chunk(void)
 }
 
 /*
+ * The change count the dock's CALIB_DUMP reply carries (DEV-1826). A host pages
+ * the image 128 bytes at a time and compares the count on every page, so the
+ * count has to move on every change to the image: a record rewritten or
+ * appended (the per-sensor Bluetooth writes), a dump committed (Bluetooth's
+ * SET_CALIB_DUMP), the card's file loaded. Reads, a refused write and a dump
+ * still arriving must leave it, or a host would read the image again for
+ * nothing.
+ */
+static void test_ram_change_count(void)
+{
+  static uint8_t image[RAM_MAX];
+  guarded_sc_t g;
+  uint8_t buf[CHUNK];
+  uint8_t c;
+  unsigned i;
+
+  testCase("test_ram_change_count");
+  reset();
+  ramEmpty();
+  putRecord(ram(), SC_OFFSET_FIRST_SENSOR, TEST_SENSOR, 0, IMU_LEN, 0x10);
+  setLenField(ram(), SC_OFFSET_FIRST_SENSOR + HDR + IMU_LEN - 2);
+
+  c = ShimCalib_getRamChangeCount();
+  ShimCalib_ramRead(buf, CHUNK, 0);
+  ShimCalib_ramRead(buf, CHUNK, RAM_MAX);
+  expectU("reads, in range or not, leave it", ShimCalib_getRamChangeCount(), c);
+
+  guardInit(&g, IMU_LEN);
+  memset(g.sc.ts, 0, sizeof(g.sc.ts));
+  memset(g.sc.data.raw, 0x22, sizeof(g.sc.data.raw));
+  expectU("a record is rewritten", ShimCalib_singleSensorWrite(&g.sc), 0);
+  expectU("which moves it by one", ShimCalib_getRamChangeCount(), (uint8_t) (c + 1));
+
+  g.sc.range = 1;
+  expectU("a record is appended", ShimCalib_singleSensorWrite(&g.sc), 0);
+  expectU("which moves it again", ShimCalib_getRamChangeCount(), (uint8_t) (c + 2));
+
+  c = ShimCalib_getRamChangeCount();
+  fillTo(ram(), RAM_MAX);
+  setLenField(ram(), RAM_MAX - 2);
+  g.sc.range = 2;
+  expectU("a record that does not fit is refused", ShimCalib_singleSensorWrite(&g.sc), 1);
+  expectU("and leaves it", ShimCalib_getRamChangeCount(), c);
+
+  memset(image, 0, sizeof(image));
+  setLenField(image, 300 - 2);
+  fillTo(image, 300);
+  expectU("chunk 1 of 3 is taken", ShimCalib_ramWrite(image, CHUNK, 0), 0);
+  expectU("chunk 2 of 3 is taken", ShimCalib_ramWrite(image + CHUNK, CHUNK, CHUNK), 0);
+  expectU("a dump still arriving leaves it", ShimCalib_getRamChangeCount(), c);
+  expectU("chunk 3 completes the dump",
+      ShimCalib_ramWrite(image + 2 * CHUNK, 300 - 2 * CHUNK, 2 * CHUNK), 1);
+  expectU("which moves it by one", ShimCalib_getRamChangeCount(), (uint8_t) (c + 1));
+
+  c = ShimCalib_getRamChangeCount();
+  expectU("a chunk with no transfer under way is refused",
+      ShimCalib_ramWrite(image + CHUNK, CHUNK, CHUNK), 0xFF);
+  expectU("and leaves it", ShimCalib_getRamChangeCount(), c);
+
+  cardInsert(300);
+  setLenField(card.file, 300 - 2);
+  expectU("the card's file is loaded", ShimCalib_file2Ram(), 0);
+  expectU("which moves it by one", ShimCalib_getRamChangeCount(), (uint8_t) (c + 1));
+
+  /* Eight bits: it wraps, and only whether it moved means anything. */
+  c = ShimCalib_getRamChangeCount();
+  ramEmpty();
+  g.sc.range = 0;
+  for (i = 0; i < 256; i++)
+  {
+    ShimCalib_singleSensorWrite(&g.sc);
+  }
+  expectU("256 writes later it has wrapped to where it was",
+      ShimCalib_getRamChangeCount(), c);
+}
+
+/*
  * singleSensorRead, the slot. The caller's data_len is the size of the slot it
  * copies the result into - InfoMem, the SD header, a BT response - so it is
  * the most that may come back, whatever length the record's own byte claims.
@@ -2249,6 +2326,7 @@ int main(void)
   test_ram_write_no_transfer();
   test_ram_write_start_header();
   test_ram_write_multi_chunk();
+  test_ram_change_count();
   test_single_sensor_read_slot();
   test_single_sensor_read_ram_end();
   test_single_sensor_declared_end();
