@@ -60,7 +60,7 @@ free space and delete.
 |---|---|
 | Docked, USB plugged in, card not owned by the MCU, no card, or bad card | `SD_FT_STATUS_SD_UNAVAILABLE` (`0xF0`) |
 | Sensing, logging or streaming | `SD_FT_STATUS_BUSY` (`0xF1`) |
-| Card was powered down by a previous release and the bring-up (§2.1) fails | `SD_FT_STATUS_SD_UNAVAILABLE` (`0xF0`) |
+| Card was off and the bring-up (§2.1) fails, or the link dropped during it | `SD_FT_STATUS_SD_UNAVAILABLE` (`0xF0`) |
 | Otherwise | `SD_FT_STATUS_OK` (`0x00`) |
 
 The access check itself returns only those three codes. `SD_FT_STATUS_BAD_ARGS`
@@ -80,18 +80,53 @@ unverified* say where each code can and cannot appear.
 
 ### 2.1 Card power bring-up
 
-If the card was powered down when the last Bluetooth connection dropped, the
-access check performs a **full bring-up**, not just a rail restore and remount.
-The source is explicit about why: re-registering the FatFs volume alone leaves
-the SDMMC peripheral holding state from before the card lost power —
-`sdPeripheralInit` stays 1 and the handle stays `READY` — so the peripheral
-and the card disagree about what has happened.
+**The transfer holds the card for its session, and switches it off at the end
+only if nothing else holds it.** Every user of the card takes a hold before it
+touches FatFs and gives it back after (`SDCard/shimmer_sd_power.h`,
+[SHIMMER3_POWER_MANAGEMENT.md](SHIMMER3_POWER_MANAGEMENT.md) §4.1). The access
+check takes the transfer's hold, `SD_HOLD_FILE_TRANSFER`, on every command; a
+hold already held costs nothing.
 
-> **This is the failure that made a Shimmer3R unresponsive until a power cycle
-> after a second connection using these commands.** The fix was to
-> re-initialise the peripheral rather than assume it was still valid. Anything
-> touching this path needs testing across repeated connect/disconnect cycles
-> with a transfer in each.
+A Shimmer3R keeps the card powered and mounted from the undock onwards, under
+the undock's own hold, so the access check normally finds it on and leaves its
+power alone, and the card is still on after the Bluetooth connection drops.
+
+If the card is off — inserted after the undock, or switched off at the end of
+an earlier session that powered it — taking the hold performs a **full
+bring-up** through `LogAndStream_sdPowerOnForMcu()`, not just a rail restore
+and remount. Re-registering the FatFs volume alone leaves the SDMMC peripheral
+holding state from before the card lost power — `sdPeripheralInit` stays 1 and
+the handle stays `READY` — so the peripheral and the card disagree about what
+has happened. That card is switched off again when the connection drops, since
+nothing else holds it.
+
+**The release runs in the task loop, not the interrupt.** The disconnect
+arrives in the UART interrupt (`ShimSdFileTransfer_onBtDisconnect()`), where
+neither FatFs nor the SDMMC HAL may run: FatFs is not reentrant
+(`_FS_REENTRANT` is 0), and the interrupt can land in the middle of the task
+loop's own FatFs call. So the interrupt only flags the release and schedules
+`TASK_SD_FILE_TRANSFER`. The task loop closes the open file, gives the hold
+back and, if that switches the card off, does so through
+`LogAndStream_sdPowerOffForMcu()`: unmount, abort and de-initialise SDMMC1,
+then the rail. Every other entry point (a command, an abort) completes a
+release still waiting first, so one connection's release never acts on the
+next connection's window or card. A read pass that finds the release waiting
+sends no further frame.
+
+The release never switches the card off while sensing or logging, nor while the
+card is the dock's or USB's, whatever the holds say.
+
+> **Two failures came from this.** A Shimmer3R went unresponsive until a power
+> cycle after a second connection using these commands, until the access check
+> re-initialised the peripheral rather than assume it was still valid. And a
+> unit that had run any transfer command went silent for about 2 minutes on the
+> next SD log start, then logged with the SD error set: the transfer used to
+> take the card's power whatever it found, and switch it off at every
+> disconnect, and the log start restored only the rail. Anything touching this
+> path needs testing across repeated connect/disconnect cycles, with a transfer
+> in each and a log start after. The HIL rig's `smoke.sd_log_after_transfer`
+> does that on every Shimmer3R release candidate
+> ([SHIMMER3_TEST_PROCEDURE.md](SHIMMER3_TEST_PROCEDURE.md) §10.4).
 
 ## 3. Reading a file
 

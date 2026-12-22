@@ -180,6 +180,7 @@ A request addresses a **component** and a **property** of it.
 | `UART_PROP_LED0_STATE` | `0x07` | ShimmerGQ only |
 | `UART_PROP_DEVICE_BOOT` | `0x08` | ShimmerGQ only |
 | `UART_PROP_ENTER_BOOTLOADER` | `0x09` | **Shimmer3R only** |
+| `UART_PROP_GPIO_EXTERNAL` | `0x0A` | GET only: the level of the dock connector's pin 10 (§4.4) |
 
 > **`UART_PROP_ENTER_BOOTLOADER` exists only on Shimmer3R** and is the wired
 > route into firmware update. See
@@ -231,6 +232,52 @@ None of these is handled: `ShimDock_processCmd` has no branch for
 > **Several properties are declared only as commented-out lines**, which makes
 > them look supported when reading the header. The GSR component in particular
 > has none live.
+
+### 4.4 Pin 10: `UART_PROP_GPIO_EXTERNAL`
+
+A GET of `UART_PROP_GPIO_EXTERNAL` returns the level of pin 10 of the 18-way
+connector the unit docks with. On both platforms that pin is the event
+channel's TTL input: P1.5 (`GPIO_EXTERNAL_RADIO_DD`) on Shimmer3 and PE9
+(`GPIO_EXTERNAL`) on Shimmer3R
+([event channel](SHIMMER3_EVENT_CHANNEL.md) §3.1). It is there for a dock's
+production test, which drives the pin and reads it back.
+
+```
+request             24 03 02 01 0A  52 66
+response, low       24 02 03 01 0A 00  B7 BA
+response, high      24 02 03 01 0A 01  96 AA
+response, not read  24 02 03 01 0A 02  F5 9A
+older firmware      24 FC  BA 82
+```
+
+| `level` | Meaning |
+|---:|---|
+| `0x00` | Low |
+| `0x01` | High |
+| `0x02` | Not read: the TTL capture is armed, or the board has no TTL input on pin 10 |
+
+**The pull-up.** The Base6 and Base15 can only pull pin 10 low, through a diode
+per slot (event channel §3.1). Released, the pin is left to the Shimmer, and
+while the TTL capture is disarmed it has no pull of its own, so it floats. The
+firmware therefore turns the pin's internal pull-up on for the read, waits 1 ms
+for it to settle, reads the input register, and puts the pull back exactly as
+it was. Nothing else about the pin changes: not its direction, its function or
+its interrupt. With a Base, the level follows its `SDG` command: `SDG,O0$`
+reads `0x00`; `SDG,O1$` and `SDG,I$` both read `0x01`.
+
+**While the TTL capture is armed** (event channel §3.3), including a flood's
+pause, the pin is not touched and the reply is `0x02`. The capture's pull-down
+holds the pin low then, and a pull-up against it would make an edge. A Base
+cannot make an edge on an armed input either: the pin is already low, and the
+Base can only pull it low. A unit as it leaves the factory has the TTL input off
+in configuration byte 232, so it is never armed.
+
+**Boards without the input.** Shimmer3R's SR48-6-0 routes its expansion pins
+differently, and the reply there is `0x02` too.
+
+**Older firmware** has no such property: the request falls to the dispatcher's
+default branch and is answered `UART_BAD_CMD_RESPONSE` (`0xFC`), as on every
+release before it. A host can take that as "this firmware cannot be asked".
 
 ## 5. Command handling
 
@@ -323,6 +370,7 @@ counts component + property + value. Multi-byte integers are little-endian.
 | `SHIMMER` | `RWC_CFG_TIME` `0x04` | none (`LEN` 2) | 8 bytes: the 64-bit tick value the clock was last set to (`LEN` 10) |
 | `SHIMMER` | `CURR_LOCAL_TIME` `0x05` | none (`LEN` 2) | 8 bytes: current 64-bit real-world-clock ticks (`LEN` 10) |
 | `SHIMMER` | `INFOMEM` `0x06` | `length` u8, `offset` u16 (`LEN` must be 5) — `length ≤ 128`, `offset ≤ 0x1FF`, `length + offset ≤ 0x200` | `length` bytes of InfoMem from `offset` (`LEN` = length + 2) |
+| `SHIMMER` | `GPIO_EXTERNAL` `0x0A` | none (`LEN` 2) | 1 byte: pin 10 low `0x00`, high `0x01`, not read `0x02` (`LEN` 3, §4.4). A SET of it is `BAD_CMD` |
 | `SHIMMER` | `CALIB_DUMP` (no value)* | `length` u8, `offset` u16 — `length ≤ 128`, within `SHIMMER_CALIB_RAM_MAX` | `length` bytes of the calibration RAM image |
 | `BAT` `0x02` | `VALUE` `0x02` | none (`LEN` 2) | 3 bytes `battStatusRaw` — ADC LSB, ADC MSB, charger status (`LEN` 5) |
 | `DAUGHTER_CARD` `0x03` | `CARD_ID` `0x02` | `length` u8, `offset` u8 (`LEN` 4; 5 is accepted too, see below) — `length ≤ 16`, `offset ≤ 15`, sum `≤ 16` | `length` bytes of the 16-byte daughter-card ID |
@@ -375,6 +423,13 @@ otherwise to the dock UART; on Shimmer3 always to the dock UART.
 
 ## Still unverified / not found in code
 
+- **`GPIO_EXTERNAL` (§4.4).** The property is in a change later than the pin
+  in **Verified against**; at the pin a GET of `0x0A` is `BAD_CMD`. Covered by
+  the host tests `test_dock_gpio_read_while_disarmed`,
+  `test_dock_gpio_not_read_while_armed` and
+  `test_dock_gpio_not_read_without_the_input` (`Test/host/test_events.c`), and
+  on the bench by `fleet.dock_gpio_external`. **Move under Verified against**
+  once the change is on `main` and the pin is bumped.
 - **`RWC_CFG_TIME` waits for the end of sensing.** The deferral
   (`ShimRtc_setRwc`, `RTC/shimmer_rtc.c`, DEV-1539) is in a change later than
   the pin in **Verified against**. Before it, the set was applied at once.

@@ -15,7 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from rig import ble, bt, dock, dock_protocol, flash, midstream, s3r_boards, s3r_usb, sdfile, throughput, usb_throughput
+from rig import (ble, bt, dock, dock_protocol, flash, midstream, s3r_boards, s3r_usb, sd_transfer, sdfile, throughput,
+                 usb_throughput)
 from rig.s3r_config import S3rConfig, divider_for
 
 pytestmark = pytest.mark.smoke
@@ -413,6 +414,144 @@ def test_sd_log(unit, power, hil_note):
         f"the records cover {covered_s:.2f} s of a {LOG_SECONDS:.0f} s log: the end is missing"
     hil_note(f"{new[0].parent.name}/{new[0].name}: {fc.records} records over {covered_s:.2f} s, no loss, "
              f"{fc.jitter} late stamps (max {fc.max_jitter_ticks} ticks)")
+
+
+TRANSFER_CYCLES = 3
+TRANSFER_LOG_SECONDS = 5.0
+# How long a unit that missed the logging status gets to answer again before it
+# is stopped, so that the tests after this one find it idle. DEV-1742's silence
+# was about 2 minutes, and its stop about 1 more. Spent only on a failure.
+TRANSFER_RECOVER_S = 180.0
+
+
+@pytest.mark.hil("smoke.sd_log_after_transfer", needs=["shimmer3r", "usb", "bt", "hub_port"])
+def test_sd_log_after_transfer(unit, power, hil_note):
+    """An SD log started after a Bluetooth SD file transfer must log like any other.
+
+    A regression case (TEST_PROCEDURE §7, DEV-1742 and DEV-1746). Up to
+    v1.01.031 a transfer command took the card's power whatever it found, and
+    switched the card off at the disconnect, still mounted; the next log start
+    restored only the rail. The unit ACKed the start, answered nothing for
+    about 2 minutes while each card access ran out its 30 s timeout, then
+    logged with the SD error set. smoke.sd_log cannot see it, because nothing
+    before its log start touches the card; nor can the on-device transfer
+    script (§4), which never starts a log.
+
+    Undocked by the hub port, as in smoke.sd_log, with the unit's own
+    configuration. TRANSFER_CYCLES times: connect, list data/, disconnect;
+    connect again, log TRANSFER_LOG_SECONDS, stop, disconnect. So every cycle
+    after the first also lists the card after a log, and the cycles repeat the
+    transfer, disconnect and log start whose card release DEV-1746 moved out of
+    the interrupt.
+
+    Fails on a refused listing, no logging status within 10 s of the start, the
+    SD error bit set while logging or after the stop, or, once re-docked, a log
+    start without its session or a session with lost samples or a missing end.
+    A unit that misses the logging status is given TRANSFER_RECOVER_S to answer
+    and is then stopped; the failure says how long it was silent.
+    """
+    port = bt.spp_port(unit.mac)
+    if not port:
+        pytest.skip(f"no paired SPP port for {unit.mac}")
+    root = s3r_usb.wait_drive(unit.usb_serial, 45)
+    before = sdfile.session_dirs(root)
+
+    problems, entries, seen_s = [], [], []
+    starts = 0
+    power.off(unit.hub_port, unit.name)
+    try:
+        s3r_usb.wait_cdc_gone(unit.usb_serial, 15)
+        for cycle in range(1, TRANSFER_CYCLES + 1):
+            with bt.BtLink(port) as link:
+                listing = sd_transfer.list_dir(link)
+            if not listing.ok:
+                problems.append(f"cycle {cycle}: the listing of data/ was refused, status {listing.status_text()}, "
+                                "so no transfer held the card before the log start")
+                break
+            entries.append(len(listing.entries))
+            with bt.BtLink(port) as link:
+                starts += 1
+                cycle_problems, logging_s = _log_after_transfer(link, cycle)
+            problems += cycle_problems
+            if logging_s is None:
+                break
+            seen_s.append(logging_s)
+    finally:
+        power.on(unit.hub_port, unit.name)
+
+    root = s3r_usb.wait_drive(unit.usb_serial, 60)
+    new = sorted(sdfile.session_dirs(root) - before)      # relative: the drive letter may have changed
+    if len(new) != starts:
+        problems.append(f"{len(new)} new SD sessions for {starts} log starts: {new}")
+    records = []
+    for s in new:
+        files = sorted(p for p in (root / s).iterdir() if p.is_file())
+        if not files or files[0].name != "000":
+            problems.append(f"{s}: no data file 000 ({[f.name for f in files]})")
+            continue
+        fc = sdfile.check(files[0])
+        problems += [f"{s}: {p}" for p in _timing_problems(fc, fc.header.divider)]
+        covered_s = (fc.span_ticks + fc.header.divider) / bt.TICKS_PER_S
+        if covered_s < TRANSFER_LOG_SECONDS - LOG_TAIL_S:
+            problems.append(f"{s}: the records cover {covered_s:.2f} s of a {TRANSFER_LOG_SECONDS:.0f} s log: "
+                            "the end is missing")
+        records.append(fc.records)
+    assert not problems, "; ".join(problems)
+    hil_note(f"{starts} cycles of a listing of data/ ({', '.join(map(str, entries))} entries), a disconnect, then "
+             f"a {TRANSFER_LOG_SECONDS:.0f} s log on a new connection: logging seen "
+             f"{min(seen_s):.2f}-{max(seen_s):.2f} s after the start, no SD error; sessions of "
+             f"{', '.join(map(str, records))} records, no loss")
+
+
+def _log_after_transfer(link: bt.BtLink, cycle: int) -> tuple[list[str], float | None]:
+    """One log of smoke.sd_log_after_transfer on a fresh connection: the problems,
+    and how long after the start the logging status was seen (None when it was
+    not, and the unit was left to recover)."""
+    out = []
+    try:
+        link.simple(bt.START_LOGGING)
+    except bt.BtError as e:
+        out.append(f"cycle {cycle}: START_LOGGING was not ACKed ({e})")
+        return out, None
+    t0 = time.monotonic()
+    try:
+        s = link.wait_status(bt.STATUS_LOGGING, True, 10)
+    except bt.BtError as e:
+        out.append(f"cycle {cycle}: no logging status within 10 s of START_LOGGING ({e}){_recover(link, t0)}. "
+                   "DEV-1742 showed as about 2 minutes of silence here, then logging with the SD error set")
+        return out, None
+    logging_s = time.monotonic() - t0
+    if s & bt.STATUS_SD_BAD_FILE:
+        out.append(f"cycle {cycle}: logging with the SD error set")
+    time.sleep(TRANSFER_LOG_SECONDS)
+    link.simple(bt.STOP_LOGGING)
+    s = link.wait_status(bt.STATUS_LOGGING, False, 15)
+    if s & bt.STATUS_SD_BAD_FILE:
+        out.append(f"cycle {cycle}: the SD error set after the stop")
+    return out, logging_s
+
+
+def _recover(link: bt.BtLink, t0: float) -> str:
+    """Wait for a unit that missed the logging status to answer as logging, then
+    stop it. Says what happened, for the failure."""
+    try:
+        s = link.status()
+        if not s & bt.STATUS_LOGGING:
+            return f"; it answers, not logging (status {s:#04x})"
+    except bt.BtError:
+        pass                    # still silent: wait for it below
+    try:
+        s = link.wait_status(bt.STATUS_LOGGING, True, TRANSFER_RECOVER_S)
+    except bt.BtError as e:
+        return f"; {time.monotonic() - t0:.0f} s after the start: {e}"
+    said = (f"; it answered again {time.monotonic() - t0:.0f} s after the start, logging"
+            f"{' with the SD error set' if s & bt.STATUS_SD_BAD_FILE else ''}")
+    try:
+        link.simple(bt.STOP_LOGGING)
+        link.wait_status(bt.STATUS_LOGGING, False, TRANSFER_RECOVER_S)
+    except bt.BtError as e:
+        return f"{said}; the stop did not complete ({e})"
+    return f"{said}, and stopped {time.monotonic() - t0:.0f} s after the start"
 
 
 MIDSTREAM_CYCLES = 6

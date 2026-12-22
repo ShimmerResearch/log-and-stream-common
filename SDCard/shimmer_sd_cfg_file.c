@@ -203,11 +203,9 @@ uint8_t ShimSdCfgFile_generate(void)
 
   if (!shimmerStatus.docked && LogAndStream_checkSdInSlot() && !shimmerStatus.sdBadFile)
   {
-    uint8_t sd_power_state = shimmerStatus.sdPowerOn;
-    if (!shimmerStatus.sdPowerOn)
-    {
-      Board_setSdPower(1);
-    }
+    /* Holds the card for the write: switches it on if it is off, and off
+     * again at the end if nothing else holds it (SDCard/shimmer_sd_power.h) */
+    ShimSdPower_acquire(SD_HOLD_CFG_WRITE);
 
     char buffer[66], val_char[21];
     float val_num;
@@ -431,10 +429,7 @@ uint8_t ShimSdCfgFile_generate(void)
     {
       cfg_file_status = FR_DISK_ERR;
     }
-    if (!sd_power_state)
-    {
-      Board_setSdPower(0);
-    }
+    ShimSdPower_release(SD_HOLD_CFG_WRITE);
   }
   return 1;
 }
@@ -1010,8 +1005,11 @@ void ShimSdCfgFile_readSdConfiguration(void)
 {
   ShimTask_clear(TASK_GATHER_DATA); //this will skip one sample
   sensing.isFileCreated = 0;
-  Board_setSdPower(1);
+  /* A hold of its own: parse() writes the file when it cannot read it, and
+   * that write's hold must not end this one */
+  ShimSdPower_acquire(SD_HOLD_CFG_READ);
   ShimSdCfgFile_parse();
+  ShimSdPower_release(SD_HOLD_CFG_READ);
 
   /* Check BT module configuration after sensor configuration read from SD
    * card to see if it is in the correct state (i.e., BT on vs. BT off vs. SD

@@ -309,6 +309,15 @@ class TestShimmerDockCommunication(unittest.TestCase):
         print("Success")
         print("")
 
+    def test_14_read_gpio_external(self):
+        # Pin 10 of the dock connector: 0 low, 1 high (nothing pulling it low), 2 not
+        # read because the unit's TTL capture is armed (DOCK_PROTOCOL §4.4). A dock that
+        # drives it (a Base's SDG command) decides which; a single dock leaves it high.
+        level = self.shimmer.dock_port.read_gpio_external()
+        self.assertIn(level, (0, 1, 2), "GPIO_EXTERNAL not answered with one byte 0-2")
+        print(Fore.LIGHTMAGENTA_EX + "Pin 10: " + {0: "low", 1: "high", 2: "not read (TTL capture armed)"}[level])
+        print("")
+
 
 if __name__ == '__main__':
     # The COM port, when given, is the first argument; unittest gets the rest.
