@@ -65,6 +65,25 @@ static void test_get_with_a_2_byte_offset(void)
   expectU("GET CARD_MEM one byte over, LEN 6", ok(GET, CARD, UART_PROP_CARD_MEM, 6, 0), 0);
 }
 
+/* GET CALIB_DUMP: a length byte and a 2-byte offset, LEN 5; SET CALIB_DUMP:
+ * the one byte that clears the flag, LEN 3 (DEV-1826). */
+static void test_calib_dump(void)
+{
+  testCase("test_calib_dump");
+  expectU("GET CALIB_DUMP, LEN 5", ok(GET, SHIM, UART_PROP_CALIB_DUMP, 5, 0), 1);
+  expectU("GET CALIB_DUMP with no arguments, LEN 2",
+      ok(GET, SHIM, UART_PROP_CALIB_DUMP, 2, 0), 0);
+  expectU("GET CALIB_DUMP one byte short, LEN 4",
+      ok(GET, SHIM, UART_PROP_CALIB_DUMP, 4, 0), 0);
+  expectU("GET CALIB_DUMP one byte over, LEN 6",
+      ok(GET, SHIM, UART_PROP_CALIB_DUMP, 6, 0), 0);
+  expectU("SET CALIB_DUMP, LEN 3", ok(SET, SHIM, UART_PROP_CALIB_DUMP, 3, 0), 1);
+  expectU("SET CALIB_DUMP with no value, LEN 2",
+      ok(SET, SHIM, UART_PROP_CALIB_DUMP, 2, 0), 0);
+  expectU("SET CALIB_DUMP with a dump write's arguments, LEN 6",
+      ok(SET, SHIM, UART_PROP_CALIB_DUMP, 6, 1), 0);
+}
+
 /* GET CARD_ID: a length byte and a 1-byte offset, LEN 4, and pyshimmer's
  * 2-byte offset, LEN 5. */
 static void test_get_card_id(void)
@@ -166,6 +185,7 @@ int main(void)
 
   test_get_with_a_2_byte_offset();
   test_get_card_id();
+  test_calib_dump();
   test_set_carries_its_data();
   test_fixed_sets();
 #if defined(SHIMMER3R)
