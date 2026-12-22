@@ -21,9 +21,10 @@
  * covered below.
  *
  * The auto-stop matters for the opposite reason: it is the one path here that
- * can stop a recording on its own, and it takes three consecutive readings to
- * fire. Getting that wrong in either direction is bad - too eager ends
- * recordings early, too slow flattens the cell.
+ * can stop a recording on its own, and it takes three low readings to fire
+ * (not necessarily consecutive), none of them taken while docked or on USB.
+ * Getting that wrong in either direction is bad - too eager ends recordings
+ * early, too slow flattens the cell.
  *
  * This suite is built TWICE, once for each platform, because the LED constants
  * differ: Shimmer3 drives discrete LEDs (LED_LWR_*, 8-bit) and Shimmer3R an RGB
@@ -447,6 +448,61 @@ static void test_low_battery_auto_stop(void)
   ShimBatt_updateStatus(BATT_CUTOFF_3_65VOLTS - 1, MV_NOMINAL, 0, 0);
   ShimBatt_updateStatus(BATT_CUTOFF_3_65VOLTS - 1, MV_NOMINAL, 0, 0);
   expectU("three non-consecutive low readings still stop sensing",
+      hostStub_getStopSensingCount(), 1);
+
+  /* Docked or on USB, the battery cannot run out, so nothing is counted and
+   * nothing is stopped. Docked, the battery is read every 2 s. Before this
+   * guard, a cell still under the cutoff as it charged, or a Shimmer3R with no
+   * battery, latched within three readings of the dock and then stopped every
+   * stream 0-2 s after it started. */
+  hostStub_reset();
+  hostStub_setDockedOrUsbIn(1);
+  shimmerStatus.sensing = 1;
+  ShimConfig_getStoredConfig()->lowBatteryAutoStop = 1;
+  {
+    uint8_t i;
+    for (i = 0; i < 10; i++)
+    {
+      ShimBatt_updateStatus(0, MV_NOMINAL, 0, 0);
+    }
+  }
+  expectU("docked or on USB: nothing counted", batteryStatus.battCriticalCount, 0);
+  expectU("docked or on USB: sensing continues", hostStub_getStopSensingCount(), 0);
+  expectU("docked or on USB: the flag stays clear", batteryStatus.battCritical, 0);
+
+  /* A latch left from before the dock does not stop a recording made on it. */
+  hostStub_reset();
+  hostStub_setDockedOrUsbIn(1);
+  shimmerStatus.sensing = 1;
+  ShimConfig_getStoredConfig()->lowBatteryAutoStop = 1;
+  batteryStatus.battCriticalCount = 3;
+  batteryStatus.battCritical = 1;
+  ShimBatt_updateStatus(BATT_CUTOFF_3_65VOLTS - 1, MV_NOMINAL, 0, 0);
+  expectU("latched before the dock: no stop on it", hostStub_getStopSensingCount(), 0);
+  expectU("latched before the dock: count untouched", batteryStatus.battCriticalCount, 3);
+
+  /* Readings on the dock do not count towards the three; undocked ones still
+   * do. (In the firmware LogAndStream_setupDock() also resets the count at the
+   * dock; it is left out here so that only this module is under test.) */
+  hostStub_reset();
+  hostStub_setDockedOrUsbIn(0);
+  shimmerStatus.sensing = 1;
+  ShimConfig_getStoredConfig()->lowBatteryAutoStop = 1;
+  ShimBatt_updateStatus(BATT_CUTOFF_3_65VOLTS - 1, MV_NOMINAL, 0, 0);
+  ShimBatt_updateStatus(BATT_CUTOFF_3_65VOLTS - 1, MV_NOMINAL, 0, 0);
+  hostStub_setDockedOrUsbIn(1);
+  {
+    uint8_t i;
+    for (i = 0; i < 5; i++)
+    {
+      ShimBatt_updateStatus(BATT_CUTOFF_3_65VOLTS - 1, MV_NOMINAL, 0, 0);
+    }
+  }
+  expectU("readings on the dock are not counted", batteryStatus.battCriticalCount, 2);
+  expectU("and do not stop sensing", hostStub_getStopSensingCount(), 0);
+  hostStub_setDockedOrUsbIn(0);
+  ShimBatt_updateStatus(BATT_CUTOFF_3_65VOLTS - 1, MV_NOMINAL, 0, 0);
+  expectU("undocked, the third low reading stops sensing",
       hostStub_getStopSensingCount(), 1);
 }
 

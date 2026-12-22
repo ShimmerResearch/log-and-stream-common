@@ -52,8 +52,15 @@ void ShimBatt_updateStatus(uint16_t adc_battVal, uint16_t battValMV, uint8_t lm3
   ShimBatt_rankBattChargingStatus();
   ShimBatt_determineChargingLedState();
 
-  /* 10% Battery cutoff point - LogAndStream S3 v0.9.6 onwards and S3R */
-  if (ShimConfig_getStoredConfig()->lowBatteryAutoStop
+  /* 10% Battery cutoff point - LogAndStream S3 v0.9.6 onwards and S3R.
+   *
+   * Not while docked or on USB: the battery cannot run out then. Readings taken
+   * there are not counted either. The battery is read every 2 s while docked,
+   * so a cell still under the cutoff as it charges, or a board with no battery,
+   * would otherwise latch battCritical within three readings of the dock and
+   * stop every recording at the next one. LogAndStream_setupDock() resets the
+   * count, and the count now stays reset until the Shimmer is undocked. */
+  if (ShimConfig_getStoredConfig()->lowBatteryAutoStop && !LogAndStream_isDockedOrUsbIn()
       && (batteryStatus.battStatusRaw.adcBattVal < BATT_CUTOFF_3_65VOLTS))
   {
     ShimBatt_incrementBatteryCriticalCount();
