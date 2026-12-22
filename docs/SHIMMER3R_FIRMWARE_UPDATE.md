@@ -616,7 +616,10 @@ such a file to a unit that has a boot stage, but must not refuse it:
   load, the reads being built as in the boot stage (section 6). Torn infomem is reported
   (`InfoMem_readFailed()`), and the configuration then loads its defaults, as
   for a blank page, wherever in the page the tear is; the next save rewrites
-  it, instead of a counted reset at every start. Each flagged read also checks
+  it, instead of a counted reset at every start. A save writes the page's
+  first block (sensors1 and the sampling rate) last, so a power cut part-way
+  through a save, which leaves the later blocks blank with no flash error,
+  also loads the defaults rather than a half-blank configuration. Each flagged read also checks
   the error flag itself before it ends, and the second NMI the U5 may raise
   for an error a read has just dealt with is ignored.
 - The two Bluetooth reboots (reboot on disconnect, and the reboot after a
