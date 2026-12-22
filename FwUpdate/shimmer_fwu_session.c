@@ -33,6 +33,9 @@ _Static_assert((int) FWU_LINK_BLUETOOTH == (int) FWU_ROUTE_BLUETOOTH,
 static const fwu_session_platform_t *plat;
 static fwu_store_t store;
 static fwu_state_t rec;
+/* a reboot asked for while a session was open, done once it ends; set from
+ * interrupt context too */
+static volatile bool rebootWhenIdle;
 
 static struct
 {
@@ -229,6 +232,7 @@ void ShimFwu_sessionInit(const fwu_session_platform_t *platform)
 {
   plat = platform;
   memset(&s, 0, sizeof(s));
+  rebootWhenIdle = false;
   ShimFwu_sessionSetMinBatteryPercent(FWU_MIN_BATTERY_PERCENT);
   ShimFwu_scan(plat->flash, &store, &rec);
 }
@@ -598,10 +602,23 @@ void ShimFwu_sessionTick1s(void)
       endSession();
     }
   }
-  if (s.recordsFailed && s.state == FWU_SESSION_IDLE && !plat->isSensing())
+  if (s.state == FWU_SESSION_IDLE && !plat->isSensing())
   {
-    plat->restartForRecords();
+    if (rebootWhenIdle)
+    {
+      rebootWhenIdle = false;
+      plat->reset();
+    }
+    else if (s.recordsFailed)
+    {
+      plat->restartForRecords();
+    }
   }
+}
+
+void ShimFwu_sessionRebootWhenIdle(void)
+{
+  rebootWhenIdle = true;
 }
 
 bool ShimFwu_sessionActive(void)

@@ -121,6 +121,10 @@ extern void Board_setSdPower(uint8_t state);
 extern uint8_t getDefaultBaudForBtVersion(void);
 extern uint8_t InfoMem_write(uint16_t addr, uint8_t *buf, uint16_t size);
 extern uint8_t InfoMem_read(uint16_t addr, uint8_t *buf, uint16_t size);
+#if defined(SHIMMER3R)
+/* DEV-699: was any infomem read since the last call torn? Clears the flag. */
+extern bool InfoMem_readFailed(void);
+#endif
 
 extern void setDmaWaitingForResponse(uint16_t count);
 

@@ -141,6 +141,10 @@ void ShimFwu_sessionTick1s(void);
 /* A session is open (receiving, or installed with the reset coming): the
  * firmware must not reset the chip for anything else meanwhile */
 bool ShimFwu_sessionActive(void);
+/* A reboot that must not cut a session (the Bluetooth reboots): done by the
+ * tick once no session is open and nothing is sensing. Safe from an
+ * interrupt. */
+void ShimFwu_sessionRebootWhenIdle(void);
 /* When the firmware reaches its healthy point: confirms a trial of this image */
 void ShimFwu_sessionHealthy(void);
 

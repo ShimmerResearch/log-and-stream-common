@@ -872,6 +872,7 @@ static bool bootExternalPower(void)
 /* hand-off words the next bootOnce() brings, and what the last one left */
 static bool bootCompactRequested;
 static uint32_t bootPendingRecord;
+static fwu_slot_t bootHealthyTrialSlot; /* the hand-off's healthy trial start */
 static fwu_boot_run_t lastRun;
 
 /* One reset of the boot stage: its real loop (ShimFwu_bootRun), on the
@@ -891,6 +892,7 @@ static fwu_boot_action_t bootOnce(fwu_store_t *store, bool power, uint32_t faile
   run.compactRequested = bootCompactRequested;
   run.pendingRecord = bootPendingRecord;
   run.outsideRoute = adoptRoute;
+  run.healthyTrialSlot = bootHealthyTrialSlot;
 
   fwu_boot_decision_t d = ShimFwu_bootRun(ops, store, &s, &run);
   lastRun = run;
@@ -1514,6 +1516,121 @@ static void test_two_valid_pages(void)
   expectTrue("the old page erased", erased);
 }
 
+/* The entry last appended becomes unreadable (its error check fails) */
+static void loseLastRecord(const fwu_store_t *store)
+{
+  uint32_t addr = store->page + (uint32_t) (store->nextEntry - 1U) * FWU_FLASH_WRITE_SIZE;
+
+  simEccBad[(addr - SIM_BASE) / FWU_FLASH_WRITE_SIZE] = true;
+}
+
+/* One unreadable TRIAL or CONFIRM must not stop good firmware starting
+ * (review of the last fixes, finding 1) */
+static void test_lost_record(void)
+{
+  fwu_store_t store;
+  fwu_state_t s;
+
+  testCase("test_lost_record");
+  bootCompactRequested = false;
+  bootPendingRecord = 0U;
+
+  /* CONFIRM lost, then a later Start erased slot A: the download into A
+   * proves B was confirmed */
+  simReset();
+  ShimFwu_scan(ops, &store, &s);
+  for (uint32_t i = 0U; i < UPDATE_STEPS; i++)
+  {
+    appendStep(&store, &updateSteps[i]);
+  }
+  loseLastRecord(&store); /* the CONFIRM */
+  ShimFwu_append(ops, &store, FWU_REC_DL_START, FWU_SLOT_A, 0U, 0x55555555UL, LEN_OLD);
+  slotImage[0] = 0U; /* page 0 erased by Start */
+  slotImage[1] = CRC_NEW;
+  expectU("B starts", bootOnce(&store, false, 0U), FWU_BOOT_START);
+  expectU("B", running, FWU_SLOT_B);
+  ShimFwu_scan(ops, &store, &s);
+  expectU("B confirmed", s.confirmedSlot, FWU_SLOT_B);
+
+  /* TRIAL lost: the CONFIRM names the slot and the image */
+  simReset();
+  ShimFwu_scan(ops, &store, &s);
+  for (uint32_t i = 0U; i < UPDATE_STEPS; i++)
+  {
+    appendStep(&store, &updateSteps[i]);
+    if (updateSteps[i].type == FWU_REC_TRIAL)
+    {
+      loseLastRecord(&store);
+    }
+  }
+  slotImage[0] = CRC_OLD;
+  slotImage[1] = CRC_NEW;
+  expectU("B starts", bootOnce(&store, false, 0U), FWU_BOOT_START);
+  expectU("B, not a new trial or A", running, FWU_SLOT_B);
+
+  /* CONFIRM lost after the last trial start, and A damaged: the rejected but
+   * valid B is started rather than nothing */
+  simReset();
+  ShimFwu_scan(ops, &store, &s);
+  for (uint32_t i = 0U; i < 6U; i++)
+  {
+    appendStep(&store, &updateSteps[i]);
+  }
+  ShimFwu_append(ops, &store, FWU_REC_ATTEMPT, FWU_SLOT_B, 2U, CRC_NEW, 0U);
+  ShimFwu_append(ops, &store, FWU_REC_CONFIRM, FWU_SLOT_B, 0U, CRC_NEW, LEN_NEW);
+  loseLastRecord(&store);
+  slotImage[0] = 0U;
+  slotImage[1] = CRC_NEW;
+  expectU("on battery: B starts as a last resort", bootOnce(&store, false, 0U), FWU_BOOT_START);
+  expectU("B", running, FWU_SLOT_B);
+  expectU("but not past the start limit with power",
+      bootOnce(&store, true, FWU_BOOT_LOOP_LIMIT), FWU_BOOT_ENTER_ST_BOOTLOADER);
+
+  /* CONFIRM lost after the last trial start, A still good: without the
+   * hand-off's word it can only be rolled back; with it (the trial start
+   * reached the healthy point) it is confirmed */
+  for (int healthy = 0; healthy < 2; healthy++)
+  {
+    simReset();
+    ShimFwu_scan(ops, &store, &s);
+    for (uint32_t i = 0U; i < 6U; i++)
+    {
+      appendStep(&store, &updateSteps[i]);
+    }
+    ShimFwu_append(ops, &store, FWU_REC_ATTEMPT, FWU_SLOT_B, 2U, CRC_NEW, 0U);
+    ShimFwu_append(ops, &store, FWU_REC_CONFIRM, FWU_SLOT_B, 0U, CRC_NEW, LEN_NEW);
+    loseLastRecord(&store);
+    slotImage[0] = CRC_OLD;
+    slotImage[1] = CRC_NEW;
+    bootHealthyTrialSlot = healthy ? FWU_SLOT_B : FWU_SLOT_NONE;
+    (void) bootOnce(&store, false, 0U);
+    ShimFwu_scan(ops, &store, &s);
+    if (healthy)
+    {
+      expectU("healthy start known: B runs", running, FWU_SLOT_B);
+      expectU("and is confirmed", s.confirmedSlot, FWU_SLOT_B);
+      expectU("as a success", s.lastResult, FWU_RESULT_SUCCESS);
+    }
+    else
+    {
+      expectU("not known: rolled back to A", running, FWU_SLOT_A);
+    }
+  }
+  bootHealthyTrialSlot = FWU_SLOT_NONE;
+
+  /* the word alone never confirms a trial that has not started */
+  simReset();
+  ShimFwu_scan(ops, &store, &s);
+  for (uint32_t i = 0U; i < 5U; i++)
+  {
+    appendStep(&store, &updateSteps[i]); /* TRIAL, no ATTEMPT yet */
+  }
+  bootHealthyTrialSlot = FWU_SLOT_B;
+  expectU("a trial with no start is started, not confirmed",
+      bootOnce(&store, false, 0U), FWU_BOOT_START_TRIAL);
+  bootHealthyTrialSlot = FWU_SLOT_NONE;
+}
+
 int main(void)
 {
   hostTestSilenceUnused();
@@ -1544,6 +1661,7 @@ int main(void)
   test_compaction_request_kept();
   test_pending_records();
   test_two_valid_pages();
+  test_lost_record();
   return hostTestReport("fwu");
 }
 

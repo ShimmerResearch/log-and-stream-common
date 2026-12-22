@@ -121,6 +121,32 @@ static void setSlot(fwu_slot_state_t *s, fwu_slot_status_t status, uint32_t crc,
   s->length = length;
 }
 
+/* The image in slot becomes the confirmed firmware, as a CONFIRM does: the
+ * firmware it replaces stays in its slot as the fallback */
+static void confirmSlot(fwu_state_t *state, uint8_t slot, uint32_t crc, uint32_t length)
+{
+  fwu_slot_state_t *t = slotFor(state, slot);
+  fwu_slot_state_t *old = slotFor(state, state->confirmedSlot);
+
+  if (t == NULL)
+  {
+    return;
+  }
+  if (old != NULL && state->confirmedSlot != slot)
+  {
+    old->status = FWU_SLOT_FALLBACK;
+  }
+  setSlot(t, FWU_SLOT_CONFIRMED, crc, length);
+  state->confirmedSlot = slot;
+  state->trialActive = false;
+  if (state->installPending && state->installSlot == slot)
+  {
+    state->installPending = false;
+  }
+  state->lastResult = FWU_RESULT_SUCCESS;
+  state->lastRoute = state->pendingRoute;
+}
+
 void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
 {
   fwu_slot_state_t *s = slotFor(state, rec->slot);
@@ -130,6 +156,18 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
     case FWU_REC_DL_START:
       if (s != NULL)
       {
+        /* a download into the other slot while a trial is on record: the
+         * firmware refuses Start while it runs on trial, so the trial was
+         * confirmed, and its CONFIRM is the record that could not be read */
+        if (state->trialActive && state->trialSlot != rec->slot)
+        {
+          const fwu_slot_state_t *t = slotFor(state, state->trialSlot);
+
+          if (t != NULL)
+          {
+            confirmSlot(state, state->trialSlot, t->crc, t->length);
+          }
+        }
         setSlot(s, FWU_SLOT_DOWNLOADING, rec->imageCrc32, rec->imageLength);
         if (state->installPending && state->installSlot == rec->slot)
         {
@@ -177,17 +215,14 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
 
       if (state->trialActive && t != NULL && rec->imageCrc32 == t->crc)
       {
-        /* the firmware it replaces stays in its slot as the fallback */
-        fwu_slot_state_t *old = slotFor(state, state->confirmedSlot);
-        if (old != NULL && state->confirmedSlot != state->trialSlot)
-        {
-          old->status = FWU_SLOT_FALLBACK;
-        }
-        t->status = FWU_SLOT_CONFIRMED;
-        state->confirmedSlot = state->trialSlot;
-        state->trialActive = false;
-        state->lastResult = FWU_RESULT_SUCCESS;
-        state->lastRoute = state->pendingRoute;
+        confirmSlot(state, state->trialSlot, t->crc, t->length);
+      }
+      else if (!state->trialActive && s != NULL && rec->imageLength != 0U)
+      {
+        /* no trial on record: its TRIAL could not be read. The CONFIRM
+         * names the slot, the CRC and the length, which is enough: the
+         * firmware writes it only for the image it runs on trial */
+        confirmSlot(state, rec->slot, rec->imageCrc32, rec->imageLength);
       }
       break;
     }

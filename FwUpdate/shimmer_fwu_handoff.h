@@ -17,11 +17,14 @@
  * - failedStarts: starts in a row of the confirmed firmware that did not
  *   reach the healthy point. The boot stage counts up; the firmware clears it
  *   once healthy.
- * - stBootloaderEntered: set by the boot stage just before it enters ST's
- *   bootloader (FWU_ENTERED_ST_BOOTLOADER), read and cleared at its next
- *   start. A new image found then came through ST's bootloader; a new image
+ * - stBootloaderEntered: what the boot stage last started, read and replaced
+ *   at its next start. FWU_ENTERED_ST_BOOTLOADER just before it enters ST's
+ *   bootloader: a new image found then came through ST's bootloader, and one
  *   found without it came through the dock, which forces ST's bootloader with
  *   BOOT0 and NRST so the boot stage never runs first.
+ *   FWU_STARTED_TRIAL | slot when it starts a trial: if failedStarts is still
+ *   0 at the next start, that trial reached the healthy point, even if its
+ *   CONFIRM record cannot be read, and the boot stage writes the CONFIRM.
  * - compactRequest: set by the firmware when a record would not write (an
  *   entry a power cut left unwritable blocks every later append), just before
  *   it restarts itself so the request survives. The boot stage compacts the
@@ -57,6 +60,7 @@
 #define FWU_HANDOFF_MAGIC         0x46484453UL /* "SDHF" */
 #define FWU_REQUEST_ST_BOOTLOADER 0xB0071D0FUL
 #define FWU_ENTERED_ST_BOOTLOADER 0x57B1E7E5UL
+#define FWU_STARTED_TRIAL         0x7A1A0000UL /* | fwu_slot_t */
 #define FWU_REQUEST_COMPACT       0xC0A9AC75UL
 /* pendingRecord: a tag in the high 16 bits, a value in the low 16 */
 #define FWU_PENDING_TAG_MASK      0xFFFF0000UL
@@ -70,8 +74,8 @@ typedef struct
   uint32_t bootloaderRequest;
   uint32_t failedStarts;
   uint32_t check; /* ~(magic ^ resetCause ^ bootloaderRequest ^ failedStarts) */
-  uint32_t stBootloaderEntered; /* FWU_ENTERED_ST_BOOTLOADER, or anything else */
-  uint32_t compactRequest;      /* FWU_REQUEST_COMPACT, or anything else */
+  uint32_t stBootloaderEntered; /* FWU_ENTERED_ST_BOOTLOADER, FWU_STARTED_TRIAL | slot, or 0 */
+  uint32_t compactRequest; /* FWU_REQUEST_COMPACT, or anything else */
   uint32_t pendingRecord; /* FWU_PENDING_CONFIRM or _RESULT, or anything else */
 } fwu_handoff_t;
 

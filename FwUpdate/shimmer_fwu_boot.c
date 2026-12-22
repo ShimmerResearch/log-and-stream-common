@@ -5,14 +5,16 @@
  *
  *   1. a request for ST's bootloader, with external power
  *   2. an install that is pending: put that slot on trial
- *   3. a trial that is on: start it again, or fail it after
+ *   3. a trial that is on: confirm it if its last start reached the healthy
+ *      point (its CONFIRM lost), else start it again, or fail it after
  *      FWU_TRIAL_MAX_STARTS starts
  *   4. a valid image no record names (programmed from outside): adopt it,
  *      slot A first. When both slots hold one (a full flash), slot B is kept
  *      as the fallback and slot A adopted.
  *   5. the confirmed firmware, if its slot is valid
  *   6. the fallback, if the confirmed firmware is damaged
- *   7. nothing valid: ST's bootloader with external power, else wait for it
+ *   7. a valid image the records reject, as a last resort
+ *   8. nothing valid: ST's bootloader with external power, else wait for it
  *
  * When a record will not write even after a compaction (recordsBlocked), the
  * boot stage writes nothing more at this reset: it starts the confirmed
@@ -145,6 +147,12 @@ fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inpu
   {
     fwu_slot_t slot = (fwu_slot_t) state->trialSlot;
 
+    /* its last start reached the healthy point: confirmed, even with the
+     * CONFIRM record lost (a start of it was counted, so it has run) */
+    if (state->attempts != 0U && in->healthyTrialSlot == slot && holdsNamed(state, in, slot))
+    {
+      return make(FWU_BOOT_CONFIRM_TRIAL, slot, 0U);
+    }
     if (holdsNamed(state, in, slot) && state->attempts < FWU_TRIAL_MAX_STARTS)
     {
       return make(FWU_BOOT_START_TRIAL, slot, (uint8_t) (state->attempts + 1U));
@@ -188,7 +196,22 @@ fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inpu
     }
   }
 
-  /* 7 */
+  /* 7, last resort: a valid image the records reject is better than none.
+   * A good image is rejected only if a record about it could not be read
+   * (its CONFIRM, say); one that really fails keeps failing, and with
+   * external power the start limit then sends the unit to ST's bootloader */
+  for (uint8_t i = 0U; i < 2U; i++)
+  {
+    fwu_slot_t slot = (i == 0U) ? FWU_SLOT_A : FWU_SLOT_B;
+    const fwu_slot_state_t *s = ShimFwu_slotState(state, slot);
+
+    if (s->status == FWU_SLOT_REJECTED && holdsNamed(state, in, slot))
+    {
+      return startOrLeave(in, FWU_BOOT_START, slot);
+    }
+  }
+
+  /* 8 */
   if (in->externalPower)
   {
     return make(FWU_BOOT_ENTER_ST_BOOTLOADER, FWU_SLOT_NONE, 0U);
@@ -319,6 +342,7 @@ fwu_boot_decision_t ShimFwu_bootRun(const fwu_flash_ops_t *ops,
     in.failedStarts = run->failedStarts;
     in.trialBlocked = trialBlocked;
     in.recordsBlocked = recordsBlocked;
+    in.healthyTrialSlot = run->healthyTrialSlot;
 
     fwu_boot_decision_t d = ShimFwu_decide(state, &in);
     bool recordFailed = false;
@@ -344,6 +368,10 @@ fwu_boot_decision_t ShimFwu_bootRun(const fwu_flash_ops_t *ops,
 
       case FWU_BOOT_FAIL_TRIAL:
         recordFailed = !record(ops, store, FWU_REC_TRIAL_FAILED, d.slot, 0U, s->crc, 0U);
+        break;
+
+      case FWU_BOOT_CONFIRM_TRIAL:
+        recordFailed = !record(ops, store, FWU_REC_CONFIRM, d.slot, 0U, s->crc, s->length);
         break;
 
       case FWU_BOOT_KEEP_AS_FALLBACK:

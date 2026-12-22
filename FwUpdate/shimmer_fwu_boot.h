@@ -45,6 +45,11 @@ typedef struct
    * else any valid image. Only with nothing valid is it ST's bootloader or the
    * wait. */
   bool recordsBlocked;
+  /* the trial slot the boot stage started last, if that start reached the
+   * healthy point (the firmware cleared failedStarts); FWU_SLOT_NONE if not
+   * known. A trial on record for that slot was confirmed, even if its CONFIRM
+   * cannot be read. */
+  fwu_slot_t healthyTrialSlot;
 } fwu_boot_inputs_t;
 
 typedef enum
@@ -61,6 +66,9 @@ typedef enum
   FWU_BOOT_REFUSE_INSTALL,
   /* write ATTEMPT(count), then start the trial slot */
   FWU_BOOT_START_TRIAL,
+  /* write CONFIRM for the trial whose last start reached the healthy point but
+   * whose CONFIRM cannot be read; the next decision starts it as confirmed */
+  FWU_BOOT_CONFIRM_TRIAL,
   /* write TRIAL_FAILED; the next decision starts the confirmed firmware */
   FWU_BOOT_FAIL_TRIAL,
   /* write KNOWN(slot) for the image there: the other half of a full flash */
@@ -95,9 +103,10 @@ typedef struct
   bool (*externalPower)(void); /* read at each step */
   fwu_slot_image_t image[2];   /* [0] = FWU_SLOT_A, [1] = FWU_SLOT_B */
   uint32_t failedStarts;
-  bool compactRequested;  /* the firmware's FWU_REQUEST_COMPACT */
-  uint32_t pendingRecord; /* the firmware's FWU_PENDING_..., or 0 */
-  uint8_t outsideRoute;   /* fwu_route_t for a new image from outside */
+  bool compactRequested;       /* the firmware's FWU_REQUEST_COMPACT */
+  uint32_t pendingRecord;      /* the firmware's FWU_PENDING_..., or 0 */
+  uint8_t outsideRoute;        /* fwu_route_t for a new image from outside */
+  fwu_slot_t healthyTrialSlot; /* as in fwu_boot_inputs_t */
   /* out */
   bool compactRequestServed; /* clear the request: compacted, or nothing to compact */
   bool pendingRecordServed; /* clear it: written, or no longer applies */

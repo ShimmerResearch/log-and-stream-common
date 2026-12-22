@@ -1073,6 +1073,27 @@ static void test_major_version(void)
   expectU("status says so", statusByte(1), FWU_OK);
 }
 
+/* A Bluetooth reboot asked for during a session waits for it to end
+ * (review of the last fixes, finding 3) */
+static void test_reboot_when_idle(void)
+{
+  testCase("test_reboot_when_idle");
+  freshUnit();
+  expectU("Start", startNew(FWU_LINK_USB), FWU_OK);
+  ShimFwu_sessionRebootWhenIdle();
+  ShimFwu_sessionTick1s();
+  expectU("no reboot while the session is open", resets, 0);
+  expectU("Abort", ShimFwu_sessionAbort(FWU_LINK_USB), FWU_OK);
+  sensing = true;
+  ShimFwu_sessionTick1s();
+  expectU("nor while sensing", resets, 0);
+  sensing = false;
+  ShimFwu_sessionTick1s();
+  expectU("once it has ended", resets, 1);
+  ShimFwu_sessionTick1s();
+  expectU("once only", resets, 1);
+}
+
 int main(void)
 {
   mem = malloc(FLASH_BYTES);
@@ -1105,6 +1126,7 @@ int main(void)
   test_start_erase_fails();
   test_end_checks();
   test_major_version();
+  test_reboot_when_idle();
   return hostTestReport("fwu_session");
 }
 

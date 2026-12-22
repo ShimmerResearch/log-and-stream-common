@@ -2945,20 +2945,25 @@ void ShimBt_handleBtRfCommStateChange(uint8_t isConnected)
    * power-cycling the device by hand.
    *
    * Deliberately skipped while sensing so an armed reboot can never truncate
-   * an active SD recording, and on Shimmer3R while a firmware update session
-   * is open, so it can never cut a flash write (DEV-699); the flag is cleared
-   * either way so that a request is strictly one-shot and can never linger
-   * into a later disconnect. */
+   * an active SD recording; the flag is cleared either way so that a request
+   * is strictly one-shot and can never linger into a later disconnect. On
+   * Shimmer3R a reboot due while a firmware update session is open waits for
+   * the session to end, so it can never cut a flash write (DEV-699). */
   if (!isConnected && rebootOnDisconnect)
   {
     rebootOnDisconnect = 0;
-    if (!shimmerStatus.sensing
-#if defined(SHIMMER3R)
-        && !ShimFwu_sessionActive()
-#endif
-    )
+    if (!shimmerStatus.sensing)
     {
-      platform_reset();
+#if defined(SHIMMER3R)
+      if (ShimFwu_sessionActive())
+      {
+        ShimFwu_sessionRebootWhenIdle(); /* once the session ends */
+      }
+      else
+#endif
+      {
+        platform_reset();
+      }
     }
   }
 }
