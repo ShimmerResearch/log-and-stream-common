@@ -337,11 +337,12 @@ with the stored `0x07` and works, and the firmware then stores that image's own
 flags.
 
 > `shimmer3r-firmware` `Shimmer_Driver/CYW20820/CYW20820.c`: the
-> `START_BT_ADVERTISING` boot stage (`bt_set_parameters`), `BT_sbtpFlags()`, and
-> the `EZS_IDX_RSP_BT_SET_PARAMETERS` handler for the resend. Earlier Shimmer3R
-> firmware sets the flags to 1 (sniff disable only) on v1.4.17+, and firmware
-> before November 2026 never sets F=4. **Not in the pinned `shimmer3r-firmware`
-> revision**: see
+> `STORE_BT_FLAGS` boot stage (`bt_set_parameters`), which also runs on a unit in
+> SD sync mode, `BT_sbtpFlags()`, and the `EZS_IDX_RSP_BT_SET_PARAMETERS` handler
+> for the resend. Firmware without that stage stores the flags in
+> `START_BT_ADVERTISING`. Earlier Shimmer3R firmware sets the flags to 1 (sniff
+> disable only) on v1.4.17+, and firmware before November 2026 never sets F=4.
+> **Not in the pinned `shimmer3r-firmware` revision**: see
 > [Still unverified](#still-unverified--not-found-in-code).
 
 **Module status strings (Shimmer3).** The RN41/RN42/RN4678 modules can be
@@ -467,6 +468,40 @@ without an EEPROM, are classic-only.
 > `ShimConfig_checkBtModeFromConfig`
 > (`Configuration/shimmer_config.c:637-668`), keyed on
 > `ShimBrd_doesDeviceSupportBle()`.
+
+**A Shimmer3R can't be connected to until about 8 s after power-on.** After a
+power-on or a reset the firmware starts BLE advertising, and makes the classic
+side discoverable and connectable, only 3.5 to 3.6 s after the Bluetooth
+module's boot message. On the bench a unit became connectable 7.7 to 8.3 s after
+power-on, about 2.4 s after the firmware had finished booting, so the idle blue
+blink is already running by then. What a host needs to allow for:
+
+- **Keep trying.** A host that reconnects after a reset should go on for at
+  least 15 s.
+- **Ignore an advert at about 4 s.** The module advertises by itself for a moment
+  while it starts, until the firmware's set-up stops it. A connection attempt
+  made on that advert completes only once advertising starts for good, if the
+  host waits that long.
+
+The delay avoids a fault inside the IF820. About 3.0 s after its boot message
+the module stops serving a BLE link that is already up, and the link times out.
+With a stream started as soon as the link was up, 9 of 10 power-ons lost it, all
+within 20 ms of the same moment after the boot message (v1.4.16.16). A link made
+after that moment is not affected.
+
+If the module stops answering or restarts while advertising starts, the unit
+restarts itself to set the module up again. It does so at most twice in a row,
+and not during a recording.
+
+**Firmware without the delay can be connected to about 3.5 s sooner, before that
+moment.** With such firmware, wait until about 8 s after power-on before
+connecting over BLE, or expect to lose the first link and connect again.
+
+> `shimmer3r-firmware` `Shimmer_Driver/CYW20820/CYW20820.c`:
+> `BT_ADV_START_DELAY_TICKS`, `BT_advStartTick()` and
+> `BT_serviceDeferredAdvStart()`. **Not in the pinned
+> `shimmer3r-firmware` revision**: see
+> [Still unverified](#still-unverified--not-found-in-code).
 
 The BLE link is a **cable-replacement service provided by the Bluetooth module
 itself**, not by the firmware. The module terminates GATT and presents the
@@ -4318,9 +4353,10 @@ genuinely usable commands a Java-based host has to send as raw bytes:
 
 ## Still unverified / not found in code
 
-Everything above is derived from source, with three exceptions, all listed below:
+Everything above is derived from source, with four exceptions, all listed below:
 the Shimmer3R 300-byte transmit hand-off in [§2.2](#22-ble), which is
-bench-measured and listed first; the Shimmer3 classic group figures and the
+bench-measured; the Shimmer3R's connection times after a power-on, also in
+[§2.2](#22-ble) and bench-measured; the Shimmer3 classic group figures and the
 Android sniff behaviour ([§6.3](#63-interleaving), `DUMMY_COMMAND` in
 [§7.12](#712-control-and-test)), which are bench-measured; and the `SET_FEATURE` warning not to arm
 reboot-on-disconnect for a Bluetooth module update
@@ -4346,6 +4382,14 @@ them.
   it. **To do:** once the changes are on
   `shimmer3r-firmware`'s main branch, move the **Verified against** pin to that
   commit, add line ranges to the §2.1 citations, and remove this entry.
+- **The Shimmer3R's delayed advertising start ([§2.2](#22-ble)) is not yet in a
+  pinned revision, and its times are bench measurements.** It describes a
+  `shimmer3r-firmware` change that was in review when written. The
+  times come from two units, one with IF820 v1.4.16.16 and one with v1.4.18.18.
+  What the module does 3.0 s after its boot is not known, and whether a classic
+  link is hit at that moment too was not tested. **To do:** once the change is on
+  `shimmer3r-firmware`'s main branch, move the **Verified against** pin to that
+  commit and remove the first part of this entry.
 - **The Shimmer3 classic group size ([§6.3](#63-interleaving)) is not yet in a
   pinned revision, and its figures and the Android sniff behaviour
   (`DUMMY_COMMAND`, [§7.12](#712-control-and-test)) are bench measurements.**
