@@ -40,6 +40,9 @@ extern "C"
    * wins only by link order, or the link fails on toolchains that reject two
    * weak definitions. The same applies to every __weak hook in this library. */
   void platform_reset(void);
+  /* a reset the firmware chose (a reboot on disconnect, a Bluetooth module
+   * restart), as opposed to one that recovers from a fault */
+  void platform_resetPlanned(void);
   void platform_delayMs(const uint32_t delay_time_ms);
   uint32_t platform_getTick(void);
   void platform_processHwRevision(void);

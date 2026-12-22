@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "FwUpdate/shimmer_fwu_boot.h"
+#include "FwUpdate/shimmer_fwu_handoff.h"
 #include "FwUpdate/shimmer_fwu_image.h"
 #include "FwUpdate/shimmer_fwu_layout.h"
 #include "FwUpdate/shimmer_fwu_records.h"
@@ -44,6 +45,8 @@ static int simOpsLeft = -1; /* ops before the power cut; -1 = never */
 static bool simPowerOff;
 static tear_mode_t simTear = TEAR_ECC;
 static uint32_t simOps;
+static uint32_t simDeadPage; /* pages whose erase always fails (0 = none) */
+static uint32_t simDeadPage2;
 
 static void simReset(void)
 {
@@ -53,6 +56,8 @@ static void simReset(void)
   simOpsLeft = -1;
   simPowerOff = false;
   simOps = 0U;
+  simDeadPage = 0U;
+  simDeadPage2 = 0U;
 }
 
 static void simPowerOn(void)
@@ -126,7 +131,7 @@ static bool simErase(uint32_t addr)
 {
   uint32_t off = addr - SIM_BASE;
 
-  if (simPowerOff)
+  if (simPowerOff || addr == simDeadPage || addr == simDeadPage2)
   {
     return false;
   }
@@ -771,78 +776,94 @@ static void test_decide(void)
   expectDecision("confirmed image damaged: restore from its copy",
       ShimFwu_decide(&s, &in), FWU_BOOT_RESTORE, FWU_LOC_AREA2);
 
-  /* an image named by a download in progress, in the app slot */
+  /* an image with the CRC of a download in progress, in the app slot: the
+   * boot stage never copies an unfinished download, so it came from outside
+   * (a DFU of the same build) and is adopted, not restored over */
   s = stateAfter(4U);
   in = inputs(true, CRC_NEW, false);
-  expectDecision("an image the records name as downloading is not adopted",
-      ShimFwu_decide(&s, &in), FWU_BOOT_RESTORE, FWU_LOC_AREA1);
+  expectDecision("an image matching an unfinished download is adopted",
+      ShimFwu_decide(&s, &in), FWU_BOOT_ADOPT_AND_START, FWU_LOC_NONE);
 }
 
 /* ---- whole updates, as the boot stage would run them -------------------- */
 
-/* The app slot and both areas as the CRC each currently holds (0 = garbage) */
+/* The app slot and both areas as the CRC each currently holds (0 = garbage),
+ * and what the boot stage's copy does to them */
 static uint32_t appImage;
+static uint32_t appLen = LEN_OLD;
 static uint32_t areaImage[2];
+static bool bootPower;
+static int copyFaults; /* copies whose write into the app slot fails */
+static int copies;
 
+static bool modelExternalPower(void)
+{
+  return bootPower;
+}
+
+static bool modelAppImage(uint32_t *crc, uint32_t *length)
+{
+  if (appImage == 0U)
+  {
+    return false;
+  }
+  *crc = appImage;
+  *length = appLen;
+  return true;
+}
+
+static bool modelAreaIntact(uint32_t addr, uint32_t length, uint32_t crc)
+{
+  uint8_t i = (addr == FWU_AREA2_ADDR) ? 1U : 0U;
+
+  (void) length;
+  return areaImage[i] != 0U && areaImage[i] == crc;
+}
+
+/* A copy is one flash operation for the power-cut walks: cut, it leaves the
+ * app slot torn (no image) */
+static fwu_copy_result_t modelCopy(uint32_t from, uint32_t length, uint32_t crc)
+{
+  if (!modelAreaIntact(from, length, crc))
+  {
+    return FWU_COPY_SOURCE_BAD;
+  }
+  copies++;
+  if (simPowerOff || simCutNow())
+  {
+    appImage = 0U;
+    return FWU_COPY_FAILED;
+  }
+  if (copyFaults > 0)
+  {
+    copyFaults--;
+    appImage = 0U;
+    return FWU_COPY_FAILED;
+  }
+  appImage = crc;
+  appLen = length;
+  return FWU_COPY_OK;
+}
+
+static void runFor(fwu_boot_run_t *run, bool power, uint32_t failedStarts)
+{
+  memset(run, 0, sizeof(*run));
+  bootPower = power;
+  run->externalPower = modelExternalPower;
+  run->appImage = modelAppImage;
+  run->areaIntact = modelAreaIntact;
+  run->copyToApp = modelCopy;
+  run->failedStarts = failedStarts;
+}
+
+/* One reset of the boot stage: ShimFwu_bootRun() itself, against the model */
 static fwu_boot_action_t bootOnce(fwu_store_t *store, bool power, uint32_t failedStarts)
 {
-  for (int guard = 0; guard < 8; guard++)
-  {
-    fwu_state_t s;
-    fwu_boot_inputs_t in;
+  fwu_boot_run_t run;
+  fwu_state_t s;
 
-    ShimFwu_scan(ops, store, &s);
-    if (store->nextSlot > FWU_SLOTS_PER_PAGE - FWU_COMPACT_BELOW_FREE)
-    {
-      ShimFwu_compact(ops, store, &s);
-    }
-    in = inputs(appImage != 0U, appImage, power);
-    in.failedStarts = failedStarts;
-    fwu_boot_decision_t d = ShimFwu_decide(&s, &in);
-    uint8_t ai = (d.location == FWU_LOC_AREA2) ? 1U : 0U;
-
-    switch (d.action)
-    {
-      case FWU_BOOT_INSTALL:
-        appImage = areaImage[ai];
-        if (appImage == s.area[ai].crc)
-        {
-          ShimFwu_append(ops, store, FWU_REC_TRIAL, d.location, 0U,
-              s.area[ai].crc, s.area[ai].length);
-        }
-        else
-        {
-          ShimFwu_append(ops, store, FWU_REC_INVALIDATE, d.location, 0U, 0U, 0U);
-          ShimFwu_append(ops, store, FWU_REC_RESULT, FWU_LOC_NONE,
-              FWU_RESULT_INCOMPLETE, 0U, 0U);
-        }
-        continue;
-      case FWU_BOOT_REFUSE_INSTALL:
-        ShimFwu_append(ops, store, FWU_REC_INVALIDATE, d.location, 0U, 0U, 0U);
-        ShimFwu_append(ops, store, FWU_REC_RESULT, FWU_LOC_NONE,
-            FWU_RESULT_INCOMPLETE, 0U, 0U);
-        continue;
-      case FWU_BOOT_FAIL_TRIAL:
-        ShimFwu_append(ops, store, FWU_REC_TRIAL_FAILED, FWU_LOC_APP, 0U, s.trialCrc, 0U);
-        continue;
-      case FWU_BOOT_RESTORE:
-        appImage = areaImage[ai];
-        if (appImage != s.confirmedCrc)
-        {
-          ShimFwu_append(ops, store, FWU_REC_INVALIDATE, d.location, 0U, 0U, 0U);
-        }
-        continue;
-      case FWU_BOOT_START_TRIAL:
-        ShimFwu_append(ops, store, FWU_REC_ATTEMPT, FWU_LOC_APP, d.count, s.trialCrc, 0U);
-        return d.action;
-      case FWU_BOOT_ADOPT_AND_START:
-        ShimFwu_append(ops, store, FWU_REC_ADOPT, FWU_LOC_APP, 0U, appImage, LEN_OLD);
-        return d.action;
-      default:
-        return d.action;
-    }
-  }
-  return FWU_BOOT_WAIT_FOR_POWER;
+  runFor(&run, power, failedStarts);
+  return ShimFwu_bootRun(ops, store, &s, &run).action;
 }
 
 /* What the firmware does to download crc into the free area */
@@ -978,6 +999,292 @@ static void test_update_cut_everywhere(void)
   }
 }
 
+/* ---- the boot stage's loop against faults ---------------------------------- */
+
+static void adoptedUnit(fwu_store_t *store)
+{
+  fwu_state_t s;
+
+  simReset();
+  appImage = CRC_OLD;
+  appLen = LEN_OLD;
+  areaImage[0] = areaImage[1] = 0U;
+  copyFaults = 0;
+  copies = 0;
+  ShimFwu_scan(ops, store, &s);
+  bootOnce(store, false, 0U);
+}
+
+static void test_copy_faults(void)
+{
+  fwu_store_t store;
+  fwu_state_t s;
+
+  testCase("test_copy_faults");
+
+  /* the app slot will not take the install: neither the download nor the
+   * copy is thrown away, and the next reset tries again */
+  adoptedUnit(&store);
+  firmwareDownload(&store, CRC_NEW, true);
+  copyFaults = 2;
+  expectU("app slot fails twice: nothing to start, on battery wait",
+      bootOnce(&store, false, 0U), FWU_BOOT_WAIT_FOR_POWER);
+  expectU("tried twice at this reset, no more", copies, 2);
+  ShimFwu_scan(ops, &store, &s);
+  expectTrue("the download is still pending", s.installPending);
+  expectTrue("the copy of the old firmware is kept", ShimFwu_confirmedCopy(&s) != FWU_LOC_NONE);
+  expectU("with power: ST's bootloader instead",
+      (copyFaults = 2, bootOnce(&store, true, 0U)), FWU_BOOT_ENTER_ST_BOOTLOADER);
+  expectU("fault gone: installs and starts the trial",
+      bootOnce(&store, false, 0U), FWU_BOOT_START_TRIAL);
+  expectX("the new image runs", appImage, CRC_NEW);
+
+  /* one failure, then the retry at the same reset works */
+  adoptedUnit(&store);
+  firmwareDownload(&store, CRC_NEW, true);
+  copyFaults = 1;
+  expectU("retried at the same reset", bootOnce(&store, false, 0U), FWU_BOOT_START_TRIAL);
+
+  /* the download itself reads back wrong: it is given up, the old firmware
+   * runs, and the app slot was never touched */
+  adoptedUnit(&store);
+  firmwareDownload(&store, CRC_NEW, true);
+  areaImage[1] = 0x0BADBAD0UL;
+  copies = 0;
+  expectU("bad download: the old firmware starts", bootOnce(&store, false, 0U), FWU_BOOT_START);
+  expectU("no copy was started", copies, 0);
+  expectX("old firmware untouched", appImage, CRC_OLD);
+  ShimFwu_scan(ops, &store, &s);
+  expectFalse("install given up", s.installPending);
+  expectU("result incomplete", s.lastResult, FWU_RESULT_INCOMPLETE);
+
+  /* the copy of the old firmware reads back wrong: the install is refused
+   * before the app slot is erased */
+  adoptedUnit(&store);
+  firmwareDownload(&store, CRC_NEW, true);
+  areaImage[0] = 0x0BADBAD1UL;
+  copies = 0;
+  expectU("bad backup: install refused, old firmware starts",
+      bootOnce(&store, false, 0U), FWU_BOOT_START);
+  expectU("no copy was started", copies, 0);
+  ShimFwu_scan(ops, &store, &s);
+  expectFalse("install refused", s.installPending);
+  expectTrue("the bad copy is no copy", ShimFwu_confirmedCopy(&s) == FWU_LOC_NONE);
+
+  /* a restore whose write fails keeps the copy for the next reset */
+  adoptedUnit(&store);
+  firmwareDownload(&store, CRC_NEW, true);
+  bootOnce(&store, false, 0U); /* trial start 1 */
+  bootOnce(&store, false, 0U); /* trial start 2 */
+  copyFaults = 2;
+  expectU("restore fails: wait", bootOnce(&store, false, 0U), FWU_BOOT_WAIT_FOR_POWER);
+  ShimFwu_scan(ops, &store, &s);
+  expectTrue("the copy is kept", ShimFwu_confirmedCopy(&s) != FWU_LOC_NONE);
+  expectU("next reset restores", bootOnce(&store, false, 0U), FWU_BOOT_START);
+  expectX("the old firmware is back", appImage, CRC_OLD);
+
+  /* already copied when the reset came (before TRIAL): no second copy */
+  adoptedUnit(&store);
+  firmwareDownload(&store, CRC_NEW, true);
+  appImage = CRC_NEW;
+  appLen = LEN_NEW;
+  copies = 0;
+  expectU("already in the app slot: trial without a copy",
+      bootOnce(&store, false, 0U), FWU_BOOT_START_TRIAL);
+  expectU("no copy", copies, 0);
+}
+
+/* A power cut during the copy, at an install and at a restore: the next reset
+ * copies again and nothing is lost */
+static void test_copy_cut(void)
+{
+  fwu_store_t store;
+
+  testCase("test_copy_cut");
+  adoptedUnit(&store);
+  firmwareDownload(&store, CRC_NEW, true);
+  simOps = 0U;
+  simOpsLeft = 0; /* the first flash operation of the boot stage: the copy */
+  bootOnce(&store, false, 0U);
+  expectTrue("the cut landed", simPowerOff);
+  simPowerOn();
+  expectU("next reset: copied again, trial starts", bootOnce(&store, false, 0U),
+      FWU_BOOT_START_TRIAL);
+  expectX("the new image runs", appImage, CRC_NEW);
+
+  bootOnce(&store, false, 0U); /* trial start 2 */
+  simOps = 0U;
+  simOpsLeft = 1; /* TRIAL_FAILED goes, then the restore is cut */
+  bootOnce(&store, false, 0U);
+  simPowerOn();
+  expectU("next reset: restored", bootOnce(&store, false, 0U), FWU_BOOT_START);
+  expectX("the old firmware is back", appImage, CRC_OLD);
+}
+
+/* A record slot that will not program: compacted once and tried again */
+static void test_record_slot_unwritable(void)
+{
+  fwu_store_t store;
+  fwu_state_t s;
+
+  testCase("test_record_slot_unwritable");
+  adoptedUnit(&store);
+  firmwareDownload(&store, CRC_NEW, true);
+  ShimFwu_scan(ops, &store, &s);
+  /* the next slot will not program (a power cut left it half written) */
+  simWritten[(store.page - SIM_BASE) / FWU_FLASH_WRITE_SIZE + store.nextSlot] = true;
+  expectU("compacted past it: the install goes ahead",
+      bootOnce(&store, false, 0U), FWU_BOOT_START_TRIAL);
+  ShimFwu_scan(ops, &store, &s);
+  expectTrue("on trial", s.trialActive && s.attempts == 1U);
+  expectTrue("on the other page", store.sequence > 1U);
+}
+
+/* Both pages refuse every write: nothing more is written, the confirmed
+ * firmware runs */
+static void test_records_blocked(void)
+{
+  fwu_store_t store;
+  fwu_state_t s;
+
+  testCase("test_records_blocked");
+  adoptedUnit(&store);
+  ShimFwu_scan(ops, &store, &s);
+  simPowerOff = true; /* no write or erase works; reads still do */
+  fwu_boot_run_t run;
+  runFor(&run, false, 0U);
+  run.pendingRecord = FWU_PENDING_RESULT | FWU_RESULT_FAILED;
+  expectU("records blocked: the confirmed firmware starts",
+      ShimFwu_bootRun(ops, &store, &s, &run).action, FWU_BOOT_START);
+  expectFalse("the pending record is kept for later", run.pendingRecordServed);
+
+  /* the status pages stop taking writes after End, the app slot still does:
+   * the new image is copied in, its TRIAL will not write, and the old
+   * firmware is restored over it rather than the new one started untried */
+  adoptedUnit(&store);
+  firmwareDownload(&store, CRC_NEW, true);
+  simDeadPage = FWU_STATUS_PAGE1_ADDR; /* neither page erases ... */
+  simDeadPage2 = FWU_STATUS_PAGE2_ADDR;
+  for (uint32_t q = 0U; q < SIM_QUADS; q++)
+  {
+    simWritten[q] = true; /* ... or programs */
+  }
+  expectU("records blocked mid-install: the confirmed firmware starts",
+      bootOnce(&store, false, 0U), FWU_BOOT_START);
+  expectX("restored over the untried image", appImage, CRC_OLD);
+}
+
+/* The firmware's CONFIRM that would not write, written by the boot stage */
+static void test_pending_confirm(void)
+{
+  fwu_store_t store;
+  fwu_state_t s;
+  fwu_boot_run_t run;
+
+  testCase("test_pending_confirm");
+  adoptedUnit(&store);
+  firmwareDownload(&store, CRC_NEW, true);
+  bootOnce(&store, false, 0U); /* installed, trial start 1 */
+  runFor(&run, false, 0U);
+  run.pendingRecord = FWU_PENDING_CONFIRM | (CRC_NEW & 0xFFFFU);
+  run.compactRequested = true;
+  expectU("confirmed by the boot stage: plain start",
+      ShimFwu_bootRun(ops, &store, &s, &run).action, FWU_BOOT_START);
+  expectTrue("served", run.pendingRecordServed && run.compactRequestServed);
+  ShimFwu_scan(ops, &store, &s);
+  expectTrue("confirmed", !s.trialActive && s.confirmedCrc == CRC_NEW);
+  expectU("result success", s.lastResult, FWU_RESULT_SUCCESS);
+}
+
+/* An image flashed from outside after End, before the boot stage installed */
+static void test_outside_flash_beats_install(void)
+{
+  fwu_store_t store;
+  fwu_state_t s;
+
+  testCase("test_outside_flash_beats_install");
+  adoptedUnit(&store);
+  firmwareDownload(&store, CRC_NEW, true);
+  appImage = 0x77777777UL; /* ST's DFU or the dock, before the deferred reset */
+  copies = 0;
+  expectU("the outside image is adopted", bootOnce(&store, false, 0U), FWU_BOOT_ADOPT_AND_START);
+  expectU("and not copied over", copies, 0);
+  ShimFwu_scan(ops, &store, &s);
+  expectFalse("the install is dropped", s.installPending);
+  expectX("the outside image is confirmed", s.confirmedCrc, 0x77777777UL);
+}
+
+/* A compaction during a trial keeps the trial image named, so a trial whose
+ * start cannot be recorded restores rather than adopts it */
+static void test_compaction_during_trial(void)
+{
+  fwu_store_t store;
+  fwu_state_t s;
+
+  testCase("test_compaction_during_trial");
+  adoptedUnit(&store);
+  firmwareDownload(&store, CRC_NEW, true);
+  bootOnce(&store, false, 0U); /* installed, trial start 1 */
+  ShimFwu_scan(ops, &store, &s);
+  expectTrue("compacted", ShimFwu_compact(ops, &store, &s));
+  ShimFwu_scan(ops, &store, &s);
+  expectTrue("the trial's source keeps its CRC", s.area[1].crc == CRC_NEW);
+  expectTrue("the trial image stays named", ShimFwu_namedByRecords(&s, CRC_NEW));
+  fwu_boot_inputs_t in = inputs(true, CRC_NEW, false);
+  in.trialBlocked = true;
+  expectDecision("trial start not recordable after a compaction: restore",
+      ShimFwu_decide(&s, &in), FWU_BOOT_RESTORE, FWU_LOC_AREA1);
+}
+
+/* Page 1 will not take a header: page 2 is used */
+static void test_dead_page_one(void)
+{
+  fwu_store_t store;
+  fwu_state_t s;
+
+  testCase("test_dead_page_one");
+  simReset();
+  simDeadPage = FWU_STATUS_PAGE1_ADDR;
+  ShimFwu_scan(ops, &store, &s);
+  expectTrue("a record still goes in",
+      ShimFwu_append(ops, &store, FWU_REC_ADOPT, FWU_LOC_APP, 0U, CRC_OLD, LEN_OLD));
+  ShimFwu_scan(ops, &store, &s);
+  expectTrue("adopted", s.confirmedValid && s.confirmedCrc == CRC_OLD);
+  expectX("on page 2", store.page, FWU_STATUS_PAGE2_ADDR);
+  /* and the compactions alternate onto page 2 only: page 1 never takes one */
+  expectFalse("a compaction onto the dead page fails", ShimFwu_compact(ops, &store, &s));
+  ShimFwu_scan(ops, &store, &s);
+  expectTrue("page 2 stays current", store.page == FWU_STATUS_PAGE2_ADDR && s.confirmedValid);
+}
+
+/* Two pages that both carry a valid header: the higher sequence wins */
+static void test_two_valid_pages(void)
+{
+  fwu_store_t store;
+  fwu_state_t s;
+
+  testCase("test_two_valid_pages");
+  adoptedUnit(&store);
+  firmwareDownload(&store, CRC_NEW, true);
+  ShimFwu_scan(ops, &store, &s);
+  uint32_t old = store.page;
+  uint32_t oldOff = old - SIM_BASE;
+  uint8_t saved[FWU_FLASH_PAGE_SIZE];
+  bool savedW[FWU_FLASH_PAGE_SIZE / FWU_FLASH_WRITE_SIZE];
+  memcpy(saved, &simMem[oldOff], sizeof(saved));
+  memcpy(savedW, &simWritten[oldOff / FWU_FLASH_WRITE_SIZE], sizeof(savedW));
+  /* a compaction whose last step, erasing the old page, never happened */
+  expectTrue("compacted", ShimFwu_compact(ops, &store, &s));
+  memcpy(&simMem[oldOff], saved, sizeof(saved));
+  memcpy(&simWritten[oldOff / FWU_FLASH_WRITE_SIZE], savedW, sizeof(savedW));
+  fwu_store_t again;
+  ShimFwu_scan(ops, &again, &s);
+  expectTrue("both pages valid, the newer one is current",
+      again.page != old && again.sequence == 2U);
+  expectTrue("the install is still pending", s.installPending);
+  expectU("and the boot stage installs it", bootOnce(&again, false, 0U), FWU_BOOT_START_TRIAL);
+}
+
 int main(void)
 {
   hostTestSilenceUnused();
@@ -996,6 +1303,15 @@ int main(void)
   test_decide();
   test_whole_updates();
   test_update_cut_everywhere();
+  test_copy_faults();
+  test_copy_cut();
+  test_record_slot_unwritable();
+  test_records_blocked();
+  test_pending_confirm();
+  test_outside_flash_beats_install();
+  test_compaction_during_trial();
+  test_dead_page_one();
+  test_two_valid_pages();
   return hostTestReport("fwu");
 }
 

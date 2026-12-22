@@ -157,8 +157,9 @@ typedef struct
 void ShimFwu_scan(const fwu_flash_ops_t *ops, fwu_store_t *store, fwu_state_t *state);
 
 /* Fills in the record's format and CRC, then appends it. Creates the first page
- * if there is none. Returns false if the page is full or the write failed; a
- * failed write still uses its slot. */
+ * if there is none (page 1, or page 2 if page 1 will not take one). Returns
+ * false if the page is full or the write failed; a failed write still uses its
+ * slot, and only a compaction gets past it. */
 bool ShimFwu_append(const fwu_flash_ops_t *ops,
     fwu_store_t *store,
     fwu_rec_type_t type,
@@ -167,8 +168,9 @@ bool ShimFwu_append(const fwu_flash_ops_t *ops,
     uint32_t imageCrc,
     uint32_t imageLength);
 
-/* Boot stage only: writes state to the other page and makes it current.
- * Returns false if a write failed; the old page then stays current. */
+/* Boot stage only: writes state to the other page and makes it current (with
+ * no current page, page 1, else page 2). Returns false if a write failed; the
+ * old page then stays current. */
 bool ShimFwu_compact(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_state_t *state);
 
 /* Applies one record to a state (what scan does for each slot). Exposed for

@@ -127,6 +127,9 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
         {
           state->installPending = false;
         }
+        /* a new update: the last update's outcome no longer applies, so the
+         * status reply after the restart reports this one's */
+        state->lastResult = FWU_RESULT_NONE;
       }
       break;
 
@@ -150,7 +153,11 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
       state->installPending = false;
       if (area != NULL)
       {
+        /* the image on trial came from here: the area still holds it, so it
+         * stays named (a compaction rewrites TRIAL, never the INSTALL) */
         area->status = FWU_AREA_TRIAL_SOURCE;
+        area->crc = rec->imageCrc32;
+        area->length = rec->imageLength;
       }
       break;
 
@@ -315,14 +322,23 @@ bool ShimFwu_append(const fwu_flash_ops_t *ops,
 
   if (store->page == 0U)
   {
-    /* no valid page: start page 1. A torn header leaves it invalid, and the
-     * next append starts again here. */
-    if (!ops->erasePage(FWU_STATUS_PAGE1_ADDR)
-        || !writeHeader(ops, FWU_STATUS_PAGE1_ADDR, 1U))
+    /* no valid page: start page 1, or page 2 if page 1 will not erase or take
+     * its header (a fault in that page). A torn header leaves the page
+     * invalid, and the next append starts again here. */
+    uint32_t first = 0U;
+
+    for (int i = 0; i < 2 && first == 0U; i++)
+    {
+      if (ops->erasePage(pageAddr[i]) && writeHeader(ops, pageAddr[i], 1U))
+      {
+        first = pageAddr[i];
+      }
+    }
+    if (first == 0U)
     {
       return false;
     }
-    store->page = FWU_STATUS_PAGE1_ADDR;
+    store->page = first;
     store->sequence = 1U;
     store->nextSlot = 1U;
   }
@@ -355,10 +371,9 @@ static bool putRecord(const fwu_flash_ops_t *ops,
   return ok;
 }
 
-bool ShimFwu_compact(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_state_t *state)
+static bool
+compactInto(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_state_t *state, uint32_t target)
 {
-  uint32_t target = (store->page == FWU_STATUS_PAGE1_ADDR) ? FWU_STATUS_PAGE2_ADDR :
-                                                             FWU_STATUS_PAGE1_ADDR;
   uint32_t oldPage = store->page;
   uint16_t slot = 1U;
   bool ok;
@@ -448,6 +463,18 @@ bool ShimFwu_compact(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_s
     (void) ops->erasePage(oldPage); /* a failure here leaves a lower page, which loses */
   }
   return true;
+}
+
+bool ShimFwu_compact(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_state_t *state)
+{
+  if (store->page == 0U)
+  {
+    /* neither page is current: either will do, page 2 if page 1 fails */
+    return compactInto(ops, store, state, FWU_STATUS_PAGE1_ADDR)
+        || compactInto(ops, store, state, FWU_STATUS_PAGE2_ADDR);
+  }
+  return compactInto(ops, store, state,
+      (store->page == FWU_STATUS_PAGE1_ADDR) ? FWU_STATUS_PAGE2_ADDR : FWU_STATUS_PAGE1_ADDR);
 }
 
 fwu_loc_t ShimFwu_confirmedCopy(const fwu_state_t *state)
