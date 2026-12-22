@@ -64,6 +64,7 @@ static struct
   uint32_t sinceCommandS; /* since the last update command, any link */
   uint32_t powerStableS;  /* since external power last came or went */
   bool lastPower;
+  uint32_t cardHeldS; /* the reset after End has waited this long for the card */
   bool runningOnTrial; /* the running image is the trial image */
   bool healthy;        /* the firmware has reached its healthy point */
 } s;
@@ -771,9 +772,16 @@ void ShimFwu_sessionTick1s(void)
   if (s.state == FWU_SESSION_VERIFIED)
   {
     /* the reset waits until logging or streaming stops, for a host using the
-     * card, for power to settle, and, if external power went after End, for
-     * the battery to read above the limit; then FWU_RESET_DELAY_S more */
-    if (!quietForRestart() || !batteryOk())
+     * card (at most FWU_RESTART_CARD_WAIT_MAX_S, so a host that keeps reading
+     * the drive cannot hold the update back for ever), for power to settle,
+     * and, if external power went after End, for the battery to read above
+     * the limit; then FWU_RESET_DELAY_S more */
+    if (plat->hostUsingCard() && s.cardHeldS < FWU_RESTART_CARD_WAIT_MAX_S)
+    {
+      s.cardHeldS++;
+      return;
+    }
+    if (plat->isSensing() || s.powerStableS < FWU_RESTART_POWER_STABLE_S || !batteryOk())
     {
       return;
     }

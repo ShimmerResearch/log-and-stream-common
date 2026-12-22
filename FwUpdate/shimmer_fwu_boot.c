@@ -132,7 +132,11 @@ static fwu_boot_decision_t lastResort(const fwu_boot_inputs_t *in)
 {
   if (in->appValid)
   {
-    return startOrLeave(in, FWU_BOOT_START, 0U);
+    /* adopted when the records can be written, so the running image is the
+     * confirmed one and the unit can still be updated (the firmware's Start
+     * refuses while the running image is not on record as confirmed) */
+    return startOrLeave(
+        in, in->recordsBlocked ? FWU_BOOT_START : FWU_BOOT_ADOPT_AND_START, 0U);
   }
   return nothingToStart(in);
 }

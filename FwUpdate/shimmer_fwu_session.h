@@ -39,6 +39,11 @@
 /* ... and this long since external power came or went, so a host that has just
  * found the unit (and opens its drive) is not cut off */
 #define FWU_RESTART_POWER_STABLE_S  10U
+/* The reset after End waits at most this long for a host to stop using the
+ * card: a host that keeps reading the drive cannot hold the update back for
+ * ever. The restart for a compaction and the Bluetooth reboots have no such
+ * limit. */
+#define FWU_RESTART_CARD_WAIT_MAX_S 60U
 /* A battery reading is trusted only this long after external power went: a
  * battery just off charge reads high */
 #define FWU_BATTERY_SETTLE_S        60U
@@ -52,14 +57,14 @@
  * the first release with the boot stage. A release from before it starts at
  * 0x08000000, so it cannot run from the app slot, and it is the boot stage's
  * own place it would take. ST's bootloader and the dock, the recovery routes,
- * have no such limit. v1.01.032 is the version of the tree this was built from
- * (main's latest release, which has no boot stage and no image header, so End
- * refuses it anyway); set it to the first boot-stage release's version when
- * that release is cut, and raise it if a later boot stage needs something
- * older firmware lacks. */
+ * have no such limit. v1.01.031, as decided for both layouts (22 December
+ * 2026). v1.01.031 and v1.01.032 are releases without a boot stage that still
+ * pass the floor; they have no image header, so End refuses them anyway. Set
+ * it to the first boot-stage release's version when that release is cut, and
+ * raise it if a later boot stage needs something older firmware lacks. */
 #define FWU_MIN_IMAGE_VERSION_MAJOR 1U
 #define FWU_MIN_IMAGE_VERSION_MINOR 1U
-#define FWU_MIN_IMAGE_VERSION_PATCH 32U
+#define FWU_MIN_IMAGE_VERSION_PATCH 31U
 
 /* Start flags */
 #define FWU_START_FLAG_ALLOW_OLDER  0x01U /* down to FWU_MIN_IMAGE_VERSION */
@@ -78,7 +83,7 @@ typedef enum
   FWU_OK = 0,
   /* Start: making the backup copy, send Start again. Start or Abort after End:
    * nothing changed, the install is recorded and the unit restarts about 2 s
-   * after End */
+   * after End, once quiet (section 7.3 of the update doc) */
   FWU_BUSY = 1,
   FWU_REFUSED_SENSING = 2, /* logging or streaming */
   FWU_REFUSED_OTHER_LINK = 3,
@@ -134,8 +139,8 @@ typedef struct
    * writes it after the compaction (FWU_PENDING_..., shimmer_fwu_handoff.h) */
   void (*keepRecord)(uint32_t pendingRecord);
   /* a host is using the SD card: the USB drive was read or written in the
-   * last few seconds, or a Bluetooth file transfer is running. The firmware's
-   * own restarts wait for it. */
+   * last few seconds, a Bluetooth file transfer is running, or the dock owns
+   * the card. The firmware's own restarts wait for it. */
   bool (*hostUsingCard)(void);
   /* the boot stage did not serve the compaction asked for before this start:
    * restarting for it again would not help (the session answers 18) */

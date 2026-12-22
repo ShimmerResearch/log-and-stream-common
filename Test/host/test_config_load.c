@@ -51,6 +51,12 @@ uint8_t InfoMem_read(uint16_t addr, uint8_t *buf, uint16_t size)
   return 0U;
 }
 
+/* the block a save cut after n blocks was writing */
+static int order0(uint32_t n)
+{
+  return (n < 31U) ? (int) (n + 1U) : 0;
+}
+
 static void goodPage(void)
 {
   for (uint32_t i = 0U; i < PAGE_BYTES; i++)
@@ -109,12 +115,52 @@ static void test_bad_word_anywhere_defaults(void)
   }
 }
 
+/* A settings save as the Shimmer3R makes it (Shimmer_Driver/hal_Infomem.c,
+ * InfoMem_update()): the page erased, blocks 1-31 programmed in order, then
+ * block 0 last. A power cut after any number of blocks, or inside one (a block
+ * that then fails to read), must leave either the whole new configuration or
+ * the defaults, never part of it. The firmware's own write order is a bench
+ * check (fwu.g1.settings_cut); this pins the rule the order relies on. */
+static void saveCutAfter(uint32_t blocksWritten, int tornBlock)
+{
+  static const uint8_t order[32] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+    14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 0 };
+  uint8_t next[PAGE_BYTES];
+
+  goodPage();
+  memcpy(next, infomem, PAGE_BYTES);
+  next[217] ^= 0x01U; /* the new configuration differs (bluetoothDisable's byte) */
+  memset(infomem, 0xFF, PAGE_BYTES);
+  for (uint32_t i = 0U; i < blocksWritten; i++)
+  {
+    memcpy(&infomem[order[i] * WORD_BYTES], &next[order[i] * WORD_BYTES], WORD_BYTES);
+  }
+  badWord = tornBlock;
+}
+
+static void test_save_cut_anywhere(void)
+{
+  uint8_t raw[PAGE_BYTES];
+
+  testCase("test_save_cut_anywhere");
+  for (uint32_t n = 0U; n < 32U; n++)
+  {
+    saveCutAfter(n, -1);
+    expectFalse("cut between blocks: the defaults", load(raw));
+    saveCutAfter(n, order0(n));
+    expectFalse("cut inside a block: the defaults", load(raw));
+  }
+  saveCutAfter(32U, -1);
+  expectTrue("a save that finished is used", load(raw));
+}
+
 int main(void)
 {
   hostTestSilenceUnused();
   test_good_page_loads();
   test_blank_page_defaults();
   test_bad_word_anywhere_defaults();
+  test_save_cut_anywhere();
   return hostTestReport("config_load");
 }
 

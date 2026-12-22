@@ -166,7 +166,11 @@ A settings save cut by a power cut can leave a word that fails the flash's
 error check. The firmware reads infomem with the update's flagged reads, so
 such a word reads as blank and is reported, and the configuration falls back
 to its defaults (`Configuration/shimmer_config_load.c`, DEV-699), as for a
-blank page; the calibration read reports it too.
+blank page; the calibration read reports it too. A save cut between two blocks
+leaves the later ones erased, which read as 0xFF with no error, so a save
+programs block 0 (the sampling rate and the sensors byte, which the load
+checks) last, after the rest of the configuration and the calibration: a save
+that did not finish then reads as a blank page.
 
 ### 1.4 Bluetooth transfer
 

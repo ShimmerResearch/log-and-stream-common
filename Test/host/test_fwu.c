@@ -1633,8 +1633,13 @@ static void test_lost_records(void)
   st.failedTrialValid = true;
   st.failedTrialCrc = CRC_NEW;
   fwu_boot_inputs_t in = inputs(true, CRC_NEW, false);
-  expectDecision("only a failed image left: it starts",
+  expectDecision(
+      "only a failed image left: it starts, adopted so it can be updated",
+      ShimFwu_decide(&st, &in), FWU_BOOT_ADOPT_AND_START, FWU_LOC_APP);
+  in.recordsBlocked = true;
+  expectDecision("with the records blocked: started, not adopted",
       ShimFwu_decide(&st, &in), FWU_BOOT_START, FWU_LOC_APP);
+  in.recordsBlocked = false;
   in.externalPower = true;
   in.failedStarts = FWU_BOOT_LOOP_LIMIT;
   expectDecision("but not past the start limit, with power",

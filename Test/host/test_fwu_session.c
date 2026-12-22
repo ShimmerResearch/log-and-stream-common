@@ -1263,7 +1263,53 @@ static void test_pins_session(void)
   startArgs(a, IMG_LEN, FWU_MIN_IMAGE_VERSION_MAJOR, FWU_MIN_IMAGE_VERSION_MINOR,
       (uint8_t) (FWU_MIN_IMAGE_VERSION_PATCH - 1U), crcNew, FWU_START_FLAG_ALLOW_OLDER);
   expectU("below the floor: 15", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_REFUSED_BELOW_FLOOR);
-  expectU("the floor is v1.01.032", FWU_MIN_IMAGE_VERSION_PATCH, 32U);
+  expectU("the floor is v1.01.031", FWU_MIN_IMAGE_VERSION_PATCH, 31U);
+}
+
+/* Final batch: a unit running an image the boot stage started as a last
+ * resort (a failed trial, no copy left) can still be updated, because the
+ * boot stage adopts it; and the reset after End waits for a host using the
+ * card, but at most FWU_RESTART_CARD_WAIT_MAX_S */
+static void test_final_batch(void)
+{
+  fwu_store_t store;
+  fwu_state_t st;
+  fwu_boot_inputs_t in;
+
+  testCase("test_final_batch");
+  freshUnit();
+  ShimFwu_scan(&flashOps, &store, &st);
+  ShimFwu_append(&flashOps, &store, FWU_REC_TRIAL, FWU_LOC_AREA2, 0U, crcNew, IMG_LEN);
+  ShimFwu_append(&flashOps, &store, FWU_REC_TRIAL_FAILED, FWU_LOC_APP, 0U, crcNew, 0U);
+  putImage(FWU_APP_ADDR, imgNew); /* the failed image, and no copy to restore */
+  ShimFwu_scan(&flashOps, &store, &st);
+  memset(&in, 0, sizeof(in));
+  in.appValid = true;
+  in.appCrc = crcNew;
+  in.appLength = IMG_LEN;
+  fwu_boot_decision_t d = ShimFwu_decide(&st, &in);
+  expectU("last resort: adopted", d.action, FWU_BOOT_ADOPT_AND_START);
+  ShimFwu_append(&flashOps, &store, FWU_REC_ADOPT, FWU_LOC_APP, 0U, crcNew, IMG_LEN);
+  ShimFwu_sessionInit(&platform);
+  settle();
+  expectU("and it can still be updated: the backup begins", startNew(FWU_LINK_USB), FWU_BUSY);
+
+  /* the reset after End waits while a host uses the card ... */
+  freshUnit();
+  expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  hostCard = true;
+  ticks(FWU_RESTART_CARD_WAIT_MAX_S - 1U);
+  expectU("no reset while the card is in use", resets, 0);
+  hostCard = false;
+  ticks(FWU_RESET_DELAY_S + 1U);
+  expectTrue("reset once it is free", resets > 0);
+
+  /* ... but not for ever */
+  freshUnit();
+  expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  hostCard = true;
+  ticks(FWU_RESTART_CARD_WAIT_MAX_S + FWU_RESET_DELAY_S + 1U);
+  expectTrue("reset after the cap, the card still in use", resets > 0);
 }
 
 int main(void)
@@ -1289,6 +1335,7 @@ int main(void)
   test_same_version_rollback_status();
   test_host_follows_the_doc();
   test_pins_session();
+  test_final_batch();
   test_backup_failures();
   test_backup_sensing_and_timeout();
   test_abort_and_after_end();

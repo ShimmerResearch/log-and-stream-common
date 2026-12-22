@@ -235,7 +235,10 @@ calls for) and asks again until the answer starts something. In order:
    unchecked download) or it is the trial image.
 8. **Any valid image at all**, even one the records reject (a failed trial with
    no copy left to restore): it may still partly work, and its starts count
-   towards the start limit below.
+   towards the start limit below. It is adopted (`ADOPT`) when the records can
+   be written, so it is the confirmed firmware and the unit can still be
+   updated; the firmware refuses an update while the running image is not on
+   record as confirmed.
 9. **Nothing valid:** ST's bootloader with external power; otherwise Stop mode
    until USB power, the dock or the button wakes the chip.
 
@@ -381,7 +384,7 @@ dock protocol's `BAD_ARG` frame instead.
 | `0x00` capability | GET | none | Reply: protocol version 1, layout 2 (copy-install), boot stage version (2), largest image (4), largest data block (2: 112 over USB), 2 bytes 0 |
 | `0x01` start | SET | image length (4), version major (2), minor (1), patch (1), image CRC-32 (4), flags (1: bit 0 = allow an older version) | Starts a session for this link. The first time after a flash from outside, the firmware first copies itself into a holding area and answers `BUSY` until that is done: send start again. After End it answers `BUSY` and changes nothing |
 | `0x02` data | SET | offset (4), then 16 to 112 bytes, a multiple of 16 | Writes the block at the offset the unit expects. A block it already has is compared, not written again. A write that fails gives the download up (11 or 18) |
-| `0x03` end | SET | none | Checks the image (header, stack pointer and reset vector, length, CRC, version, battery), records the install, and resets about 2 s later, once the unit is quiet (section 7.3) |
+| `0x03` end | SET | none | Checks the image (header, stack pointer and reset vector, length, CRC, version, battery), records the install, and resets about 2 s later once the unit is quiet: at most about 60 s later while a host keeps using the drive (section 7.3) |
 | `0x04` abort | SET | none | Ends the session; an open download is given up (its area invalidated, last update "refused or abandoned"). After End it answers `BUSY` and changes nothing |
 | `0x06` status | GET | none | The status reply |
 
@@ -448,9 +451,10 @@ Results, with what the host does next:
 - **Never below the floor**, `FWU_MIN_IMAGE_VERSION` in
   `FwUpdate/shimmer_fwu_session.h`: the first release with the boot stage. Bit 0
   does not lift it. Start checks the version it is given and End the image's
-  own header, and both answer 15. The floor is `v1.01.032`, the tree's own
-  version, for now (releases up to it have no boot stage and no header, so End
-  refuses them anyway); it is set to the first boot-stage release's version
+  own header, and both answer 15. The floor is `v1.01.031` for now, as decided
+  for both layouts on 22 December 2026. v1.01.031 and v1.01.032 are releases
+  without a boot stage that still pass it; they have no image header, so End
+  refuses them anyway. It is set to the first boot-stage release's version
   when that release is cut, and raised if a later boot stage needs something
   older firmware lacks.
 - **Not while logging or streaming:** start, data and end answer 2 and the
@@ -469,11 +473,15 @@ Results, with what the host does next:
 - **The firmware's own restarts wait for a quiet unit**: the reset after End,
   and the restart for a compaction (after 14). Both wait while logging or
   streaming, while a host uses the SD card (the USB drive read or written in
-  the last 10 s, or a Bluetooth file transfer running), and for 10 s after
-  external power comes or goes (`FWU_RESTART_POWER_STABLE_S`: a host that has
-  just found the unit opens its drive). The restart for a compaction also waits
-  5 s after the last update command (`FWU_RESTART_QUIET_S`), so the reply that
-  said 14 has gone, and does not happen at all if the boot stage could not
+  the last 10 s, a Bluetooth file transfer running, or the dock owning the
+  card), and for 10 s after external power comes or goes
+  (`FWU_RESTART_POWER_STABLE_S`: a host that has just found the unit opens its
+  drive). The reset after End waits for the card at most 60 s
+  (`FWU_RESTART_CARD_WAIT_MAX_S`), so a host that keeps reading the drive
+  cannot hold the update back; the restart for a compaction and the Bluetooth
+  reboots wait for it as long as it takes. The restart for a compaction also
+  waits 5 s after the last update command (`FWU_RESTART_QUIET_S`), so the reply
+  that said 14 has gone, and does not happen at all if the boot stage could not
   compact at this start (start then answers 18).
 - A unit that resets during a download starts again from offset 0.
 
@@ -488,7 +496,8 @@ Results, with what the host does next:
    the table in section 7.2.
 3. Send the blocks, each at the offset the last reply gave. After a dropped
    link, read status and carry on from its offset; on 11, start again.
-4. Send end. The unit resets about 2 s later, once quiet.
+4. Send end. The unit resets about 2 s later once quiet, at most about a
+   minute later while a host keeps using the drive.
 5. Wait about 30 to 40 s for the unit to come back, then read the status, and
    decide in this order, the version last:
    - byte 0 not 0: the session from before the restart is still open (the
@@ -555,7 +564,11 @@ does it. An update over USB never erases infomem.
   error anywhere else - the running code - goes to the usual handlers. Infomem
   is read the same way: a torn settings save reports a read error, and the
   configuration falls back to its defaults
-  (`Configuration/shimmer_config_load.c`), not an all-0xFF page.
+  (`Configuration/shimmer_config_load.c`), not an all-0xFF page. A settings
+  save programs the page's block 0 (the sampling rate and the sensors byte)
+  last, after the rest and the calibration (`InfoMem_update()`), so a save cut
+  between blocks leaves block 0 erased and the defaults load, not a
+  half-written configuration.
 - Command `0x09` and the button hold ask the boot stage for ST's bootloader and
   reset (`JumpToBootloader()`), with external power only; on battery they are
   ignored and the firmware carries on.
@@ -593,7 +606,9 @@ does it. An update over USB never erases infomem.
   3 s at power-on with USB plugged in. The boot stage reads the button before
   any SD card is involved.
 - A long operation bracketed for the watchdog is fed for at most 300 s, so a
-  hang inside one still ends in a reset. The factory test's Bluetooth report
+  hang inside one still ends in a reset. The card's power-up is bracketed both
+  where the firmware takes the card (`Board_sd2Mcu()`) and where FatFs
+  identifies it again at the first file access (`BSP_SD_Init()`). The factory test's Bluetooth report
   waits at most 5 s for a line; after one that never goes, the rest of the
   report is dropped until the radio takes it, so a host that disconnects
   mid-test cannot add up to a watchdog reset.
@@ -668,7 +683,15 @@ brackets), with every finding treated as real until testing shows otherwise:
   checks `ECCD` itself after a read, and clears corrections as it reads (30).
 - **With the records blocked, an outside image and a healthy trial start**
   (4, 5), and an unwritten `ADOPT` does not clear the start count (25).
-- **A torn settings page gives the defaults** (6).
+- **A torn settings page gives the defaults** (6), and a save programs block 0
+  last, so a save cut between blocks gives the defaults too.
+- **The last-resort image is adopted** when the records can be written, so the
+  unit can still be updated (from option 1's review).
+- **The reset after End waits for the card at most 60 s**, and a dock that owns
+  the card counts as using it; **the card's second power-up** (the first file
+  access) is bracketed for the watchdog (from option 1's review).
+- **The version floor is v1.01.031** for both layouts (decided 22
+  December 2026).
 - **One holding area's fault is reported as lasting** (7: 18), and 11, 14 and
   18 each say what the host does next (8, section 7.2).
 - **The Bluetooth reboots wait, not drop** (9), also through a trial that is
@@ -789,6 +812,8 @@ passes the code assumes the worst case:
 | The restarts held while a PC writes the drive (round 2, 10, 28) | Copy a large file to the drive, trigger 14 (fill the records) | The restart comes 10 s after the copy ends |
 | The calibration across a dock flash (round 2, 14) | Dock-flash a calibrated unit with Consensys, Reload ticked and not | Record what Consensys puts back; this document says the calibration is lost |
 | The image tool's start record with `STM32_Programmer_CLI -s` (round 2, 32) | Flash `_update.hex` to a unit with the boot stage through DFU with `-s` and no address | The unit starts in the boot stage (its start count moves) |
+| A settings save cut between blocks or inside one (`fwu.g1.settings_cut`) | Cut the power during a settings write from Consensys at each point (or stop under a debugger after each block of `InfoMem_update()` and reset) | The unit comes back with the full new configuration or the defaults, never Bluetooth off or 0.5 Hz |
+| The card identified again at the first file access with a slow card | A card that takes long to power up; start logging after boot | No watchdog reset |
 | An LED during a slow install or restore (16), and for a rollback | Open | Decided by testing |
 
 The boot stage's hash in `boot_stage_hashes.txt` is CI's build of it, and

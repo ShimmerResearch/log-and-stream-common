@@ -207,7 +207,7 @@ between. The test side is
    pull request now builds its own platform in CI (`build-check.yml`); the other
    platform needs its own pull request bumping the pin.
    - **Shimmer3R, first release with the boot stage only:** set
-     `FWU_MIN_IMAGE_VERSION` (`FwUpdate/shimmer_fwu_session.h`, now `v1.01.032`)
+     `FWU_MIN_IMAGE_VERSION` (`FwUpdate/shimmer_fwu_session.h`, now `v1.01.031`)
      to the version this run will give the release. The update commands never
      install anything older ([SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md)
      §7.3). Raise it again only if a later boot stage needs something older
