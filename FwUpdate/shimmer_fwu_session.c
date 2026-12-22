@@ -487,9 +487,15 @@ fwu_result_code_t ShimFwu_sessionEnd(fwu_link_t link)
   }
   /* the route the image came by: FWU_LINK_USB and FWU_LINK_BLUETOOTH are
    * FWU_ROUTE_USB and FWU_ROUTE_BLUETOOTH */
-  if (!append(FWU_REC_INSTALL, (fwu_slot_t) s.dest, (uint8_t) s.owner, s.crc, s.length))
+  if (!append(FWU_REC_INSTALL, (fwu_slot_t) s.dest, (uint8_t) s.owner, s.crc, s.length)
+      && !(rec.installPending && rec.installSlot == s.dest
+          && ShimFwu_slotState(&rec, (fwu_slot_t) s.dest)->crc == s.crc))
   {
-    return done(FWU_FLASH_ERROR);
+    /* it did not land: take the image back out of the records (as far as
+     * they still write), so the boot stage cannot install what the host is
+     * told failed. One that reports a failure but reads back as written is
+     * taken as written: the records are what the boot stage goes by. */
+    return refuseImage(FWU_FLASH_ERROR);
   }
   s.state = FWU_SESSION_VERIFIED;
   s.resetInS = FWU_RESET_DELAY_S;
@@ -586,8 +592,10 @@ void ShimFwu_sessionTick1s(void)
      * waits for external power or a charge */
     if (s.resetInS == 0U && !plat->isSensing() && batteryOk())
     {
-      /* nor while the host is writing the USB drive, for a minute at most */
-      if (plat->usbDriveIdle() || s.driveWaitS >= FWU_RESET_DRIVE_WAIT_S)
+      /* nor while the host is writing the USB drive, or the dock has the SD
+       * card (a unit docked while it waits for a charge), for a minute at
+       * most */
+      if ((plat->usbDriveIdle() && !plat->dockHasCard()) || s.driveWaitS >= FWU_RESET_DRIVE_WAIT_S)
       {
         plat->reset();
       }

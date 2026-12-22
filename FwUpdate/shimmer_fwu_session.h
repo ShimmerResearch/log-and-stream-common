@@ -31,7 +31,8 @@
 #define FWU_RESET_DELAY_S \
   2U /* after a successful End, time for the reply to go */
 /* the most the reset after End waits for the host to leave the USB drive
- * alone, so a PC that keeps touching it cannot hold the update for ever */
+ * alone (or the dock to give back the SD card), so a PC that keeps touching
+ * it cannot hold the update for ever */
 #define FWU_RESET_DRIVE_WAIT_S      60U
 /* Install refused below this charge (percent) unless on external power.
  * Changeable at run time with ShimFwu_sessionSetMinBatteryPercent(). */
@@ -110,6 +111,8 @@ typedef struct
   /* the host has left the USB drive alone long enough (or there is no USB):
    * a reset now cuts none of its writes */
   bool (*usbDriveIdle)(void);
+  /* the dock has the SD card: its PC may be writing it */
+  bool (*dockHasCard)(void);
 } fwu_session_platform_t;
 
 void ShimFwu_sessionInit(const fwu_session_platform_t *platform);

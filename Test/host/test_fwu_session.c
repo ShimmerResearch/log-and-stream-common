@@ -35,7 +35,8 @@ static uint8_t *written; /* per 16-byte write unit */
 static uint32_t writes;
 static uint32_t erases;
 static uint32_t failWriteOnceAt; /* a write here fails once, leaving it erased */
-static uint32_t failEraseAt;     /* an erase of this page fails */
+static uint32_t lieWriteOnceAt; /* a write here lands but reports a failure, once */
+static uint32_t failEraseAt; /* an erase of this page fails */
 
 static bool inFlash(uint32_t addr, uint32_t len)
 {
@@ -68,6 +69,11 @@ static bool simWrite16(uint32_t addr, const void *src)
   written[off / 16U] = 1U;
   memcpy(&mem[off], src, 16U);
   writes++;
+  if (addr == lieWriteOnceAt)
+  {
+    lieWriteOnceAt = 0U;
+    return false;
+  }
   return true;
 }
 
@@ -146,6 +152,13 @@ static bool platUsbDriveIdle(void)
   return usbDriveIdle;
 }
 
+static bool dockHasCard = false; /* the dock has the SD card */
+
+static bool platDockHasCard(void)
+{
+  return dockHasCard;
+}
+
 static const fwu_session_platform_t platform = {
   &flashOps,
   platIsSensing,
@@ -157,6 +170,7 @@ static const fwu_session_platform_t platform = {
   platKeepRecord,
   platRestartForRecords,
   platUsbDriveIdle,
+  platDockHasCard,
 };
 
 /* ---- images ----------------------------------------------------------------- */
@@ -234,8 +248,10 @@ static void freshUnit(void)
   keptRecord = 0U;
   restarts = 0;
   failWriteOnceAt = 0U;
+  lieWriteOnceAt = 0U;
   failEraseAt = 0U;
   usbDriveIdle = true;
+  dockHasCard = false;
   ShimFwu_sessionInit(&platform);
 }
 
@@ -1180,6 +1196,103 @@ static void test_reset_waits_for_drive(void)
   expectU("reset at the limit", resets, 1);
 }
 
+/* The address of the next record entry */
+static uint32_t nextEntryAddr(void)
+{
+  fwu_store_t store;
+  fwu_state_t st;
+
+  ShimFwu_scan(&flashOps, &store, &st);
+  return store.page + (uint32_t) store.nextEntry * 16U;
+}
+
+/* End's INSTALL reports a flash error: taken as written if it reads back,
+ * otherwise taken back out of the records (final review, low point 1) */
+static void test_end_record_reads_back(void)
+{
+  fwu_state_t st;
+
+  testCase("test_end_record_reads_back");
+
+  /* it landed: End answers OK, and the reset follows */
+  freshUnit();
+  expectU("Start", startWith(FWU_LINK_USB, crcNew), FWU_OK);
+  expectU("data", sendBlocks(FWU_LINK_USB, imgNew), FWU_OK);
+  lieWriteOnceAt = nextEntryAddr();
+  expectU("End: the INSTALL landed though the flash said not",
+      ShimFwu_sessionEnd(FWU_LINK_USB), FWU_OK);
+  readState(&st);
+  expectTrue("install pending", st.installPending);
+  expectU("in B", st.installSlot, FWU_SLOT_B);
+  for (uint32_t i = 0U; i < FWU_RESET_DELAY_S; i++)
+  {
+    ShimFwu_sessionTick1s();
+  }
+  expectU("the reset follows", resets, 1);
+
+  /* it did not land: End answers 11, and nothing can install it */
+  freshUnit();
+  expectU("Start", startWith(FWU_LINK_USB, crcNew), FWU_OK);
+  expectU("data", sendBlocks(FWU_LINK_USB, imgNew), FWU_OK);
+  jamNextEntry();
+  expectU("End: the INSTALL did not land", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_FLASH_ERROR);
+  readState(&st);
+  expectFalse("no install pending", st.installPending);
+  {
+    fwu_boot_inputs_t in = bootInputs();
+    fwu_boot_decision_t d = ShimFwu_decide(&st, &in);
+    expectTrue("the boot stage does not try it", d.action != FWU_BOOT_BEGIN_TRIAL);
+    expectU("it starts A", d.slot, FWU_SLOT_A);
+  }
+  expectU("the session ended: Abort finds none",
+      ShimFwu_sessionAbort(FWU_LINK_USB), FWU_NO_SESSION);
+  for (uint32_t i = 0U; i < FWU_RESET_DELAY_S + 2U; i++)
+  {
+    ShimFwu_sessionTick1s();
+  }
+  expectU("no update reset", resets, 0);
+}
+
+/* The reset after End waits while the dock has the SD card: a unit docked
+ * while it waits for a charge (final review, low point 3) */
+static void test_reset_waits_for_dock_card(void)
+{
+  testCase("test_reset_waits_for_dock_card");
+  freshUnit();
+  externalPower = true;
+  batteryMv = 3500U;
+  expectU("update on USB power", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  externalPower = false; /* unplugged: the reset waits for a charge */
+  for (uint32_t i = 0U; i < 5U; i++)
+  {
+    ShimFwu_sessionTick1s();
+  }
+  expectU("waiting for a charge", resets, 0);
+  externalPower = true; /* docked: power, and the dock takes the card */
+  dockHasCard = true;
+  for (uint32_t i = 0U; i < FWU_RESET_DRIVE_WAIT_S; i++)
+  {
+    ShimFwu_sessionTick1s();
+  }
+  expectU("no reset while the dock has the card", resets, 0);
+  ShimFwu_sessionTick1s();
+  expectU("a unit left on the dock still updates, at the limit", resets, 1);
+
+  /* the dock gives the card back: the reset goes at once */
+  freshUnit();
+  externalPower = true;
+  expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  dockHasCard = true;
+  for (uint32_t i = 0U; i < FWU_RESET_DELAY_S + 3U; i++)
+  {
+    ShimFwu_sessionTick1s();
+  }
+  expectU("waiting for the card", resets, 0);
+  dockHasCard = false;
+  ShimFwu_sessionTick1s();
+  expectU("reset once the dock gives it back", resets, 1);
+}
+
 int main(void)
 {
   mem = malloc(FLASH_BYTES);
@@ -1215,6 +1328,8 @@ int main(void)
   test_reboot_when_idle();
   test_update_after_last_resort();
   test_reset_waits_for_drive();
+  test_end_record_reads_back();
+  test_reset_waits_for_dock_card();
   return hostTestReport("fwu_session");
 }
 

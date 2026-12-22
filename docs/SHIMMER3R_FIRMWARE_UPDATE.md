@@ -476,7 +476,7 @@ end, abort or GET with the wrong number of argument bytes.
 | `0x00` capability | GET | none | Reply: protocol version 1, layout 1 (A/B slots), boot stage version (2), largest image (4), largest data block (2: 112 over USB), **running slot** (1: 1 = A, 2 = B), 1 byte 0 |
 | `0x01` start | SET | image length (4), version major (2), minor (1), patch (1), image CRC-32 (4), flags (1: bit 0 = allow an older version) | Starts a session for this link, into the slot the unit is not running from |
 | `0x02` data | SET | offset (4), then 16 to 112 bytes, a multiple of 16 | Writes the block at the offset the unit expects. A block it already has is compared, not written again. The block that completes the image header (at `+0x400`) is followed by the header checks: slot, length and CRC against start, version |
-| `0x03` end | SET | none | Checks the image (the header checks again, the CRC of the whole image, battery), records the install, and resets about 2 s later: once the host has left the USB drive alone for 10 s, for a minute at most |
+| `0x03` end | SET | none | Checks the image (the header checks again, the CRC of the whole image, battery), records the install, and resets about 2 s later: once the host has left the USB drive alone for 10 s and the dock does not have the SD card, for a minute at most |
 | `0x04` abort | SET | none | Ends the session. After end the install is already recorded: abort, like start, then answers 1 and changes nothing |
 | `0x06` status | GET | none | The status reply |
 
@@ -504,8 +504,8 @@ the image length; end before the whole image has arrived), 10 a repeated block d
 13 bad image, 14 the records are full (reset first), 15 older than the floor
 (section 7.3), 16 the build for the slot the unit runs from (section 7.3), 1
 start or abort after end: nothing changed, the install is recorded and the
-unit restarts about 2 s after end (later while the host writes the USB drive:
-up to a minute). What a host does on 11 is in section 7.4.
+unit restarts about 2 s after end (later while the host writes the USB drive
+or the dock has the SD card: up to a minute). What a host does on 11 is in section 7.4.
 
 ### 7.3 Rules
 
@@ -554,7 +554,11 @@ up to a minute). What a host does on 11 is in section 7.4.
 
 Send one frame and wait for its reply before the next: the CDC port keeps only
 the first frame of a USB transfer (as before this work,
-[SHIMMER3_DOCK_PROTOCOL.md](SHIMMER3_DOCK_PROTOCOL.md)).
+[SHIMMER3_DOCK_PROTOCOL.md](SHIMMER3_DOCK_PROTOCOL.md)). Read every reply: one
+the host has not taken within 2 s is left pending, and replies sent while it
+is pending are dropped, until the host reads it or the port goes. Before this,
+a host that kept the port configured but stopped reading held the unit's main
+loop until the watchdog reset it.
 
 1. Over USB-C, send capability. A unit that answers `BAD_CMD` there has no
    boot stage yet: it needs the release hex through ST's DFU or the dock first
@@ -569,8 +573,9 @@ the first frame of a USB transfer (as before this work,
 4. Send the blocks, each at the offset the last reply gave. After a dropped
    link, read status and carry on from its offset.
 5. Send end. The unit resets about 2 s later, or once the host has left the
-   USB drive alone for 10 s: a PC writing the drive delays it, for a minute at
-   most.
+   USB drive alone for 10 s and the dock does not have the SD card: a PC
+   writing the drive (or the card, through a dock the unit was put on while it
+   waited for a charge) delays it, for a minute at most.
 6. Wait about 30 to 40 s, then read the version (`UART_PROP_VER`) and the
    status. New version and confirmed: done. New version on trial: read again
    shortly. Old version and last update "failed": rolled back. Old version and
@@ -584,7 +589,11 @@ the first frame of a USB transfer (as before this work,
 - **Data:** the quad-word at that offset may be half written and cannot be
   written again, so sending it again answers 11 for ever. Send abort, then
   start again.
-- **End:** the install record would not write. Send abort, then start again.
+- **End:** the install record would not write, so the image is taken back
+  out of the records (as far as they still write) and the session is over:
+  abort answers 12. Start answers 11 until the unit has restarted for its
+  records, as below; then start again. An install record that reports a
+  failure but reads back as written is taken as written, and end answers 0.
 - **Start, the records:** a record would not write, or the records disagree
   with the running firmware (a trial on record for the other slot, or the
   running slot or image not the confirmed one). The unit asks its boot stage
