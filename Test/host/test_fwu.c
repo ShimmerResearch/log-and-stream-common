@@ -1581,7 +1581,8 @@ static void test_lost_record(void)
   loseLastRecord(&store);
   slotImage[0] = 0U;
   slotImage[1] = CRC_NEW;
-  expectU("on battery: B starts as a last resort", bootOnce(&store, false, 0U), FWU_BOOT_START);
+  expectU("on battery: B adopted as a last resort", bootOnce(&store, false, 0U),
+      FWU_BOOT_ADOPT_AND_START);
   expectU("B", running, FWU_SLOT_B);
   expectU("but not past the start limit with power",
       bootOnce(&store, true, FWU_BOOT_LOOP_LIMIT), FWU_BOOT_ENTER_ST_BOOTLOADER);
@@ -1631,6 +1632,101 @@ static void test_lost_record(void)
   bootHealthyTrialSlot = FWU_SLOT_NONE;
 }
 
+/* Is there a record of this type on the current page? */
+static bool pageHasRecord(const fwu_store_t *store, fwu_rec_type_t type)
+{
+  for (uint16_t e = 1U; e < store->nextEntry; e++)
+  {
+    if (simMem[store->page - SIM_BASE + (uint32_t) e * FWU_FLASH_WRITE_SIZE] == (uint8_t) type)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Each condition of the lost-record fixes, so none can be undone unnoticed
+ * (review, final batch B4) */
+static void test_lost_record_conditions(void)
+{
+  fwu_store_t store;
+  fwu_state_t s;
+
+  testCase("test_lost_record_conditions");
+  bootCompactRequested = false;
+  bootPendingRecord = 0U;
+
+  /* the healthy-start word with another image (or none) in that slot: not
+   * confirmed */
+  for (int img = 0; img < 2; img++)
+  {
+    simReset();
+    ShimFwu_scan(ops, &store, &s);
+    for (uint32_t i = 0U; i < 6U; i++)
+    {
+      appendStep(&store, &updateSteps[i]); /* B on trial, one start */
+    }
+    slotImage[0] = CRC_OLD;
+    slotImage[1] = (img == 0) ? 0x66666666UL : 0U;
+    bootHealthyTrialSlot = FWU_SLOT_B;
+    (void) bootOnce(&store, false, 0U);
+    ShimFwu_scan(ops, &store, &s);
+    /* the trial's image (CRC_NEW) is never the one confirmed; another valid
+     * image there is adopted as one flashed from outside, by design */
+    expectFalse(img == 0 ? "another image in B: the trial not confirmed" :
+                           "no image in B: the trial not confirmed",
+        s.confirmedSlot == FWU_SLOT_B && s.slot[1].crc == CRC_NEW);
+    expectU("and no trial left on", s.trialActive, false);
+    expectFalse("no CONFIRM written for an image not in the slot",
+        pageHasRecord(&store, FWU_REC_CONFIRM));
+  }
+
+  /* the word naming the other slot: the trial is started, not confirmed */
+  simReset();
+  ShimFwu_scan(ops, &store, &s);
+  for (uint32_t i = 0U; i < 6U; i++)
+  {
+    appendStep(&store, &updateSteps[i]);
+  }
+  slotImage[0] = CRC_OLD;
+  slotImage[1] = CRC_NEW;
+  bootHealthyTrialSlot = FWU_SLOT_A;
+  expectU("the word names A, the trial is B: started again",
+      bootOnce(&store, false, 0U), FWU_BOOT_START_TRIAL);
+  bootHealthyTrialSlot = FWU_SLOT_NONE;
+
+  /* the last resort never starts a download End did not check */
+  simReset();
+  ShimFwu_scan(ops, &store, &s);
+  for (uint32_t i = 0U; i < 3U; i++)
+  {
+    appendStep(&store, &updateSteps[i]); /* B downloading */
+  }
+  slotImage[0] = 0U;
+  slotImage[1] = CRC_NEW;
+  expectU("only a downloading image in B: not started, waits",
+      bootOnce(&store, false, 0U), FWU_BOOT_WAIT_FOR_POWER);
+
+  /* a DL_START into the trial's own slot does not confirm the trial */
+  ShimFwu_stateInit(&s);
+  for (uint32_t i = 0U; i < 6U; i++)
+  {
+    applyStep(&s, &updateSteps[i]);
+  }
+  applyRecord(&s, FWU_REC_DL_START, FWU_SLOT_B, 0x77777777UL, LEN_NEW);
+  expectU("A still the confirmed slot", s.confirmedSlot, FWU_SLOT_A);
+
+  /* a CONFIRM for another image while a trial is on record is ignored */
+  ShimFwu_stateInit(&s);
+  for (uint32_t i = 0U; i < 6U; i++)
+  {
+    applyStep(&s, &updateSteps[i]);
+  }
+  applyRecord(&s, FWU_REC_CONFIRM, FWU_SLOT_B, 0x88888888UL, LEN_NEW);
+  expectTrue("the trial still on", s.trialActive);
+  expectU("A still confirmed", s.confirmedSlot, FWU_SLOT_A);
+}
+
 int main(void)
 {
   hostTestSilenceUnused();
@@ -1662,6 +1758,7 @@ int main(void)
   test_pending_records();
   test_two_valid_pages();
   test_lost_record();
+  test_lost_record_conditions();
   return hostTestReport("fwu");
 }
 

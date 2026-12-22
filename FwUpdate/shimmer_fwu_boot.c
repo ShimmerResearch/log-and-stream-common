@@ -207,7 +207,9 @@ fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inpu
 
     if (s->status == FWU_SLOT_REJECTED && holdsNamed(state, in, slot))
     {
-      return startOrLeave(in, FWU_BOOT_START, slot);
+      /* adopted (count 0: not an update), so the records name a confirmed
+       * slot again and the firmware can be updated from it */
+      return startOrLeave(in, FWU_BOOT_ADOPT_AND_START, slot);
     }
   }
 

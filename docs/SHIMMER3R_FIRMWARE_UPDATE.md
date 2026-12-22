@@ -269,10 +269,13 @@ row the firmware has started without reaching the healthy point. In order:
 5. **The confirmed firmware:** start its slot if the image there is valid.
 6. **The fallback:** if the confirmed firmware is damaged, adopt and start the
    fallback.
-7. **Last resort:** a valid image the records reject is started rather than
-   nothing. A good image is rejected only when a record about it could not be
-   read; one that really fails keeps failing, and with external power the
-   start limit then sends the unit to ST's bootloader.
+7. **Last resort:** a valid image the records reject is adopted (with no
+   route: it is not an update) and started rather than nothing, so the
+   records name a confirmed slot again and the unit can still be updated. A
+   good image is rejected only when a record about it could not be read; one
+   that really fails keeps failing, and with external power the start limit
+   then sends the unit to ST's bootloader. An image still downloading is
+   never started this way.
 8. **Nothing valid:** ST's bootloader with external power; otherwise Stop mode
    until USB power, the dock or the button wakes the chip.
 
@@ -622,11 +625,14 @@ such a file to a unit that has a boot stage, but must not refuse it:
   also loads the defaults rather than a half-blank configuration. Each flagged read also checks
   the error flag itself before it ends, and the second NMI the U5 may raise
   for an error a read has just dealt with is ignored.
-- The two Bluetooth reboots (reboot on disconnect, and the reboot after a
-  module restart) wait while an update session is open, and happen once it
-  ends and nothing is sensing (`ShimFwu_sessionRebootWhenIdle()`), so they
-  never cut a flash write and are not lost. While sensing they are skipped,
-  as before.
+- The Bluetooth reboots (on disconnect, after a module restart, and after a
+  failed advertising start, DEV-1824) wait while an update session is open,
+  and happen once it ends, nothing is sensing and the host has left the USB
+  drive alone for 10 s (`ShimFwu_sessionRebootWhenIdle()`), so they cut
+  neither a flash write nor a write to the drive, and are not lost. While
+  sensing they are skipped, as before. DEV-1824's limit on advertising
+  reboots still applies, and its count (backup register 18) is kept across
+  the backup-domain resets like the hand-off block.
 - The SD card's power-up is bracketed as a long operation with a 90 s limit,
   so a card that is slow to finish it stalls the unit, as before the
   watchdog, instead of resetting it or costing a trial start, and a set-up

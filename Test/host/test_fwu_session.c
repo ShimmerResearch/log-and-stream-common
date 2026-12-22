@@ -139,6 +139,13 @@ static void platRestartForRecords(void)
   restarts++;
 }
 
+static bool usbDriveIdle = true; /* the host has left the USB drive alone */
+
+static bool platUsbDriveIdle(void)
+{
+  return usbDriveIdle;
+}
+
 static const fwu_session_platform_t platform = {
   &flashOps,
   platIsSensing,
@@ -149,6 +156,7 @@ static const fwu_session_platform_t platform = {
   platRecordWriteFailed,
   platKeepRecord,
   platRestartForRecords,
+  platUsbDriveIdle,
 };
 
 /* ---- images ----------------------------------------------------------------- */
@@ -227,6 +235,7 @@ static void freshUnit(void)
   restarts = 0;
   failWriteOnceAt = 0U;
   failEraseAt = 0U;
+  usbDriveIdle = true;
   ShimFwu_sessionInit(&platform);
 }
 
@@ -1087,11 +1096,58 @@ static void test_reboot_when_idle(void)
   sensing = true;
   ShimFwu_sessionTick1s();
   expectU("nor while sensing", resets, 0);
+  usbDriveIdle = false; /* the host has just written the drive */
   sensing = false;
   ShimFwu_sessionTick1s();
-  expectU("once it has ended", resets, 1);
+  expectU("nor while the host is using the USB drive", resets, 0);
+  usbDriveIdle = true;
+  ShimFwu_sessionTick1s();
+  expectU("once it has ended and the drive is idle", resets, 1);
   ShimFwu_sessionTick1s();
   expectU("once only", resets, 1);
+
+  /* the restart for the records waits for the drive the same way */
+  freshUnit();
+  jamNextEntry();
+  expectU("Start: the record will not write", startNew(FWU_LINK_USB), FWU_FLASH_ERROR);
+  usbDriveIdle = false;
+  ShimFwu_sessionTick1s();
+  expectU("no restart while the drive is in use", restarts, 0);
+  usbDriveIdle = true;
+  ShimFwu_sessionTick1s();
+  expectTrue("a restart once it is idle", restarts >= 1);
+}
+
+/* A unit started as a last resort (a valid image the records reject, nothing
+ * else valid) can still be updated: the boot stage adopts that image, so the
+ * records name a confirmed slot (review, final batch B1) */
+static void test_update_after_last_resort(void)
+{
+  fwu_store_t store;
+  fwu_state_t st;
+  fwu_boot_run_t run;
+
+  testCase("test_update_after_last_resort");
+  freshUnit();
+  ShimFwu_scan(&flashOps, &store, &st);
+  putImage(FWU_SLOT_B_ADDR, imgNew);
+  ShimFwu_append(&flashOps, &store, FWU_REC_REJECT, FWU_SLOT_B, 0U, crcNew, IMG_LEN);
+  simErase(FWU_SLOT_A_ADDR); /* A damaged: nothing else valid */
+
+  memset(&run, 0, sizeof(run));
+  run.externalPower = platExternalPower;
+  fwu_boot_inputs_t in = bootInputs();
+  run.image[0] = in.image[0];
+  run.image[1] = in.image[1];
+  fwu_boot_decision_t d = ShimFwu_bootRun(&flashOps, &store, &st, &run);
+  expectU("B started as a last resort", d.slot, FWU_SLOT_B);
+  expectU("by adopting it", d.action, FWU_BOOT_ADOPT_AND_START);
+
+  here = FWU_SLOT_B;
+  ShimFwu_sessionInit(&platform);
+  uint8_t a[FWU_START_ARGS_LEN];
+  startArgs(a, IMG_LEN, 1U, 1U, 34U, crcNewA, 0U);
+  expectU("an update from it is accepted", ShimFwu_sessionStart(FWU_LINK_USB, a), FWU_OK);
 }
 
 int main(void)
@@ -1127,6 +1183,7 @@ int main(void)
   test_end_checks();
   test_major_version();
   test_reboot_when_idle();
+  test_update_after_last_resort();
   return hostTestReport("fwu_session");
 }
 

@@ -104,6 +104,9 @@ typedef struct
    * sensing: restart, so the boot stage compacts without a power cycle. The
    * platform may decline (a compaction already failed at this start). */
   void (*restartForRecords)(void);
+  /* the host has left the USB drive alone long enough (or there is no USB):
+   * a reset now cuts none of its writes */
+  bool (*usbDriveIdle)(void);
 } fwu_session_platform_t;
 
 void ShimFwu_sessionInit(const fwu_session_platform_t *platform);

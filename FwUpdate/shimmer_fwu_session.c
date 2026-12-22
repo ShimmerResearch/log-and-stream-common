@@ -602,7 +602,9 @@ void ShimFwu_sessionTick1s(void)
       endSession();
     }
   }
-  if (s.state == FWU_SESSION_IDLE && !plat->isSensing())
+  /* neither the reboot nor the restart while the host may be writing the USB
+   * drive: a reset would cut its write */
+  if (s.state == FWU_SESSION_IDLE && !plat->isSensing() && plat->usbDriveIdle())
   {
     if (rebootWhenIdle)
     {
