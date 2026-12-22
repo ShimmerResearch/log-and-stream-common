@@ -584,6 +584,10 @@ void LogAndStream_restoreOwnerComms(void)
 
 void LogAndStream_setupDock(void)
 {
+#if defined(SHIMMER3R)
+  uint8_t wasSensing = shimmerStatus.sensing;
+#endif
+
   //Only one of these conditions needs to be true to stop logging
   shimmerStatus.sdlogCmd = SD_LOG_CMD_STATE_STOP;
   shimmerStatus.sdlogReady = 0;
@@ -638,7 +642,14 @@ void LogAndStream_setupDock(void)
       LogAndStream_releaseSdToMcu();
     }
   }
-  /* else: current owner still connected — no SD switchover needed. */
+  /* else: current owner still connected — no SD switchover needed. But if
+   * the stop above ended a stream (one already due to stop), it brought no
+   * link back, and the later stop task finds nothing to stop: bring back the
+   * owner's link here, or USB-C stays down until a replug (DEV-699). */
+  else if (wasSensing && !shimmerStatus.sensing)
+  {
+    LogAndStream_restoreOwnerComms();
+  }
 
 #else
   /* Non-SHIMMER3R: dock-only, no SD owner arbitration needed */
