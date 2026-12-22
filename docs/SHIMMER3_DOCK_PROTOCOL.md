@@ -182,6 +182,7 @@ A request addresses a **component** and a **property** of it.
 | `UART_PROP_DEVICE_BOOT` | `0x08` | ShimmerGQ only |
 | `UART_PROP_ENTER_BOOTLOADER` | `0x09` | **Shimmer3R only** |
 | `UART_PROP_GPIO_EXTERNAL` | `0x0A` | GET only: the level of the dock connector's pin 10 (§4.4) |
+| `UART_PROP_CALIB_DUMP` | `0x0D` | The calibration dump in RAM, after a flags byte (undocking will write the image to the card) and a change count. A SET clears the flag (§4.5) |
 
 > **`UART_PROP_ENTER_BOOTLOADER` exists only on Shimmer3R** and is the wired
 > route into firmware update. See
@@ -284,6 +285,96 @@ differently, and the reply there is `0x02` too.
 default branch and is answered `UART_BAD_CMD_RESPONSE` (`0xFC`), as on every
 release before it. A host can take that as "this firmware cannot be asked".
 
+### 4.5 The calibration dump: `UART_PROP_CALIB_DUMP`
+
+A GET of `UART_PROP_CALIB_DUMP` reads the unit's calibration dump as it is in
+RAM, up to 128 bytes at a time. Every reply starts with two bytes that tell a
+host whether the card's calibration file is still the unit's calibration. A
+SET clears the first of them. It is on both platforms (DEV-1826).
+
+**Why a host needs it.** While the unit is docked the card is the host's, so a
+calibration written over Bluetooth cannot reach the card's file,
+`/Calibration/calib_<XXXX>` ([calibration](SHIMMER3_CALIBRATION.md) §4.3).
+`ShimBt_updateCalibDumpFile` sets the RAM calibration flag instead, and
+undocking writes the RAM image over the file (calibration §8.4). A host that
+configures a docked unit from the card's file, as Consensys does, could not
+see this. It would show calibrations that are already out of date, and
+undocking would overwrite whatever it wrote to the file.
+
+**Only in a dock or a Base.** "Docked" here is the dock-detect pin
+(`Board_isDocked()`), which a dock or a Base6 or Base15 slot drives. A
+Shimmer3R on a USB-C cable, in neither, has `docked` = 0 while the PC has its
+card over USB mass storage. There
+`ShimBt_updateCalibDumpFile` writes the card's file at once
+(`ShimCalib_ram2File()`), through the unit's own mount of the card rather than
+the PC's, and the flag stays clear (DEV-1829). The GET still answers, and the
+count still moves on each Bluetooth write. On the bench (21 Dec 2026), a
+Bluetooth calibration write to a Shimmer3R on USB-C left the flag clear and
+the count moved. The card's file held the new record when the card was next
+read after the unit left USB, though Windows went on showing the file's old
+contents while the card stayed mounted.
+
+```
+request, the two bytes alone    24 03 05 01 0D 00 00 00  57 42
+request, 128 bytes from 0       24 03 05 01 0D 80 00 00  0D 79
+response, flag clear, count 7   24 02 04 01 0D 00 07  01 26
+response, flag set, count 9     24 02 04 01 0D 01 09  3E 32
+clear the flag                  24 01 03 01 0D 00  F2 CD
+its reply                       24 FF  D9 B2
+older firmware                  24 FC  BA 82
+```
+
+**GET** takes `length` u8 and `offset` u16 (`LEN` 5). It needs `length ≤ 128`,
+`offset ≤ SHIMMER_CALIB_RAM_MAX - 1` and
+`length + offset ≤ SHIMMER_CALIB_RAM_MAX`, or the reply is `BAD_ARG`. The image
+is 1024 bytes on both platforms. The reply's `LEN` is `length + 4`:
+
+| Byte | Meaning |
+|---:|---|
+| 0 | Flags. Bit 0, `UART_CALIB_RAM_NEWER`: the image in RAM is newer than the card's file, and undocking will write it there. Set only in a dock or a Base (above). The other bits are 0 |
+| 1 | A count of changes to the image since boot. It is 8 bits and wraps, so only whether it moved between two replies means anything |
+| 2 on | `length` bytes of the image from `offset`: its 2-byte length field, the 8-byte version header, then the records ([calibration](SHIMMER3_CALIBRATION.md) §2) |
+
+The count moves when the image changes:
+
+- a record is written, as each of Bluetooth's per-sensor calibration writes
+  does;
+- a whole dump is committed (`SET_CALIB_DUMP`);
+- the card's file is loaded.
+
+**The image is the one in RAM**, because that is what undocking writes to the
+card while the flag is set. The compiled-out handler this replaces read
+InfoMem's calibration area instead.
+
+**SET** takes one byte (`LEN` 3). `0` clears the flag and is answered with an
+ACK. Any other value is `BAD_ARG`, and so is any other `LEN`. The image itself
+is written over Bluetooth, not here: the compiled-out SET that wrote it is
+gone.
+
+**A docked host:**
+
+1. GET with length 0. If the flag is clear, the card's file is the unit's
+   calibration, and nothing more is needed.
+2. If the flag is set, read the image in pages. If the count differs between
+   pages, a Bluetooth write landed in between, so read the image again. Its
+   records are newer than the file's.
+3. Write the configuration, and the calibration file to the card.
+4. SET `0`.
+
+At undock the flag is then clear, so the firmware takes its normal path
+(`LogAndStream_syncConfigAndCalibOnSd`): it loads the host's file and rebuilds
+InfoMem from it. A host that clears the flag without writing the file gives up
+the Bluetooth calibration, because undocking loads the card's file over it.
+
+**Older firmware** answers `UART_BAD_CMD_RESPONSE` (`0xFC`) to both the GET
+and the SET, as for any property it lacks. A host can take that as "this
+firmware cannot be asked", and has to treat the card's file as it always has.
+
+**Numbering.** `UART_PROP_CALIB_DUMP` is the name the compiled-out handlers
+used, though they had no value. Appendix A used to give `0x07`, which is the
+ShimmerGQ's `UART_PROP_LED0_STATE`. `0x0B` and `0x0C` are held for the
+Shimmer3R production test (DEV-1335).
+
 ## 5. Command handling
 
 `ShimDock_processCmd` runs from `TASK_DOCK_PROCESS_CMD`:
@@ -355,7 +446,8 @@ Docking has side effects beyond the protocol:
     ([SHIMMER3_TEST_PROCEDURE.md](SHIMMER3_TEST_PROCEDURE.md) §10.4).
 - `ShimCalib_ram2File` is deferred while docked, because the card may be
   presented to the host as mass storage. See
-  [SHIMMER3_CALIBRATION.md](SHIMMER3_CALIBRATION.md) §8.4.
+  [SHIMMER3_CALIBRATION.md](SHIMMER3_CALIBRATION.md) §8.4. A host can see that
+  a write is pending, and read it, through `UART_PROP_CALIB_DUMP` (§4.5).
 - The battery sampling interval drops from 60 s to 2 s while docked. See
   [SHIMMER3_BATTERY_AND_CHARGING.md](SHIMMER3_BATTERY_AND_CHARGING.md) §4.1.
 
@@ -376,20 +468,11 @@ counts component + property + value. Multi-byte integers are little-endian.
 | `SHIMMER` | `CURR_LOCAL_TIME` `0x05` | none (`LEN` 2) | 8 bytes: current 64-bit real-world-clock ticks (`LEN` 10) |
 | `SHIMMER` | `INFOMEM` `0x06` | `length` u8, `offset` u16 (`LEN` must be 5) — `length ≤ 128`, `offset ≤ 0x1FF`, `length + offset ≤ 0x200` | `length` bytes of InfoMem from `offset` (`LEN` = length + 2) |
 | `SHIMMER` | `GPIO_EXTERNAL` `0x0A` | none (`LEN` 2) | 1 byte: pin 10 low `0x00`, high `0x01`, not read `0x02` (`LEN` 3, §4.4). A SET of it is `BAD_CMD` |
-| `SHIMMER` | `CALIB_DUMP` (no value)* | `length` u8, `offset` u16 — `length ≤ 128`, within `SHIMMER_CALIB_RAM_MAX` | `length` bytes of the calibration RAM image |
+| `SHIMMER` | `CALIB_DUMP` `0x0D` | `length` u8, `offset` u16 (`LEN` must be 5) — `length ≤ 128`, within `SHIMMER_CALIB_RAM_MAX` (1024) | the flags, the change count, then `length` bytes of the calibration image in RAM (`LEN` = length + 4, §4.5) |
 | `BAT` `0x02` | `VALUE` `0x02` | none (`LEN` 2) | 3 bytes `battStatusRaw` — ADC LSB, ADC MSB, charger status (`LEN` 5) |
 | `DAUGHTER_CARD` `0x03` | `CARD_ID` `0x02` | `length` u8, `offset` u8 (`LEN` 4; 5 is accepted too, see below) — `length ≤ 16`, `offset ≤ 15`, sum `≤ 16` | `length` bytes of the 16-byte daughter-card ID |
 | `DAUGHTER_CARD` | `CARD_MEM` `0x03` | `length` u8, `offset` u16 (`LEN` 5) — `length ≤ 128`, `offset ≤ 2031`, sum `≤ 2032` | `length` bytes of EEPROM read from `offset + 16` |
 | `BT` `0x0A` | `VER` `0x03` | none (`LEN` 2) | the module's version string, as many bytes as it has (`LEN` = 2 + strlen) |
-
-\* **Do not implement this one.** It is listed because the handler is in the
-source, but `EN_CALIB_DUMP_RSP` is `0` in `shimmer_dock_usart.c:30`, so it is
-compiled out — and the guarded code refers to `UART_PROP_CALIB_DUMP`, which is
-**defined nowhere in the repository**. Setting the flag to 1 would therefore
-fail to build, and there is no property value to document: the `0x07` this
-table used to give was wrong. `0x07` in the `SHIMMER` component's own space is
-`UART_PROP_LED0_STATE` (and only under `SHIMMERGQ`); the `UART_PROP_CALIBRATION
-0x07` in the same header belongs to the sensor components, not this one.
 
 ### SET requests (all answered with `UART_ACK_RESPONSE` `0xFF` on success)
 
@@ -397,7 +480,7 @@ table used to give was wrong. `0x07` in the `SHIMMER` component's own space is
 |---|---|---|---|
 | `SHIMMER` | `RWC_CFG_TIME` `0x04` | 8 bytes, 64-bit ticks (`LEN` must be 10) | `RTC_setTimeFromTicksPtr`, clears `rtcSetByBt` through `ShimRtc_setRtcSetByBt(0)` (which writes InfoMem byte `NV_SD_TRIAL_CONFIG0` only if the bit was set; later than the pin, see [Still unverified](#still-unverified--not-found-in-code)), and updates the SD header. While the device is sensing, all of it waits until streaming and logging have both stopped, as Bluetooth's `SET_RWC_COMMAND` does ([BT protocol §7.7](SHIMMER3_BT_COMMUNICATION_PROTOCOL.md#77-sd-logging-and-trial-configuration)); still ACKed |
 | `SHIMMER` | `INFOMEM` `0x06` | `length` u8, `offset` u16, then `length` bytes (`LEN` must be 5 + length) — bounded by `STOREDCONFIG_SIZE` | `ShimConfig_storedConfigSet`, `ShimConfig_checkAndCorrectConfig`, flags the SD config file for rewrite, `LogAndStream_infomemUpdate` |
-| `SHIMMER` | `CALIB_DUMP`* | `length` u8, `offset` u16, then `length` bytes | `ShimmerCalib_ramWrite` (return value ignored; always ACKs) |
+| `SHIMMER` | `CALIB_DUMP` `0x0D` | 1 byte, `0` (`LEN` must be 3); any other value is `BAD_ARG` | `ShimConfig_setRamCalibFlag(0)`: undocking loads the card's file rather than writing the RAM image over it (§4.5) |
 | `SHIMMER` | `ENTER_BOOTLOADER` `0x09` (Shimmer3R only) | 1 byte: seconds until reboot; `0` cancels (`LEN` 3) | arms `RTC_setAlarmRebootToBootloader`, sets `bslRebootPending` |
 | `DAUGHTER_CARD` | `CARD_ID` `0x02` | `length` u8, `offset` u8, then `length` bytes (`LEN` 4 + length) — `length ≤ 16`, `offset ≤ 15`, sum `≤ 16` (earlier firmware did not check the sum, so a write could run past byte 15 into the daughter-card memory) | writes EEPROM bytes 0-15 and refreshes the in-RAM daughter-card ID |
 | `DAUGHTER_CARD` | `CARD_MEM` `0x03` | `length` u8, `offset` u16, then `length` bytes (`LEN` 5 + length) | `ShimEeprom_writeDaughterCardMem` — writes at `offset + 16`; rejects zero length, over-long or out-of-range writes with `BAD_ARG` |
@@ -428,6 +511,27 @@ otherwise to the dock UART; on Shimmer3 always to the dock UART.
 
 ## Still unverified / not found in code
 
+- **`CALIB_DUMP` (§4.5).** The property is in a change later than the pin in
+  **Verified against**. At the pin, a GET of `0x0D` is answered `BAD_CMD`, and
+  the handlers were compiled out. Covered by the host tests
+  `test_ram_change_count` (`Test/host/test_calibration.c`) and `test_calib_dump`
+  (`Test/host/test_dock_args.c`), and by the dock walk's model
+  (`Test/hil/test_hil_dock.py`). On the bench, the walk (`smoke.dock_protocol`,
+  `fleet.dock_protocol`) passed on a Shimmer3R over USB and a Shimmer3 in a
+  Base6 slot (21 Dec 2026, an experiment run with no report). It read the
+  flags, the count and the whole image, sent the refused requests, and
+  cleared the flag. A Bluetooth calibration write to the Shimmer3R on USB-C
+  moved the count and left the flag clear, as §4.5 describes for USB-C. On
+  the Shimmer3 in the Base6, the same write set the flag and moved the count.
+  The walk then passed without clearing the flag, and a SET of `0` cleared it
+  without moving the count. Lifted out of the Base6 with the flag set, it
+  wrote the RAM image over the card's file. Then, as a host does (§4.5), a
+  second Bluetooth write set the flag, the host wrote the card's file and
+  sent a SET of `0`. Lifted out again, the unit loaded that file into RAM and
+  rebuilt InfoMem from it. A Shimmer3R in a dock or a Base has not been
+  tried.
+  **Move under Verified against** once the change is on `main` and the pin is
+  bumped.
 - **`GPIO_EXTERNAL` (§4.4).** The property is in a change later than the pin
   in **Verified against**; at the pin a GET of `0x0A` is `BAD_CMD`. Covered by
   the host tests `test_dock_gpio_read_while_disarmed`,

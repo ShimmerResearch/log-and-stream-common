@@ -88,6 +88,23 @@
  * has no TTL input on pin 10 */
 #define UART_GPIO_EXT_NOT_READ  0x02
 
+/* 0x0B and 0x0C are held for the Shimmer3R production test's BUTTON and
+ * LED_SET (DEV-1335). */
+/* The unit's calibration dump, as it is in RAM (DEV-1826, docs/
+ * SHIMMER3_DOCK_PROTOCOL.md section 4.5).
+ * GET: length u8, offset u16 (length <= 128, within SHIMMER_CALIB_RAM_MAX).
+ *   The reply leads with UART_CALIB_LEAD_LEN bytes, then the image's bytes:
+ *   a flags byte (UART_CALIB_RAM_NEWER is its only bit), then an 8-bit count
+ *   of changes to the image since boot, which wraps. Length 0 reads the two
+ *   alone.
+ * SET: one byte, 0, clears UART_CALIB_RAM_NEWER. Any other value is BAD_ARG. */
+#define UART_PROP_CALIB_DUMP    0x0D
+/* A calibration was written over Bluetooth while docked, so the image in RAM
+ * is newer than the card's calibration file, and undocking writes the image
+ * over the file (ShimConfig_getRamCalibFlag). */
+#define UART_CALIB_RAM_NEWER    0x01
+#define UART_CALIB_LEAD_LEN     2
+
 //component == UART_COMP_BAT:
 //#define UART_PROP_SAMPLE_RATE       0x01
 #define UART_PROP_VALUE         0x02

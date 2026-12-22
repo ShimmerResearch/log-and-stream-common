@@ -18,6 +18,8 @@
 #define ARGS_BOOTLOADER 1U  /* seconds */
 #define ARGS_FWU_START  13U /* length 4, version 4, CRC 4, flags 1 */
 #define ARGS_FWU_OFFSET 4U  /* a data block's offset */
+#define ARGS_CALIB_DUMP 3U  /* GET: length, offset (2 bytes) */
+#define ARGS_CALIB_CLR  1U  /* SET: the flags to leave, only 0 */
 
 /* A SET with `args` bytes of length and offset, then that many data bytes. */
 static uint8_t setLenOk(uint8_t len, uint8_t args, uint8_t dataLen)
@@ -52,6 +54,10 @@ uint8_t ShimDock_isArgLenOk(uint8_t action, uint8_t comp, uint8_t prop, uint8_t 
     {
       return len == LEN_HEAD + ARGS_INFOMEM;
     }
+    if (comp == UART_COMP_SHIMMER && prop == UART_PROP_CALIB_DUMP)
+    {
+      return len == LEN_HEAD + ARGS_CALIB_DUMP;
+    }
     if (comp == UART_COMP_DAUGHTER_CARD && prop == UART_PROP_CARD_ID)
     {
       /* Also one byte over: pyshimmer (ShimmerDock.get_infomem) sends this
@@ -70,6 +76,10 @@ uint8_t ShimDock_isArgLenOk(uint8_t action, uint8_t comp, uint8_t prop, uint8_t 
     if (comp == UART_COMP_SHIMMER && prop == UART_PROP_INFOMEM)
     {
       return setLenOk(len, ARGS_INFOMEM, firstArg);
+    }
+    if (comp == UART_COMP_SHIMMER && prop == UART_PROP_CALIB_DUMP)
+    {
+      return len == LEN_HEAD + ARGS_CALIB_CLR;
     }
 #if defined(SHIMMER3R)
     if (comp == UART_COMP_SHIMMER && prop == UART_PROP_ENTER_BOOTLOADER)
