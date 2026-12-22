@@ -75,6 +75,23 @@ static page_kind_t readHeader(const fwu_flash_ops_t *ops, uint32_t addr, uint32_
   return PAGE_VALID;
 }
 
+/* A page whose header is not valid still holds a record that checks out */
+static bool holdsGoodRecord(const fwu_flash_ops_t *ops, uint32_t page)
+{
+  for (uint32_t entry = 1U; entry < FWU_ENTRIES_PER_PAGE; entry++)
+  {
+    fwu_record_t rec;
+
+    if (ops->read(page + entry * FWU_FLASH_WRITE_SIZE, &rec, sizeof(rec))
+        && rec.format == FWU_RECORD_FORMAT
+        && rec.recordCrc32 == ShimFwu_crc32(0U, (const uint8_t *) &rec, RECORD_CRC_BYTES))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool writeHeader(const fwu_flash_ops_t *ops, uint32_t addr, uint32_t sequence)
 {
   fwu_page_header_t hdr;
@@ -333,6 +350,19 @@ void ShimFwu_scan(const fwu_flash_ops_t *ops, fwu_store_t *store, fwu_state_t *s
       current = i;
     }
   }
+  /* No valid page, but one whose header went bad after it was written still
+   * holds good records: read them, rather than lose every record (an
+   * unfinished compaction leaves the old page valid, so it is not this). With
+   * two such pages, which cannot happen without two faults, page 1's. */
+  for (int i = 0; i < 2 && current < 0; i++)
+  {
+    if (kind[i] == PAGE_INVALID && holdsGoodRecord(ops, pageAddr[i]))
+    {
+      current = i;
+      seq[i] = 1U;
+      state->entrySkipped = true;
+    }
+  }
   if (current < 0)
   {
     return;
@@ -349,6 +379,7 @@ void ShimFwu_scan(const fwu_flash_ops_t *ops, fwu_store_t *store, fwu_state_t *s
 
     if (!ops->read(addr, &rec, sizeof(rec)))
     {
+      state->entrySkipped = true;
       continue; /* torn: the chip's error check failed */
     }
     if (isErased((const uint8_t *) &rec, sizeof(rec)))
@@ -358,6 +389,7 @@ void ShimFwu_scan(const fwu_flash_ops_t *ops, fwu_store_t *store, fwu_state_t *s
     if (rec.format != FWU_RECORD_FORMAT
         || rec.recordCrc32 != ShimFwu_crc32(0U, (const uint8_t *) &rec, RECORD_CRC_BYTES))
     {
+      state->entrySkipped = true;
       continue; /* torn, or a format this code does not know */
     }
     ShimFwu_apply(state, &rec);

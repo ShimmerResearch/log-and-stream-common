@@ -1727,6 +1727,115 @@ static void test_lost_record_conditions(void)
   expectU("A still confirmed", s.confirmedSlot, FWU_SLOT_A);
 }
 
+/* Entry `entry` of the current page becomes unreadable (0 = its header) */
+static void loseEntry(const fwu_store_t *store, uint32_t entry)
+{
+  uint32_t addr = store->page + entry * FWU_FLASH_WRITE_SIZE;
+
+  simEccBad[(addr - SIM_BASE) / FWU_FLASH_WRITE_SIZE] = true;
+}
+
+/* A record written correctly that later goes unreadable must not make an
+ * image the records named look new: it is kept as the fallback beside the
+ * confirmed firmware, not adopted and started (review of the frozen code,
+ * 22 December 2026). One flashed through ST's bootloader is still adopted. */
+static void test_lost_record_keeps_fallback(void)
+{
+  fwu_store_t store;
+  fwu_state_t s;
+
+  testCase("test_lost_record_keeps_fallback");
+  bootCompactRequested = false;
+  bootPendingRecord = 0U;
+  bootHealthyTrialSlot = FWU_SLOT_NONE;
+  adoptRoute = FWU_ROUTE_DOCK;
+
+  /* the previous firmware's ADOPT lost after an update: no silent downgrade */
+  simReset();
+  ShimFwu_scan(ops, &store, &s);
+  for (uint32_t i = 0U; i < UPDATE_STEPS; i++)
+  {
+    appendStep(&store, &updateSteps[i]);
+  }
+  loseEntry(&store, 2U); /* updateSteps[1], the ADOPT of A */
+  slotImage[0] = CRC_OLD;
+  slotImage[1] = CRC_NEW;
+  expectU("ADOPT lost: the confirmed B starts", bootOnce(&store, false, 0U), FWU_BOOT_START);
+  expectU("B, not the previous firmware", running, FWU_SLOT_B);
+  ShimFwu_scan(ops, &store, &s);
+  expectU("A kept as the fallback", s.slot[0].status, FWU_SLOT_FALLBACK);
+  expectU("B still confirmed", s.confirmedSlot, FWU_SLOT_B);
+
+  /* after a compaction the page holds the ADOPT of A and the REJECT of the
+   * image that failed its trial in B: the REJECT lost */
+  for (int power = 0; power < 2; power++)
+  {
+    simReset();
+    ShimFwu_scan(ops, &store, &s);
+    ShimFwu_append(ops, &store, FWU_REC_ADOPT, FWU_SLOT_A, 0U, CRC_OLD, LEN_OLD);
+    ShimFwu_append(ops, &store, FWU_REC_REJECT, FWU_SLOT_B, 0U, CRC_NEW, LEN_NEW);
+    loseLastRecord(&store);
+    slotImage[0] = CRC_OLD;
+    slotImage[1] = CRC_NEW;
+    expectU("REJECT lost: the confirmed A starts",
+        bootOnce(&store, power != 0, 0U), FWU_BOOT_START);
+    expectU("A, not the image that failed its trial", running, FWU_SLOT_A);
+  }
+
+  /* the page's header lost: its records are still read */
+  simReset();
+  ShimFwu_scan(ops, &store, &s);
+  ShimFwu_append(ops, &store, FWU_REC_REJECT, FWU_SLOT_A, 0U, CRC_OLD, LEN_OLD);
+  ShimFwu_append(ops, &store, FWU_REC_ADOPT, FWU_SLOT_B, 0U, CRC_NEW, LEN_NEW);
+  loseEntry(&store, 0U);
+  slotImage[0] = CRC_OLD;
+  slotImage[1] = CRC_NEW;
+  ShimFwu_scan(ops, &store, &s);
+  expectU("header lost: the records still read", s.confirmedSlot, FWU_SLOT_B);
+  expectU("A still rejected", s.slot[0].status, FWU_SLOT_REJECTED);
+  expectU("the confirmed B starts", bootOnce(&store, false, 0U), FWU_BOOT_START);
+  expectU("B, not the rejected A", running, FWU_SLOT_B);
+
+  /* a torn entry left by a power cut, then a new image flashed into A only */
+  for (int viaSt = 0; viaSt < 2; viaSt++)
+  {
+    simReset();
+    ShimFwu_scan(ops, &store, &s);
+    ShimFwu_append(ops, &store, FWU_REC_KNOWN, FWU_SLOT_A, 0U, CRC_OLD, LEN_OLD);
+    ShimFwu_append(ops, &store, FWU_REC_ADOPT, FWU_SLOT_B, 0U, CRC_NEW, LEN_NEW);
+    ShimFwu_append(ops, &store, FWU_REC_RESULT, FWU_SLOT_NONE, 1U, 0U, 0U);
+    loseLastRecord(&store);
+    slotImage[0] = 0x99999999UL;
+    slotImage[1] = CRC_NEW;
+    adoptRoute = viaSt ? FWU_ROUTE_ST_BOOTLOADER : FWU_ROUTE_DOCK;
+    if (viaSt)
+    {
+      expectU("through ST's bootloader: the new image is adopted",
+          bootOnce(&store, false, 0U), FWU_BOOT_ADOPT_AND_START);
+      expectU("A", running, FWU_SLOT_A);
+    }
+    else
+    {
+      expectU("without the marker: kept as the fallback, B starts",
+          bootOnce(&store, false, 0U), FWU_BOOT_START);
+      expectU("B", running, FWU_SLOT_B);
+    }
+  }
+  adoptRoute = FWU_ROUTE_DOCK;
+
+  /* with no record lost, an image flashed from outside without the marker is
+   * still adopted (the debug-probe flash of one slot) */
+  simReset();
+  ShimFwu_scan(ops, &store, &s);
+  ShimFwu_append(ops, &store, FWU_REC_KNOWN, FWU_SLOT_A, 0U, CRC_OLD, LEN_OLD);
+  ShimFwu_append(ops, &store, FWU_REC_ADOPT, FWU_SLOT_B, 0U, CRC_NEW, LEN_NEW);
+  slotImage[0] = 0x99999999UL;
+  slotImage[1] = CRC_NEW;
+  expectU("clean records: the new image is adopted",
+      bootOnce(&store, false, 0U), FWU_BOOT_ADOPT_AND_START);
+  expectU("A", running, FWU_SLOT_A);
+}
+
 int main(void)
 {
   hostTestSilenceUnused();
@@ -1759,6 +1868,7 @@ int main(void)
   test_two_valid_pages();
   test_lost_record();
   test_lost_record_conditions();
+  test_lost_record_keeps_fallback();
   return hostTestReport("fwu");
 }
 

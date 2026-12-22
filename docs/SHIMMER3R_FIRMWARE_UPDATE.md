@@ -268,6 +268,20 @@ row the firmware has started without reaching the healthy point. In order:
    A new image starts with a clean count of failed starts: the count so far
    was the previous firmware's (often the crash loop the flash is meant to
    end), so the start limit below does not apply to the adoption.
+   **Unless a record could not be read.** A record written correctly can go
+   unreadable later (flash damage, not a power cut, which only tears the
+   record being written). An image the records do not name may then be one
+   they did name: the previous firmware, whose `ADOPT` was lost, or an image
+   that failed its trial, whose `REJECT` was lost. So when an entry was
+   skipped and the confirmed slot still holds its image, an unnamed image in
+   the other slot is kept as the fallback (`KNOWN`) and the confirmed
+   firmware starts, instead of a silent downgrade or a failed image coming
+   back. An image flashed through ST's bootloader (`0x09`, the button hold,
+   the start limit) is new whatever was lost, because the hand-off's marker
+   says so, and is adopted as before. One flashed into one slot with a debug
+   probe after a torn entry is kept as the fallback and not started: flash
+   both slots (the combined image) or erase the status pages too. The dock's
+   route mass-erases, so the records are gone and this does not arise.
 5. **The confirmed firmware:** start its slot if the image there is valid.
 6. **The fallback:** if the confirmed firmware is damaged, adopt and start the
    fallback.
@@ -280,6 +294,13 @@ row the firmware has started without reaching the healthy point. In order:
    never started this way.
 8. **Nothing valid:** ST's bootloader with external power; otherwise Stop mode
    until USB power, the dock or the button wakes the chip.
+
+**A page whose header went bad.** When neither status page has a valid
+header but one whose header was written still holds records that check out,
+those records are read. It cannot be an unfinished compaction, which leaves
+the old page valid, so it is a header that went unreadable later; without
+this every record would be lost, and an image that failed its trial could
+come back as new.
 
 **A record that will not write.** Steps 2, 3, 4 and 6 each write a record.
 If one will not write, the boot stage compacts once onto the other page and
@@ -344,7 +365,7 @@ it: CubeIDE's generated makefile includes `LogAndStream_Shimmer3R/makefile.targe
 which compiles `BootStage/` and this library's `FwUpdate/` files into
 `BootStage/BootStage_Shimmer3R.elf` and `.hex` in the configuration's output
 folder. It uses no HAL, runs on the reset clock with interrupts masked, and is
-about 5.9 KB.
+about 6.1 KB.
 
 At a reset it reads the reset cause (and clears the flags), checks each slot's
 header, link address, stack pointer, reset vector and CRC (with the CRC

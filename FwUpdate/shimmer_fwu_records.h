@@ -157,6 +157,10 @@ typedef struct
   uint8_t lastResult;   /* fwu_result_t */
   uint8_t pendingRoute; /* fwu_route_t of the image installed or on trial */
   uint8_t lastRoute;    /* fwu_route_t of the last successful update */
+  /* an entry could not be read or failed its check, so a record written
+   * correctly may be missing: an image the records do not name may be one
+   * they named (ShimFwu_decide() step 4) */
+  bool entrySkipped;
 } fwu_state_t;
 
 /* Where records go */
