@@ -405,6 +405,11 @@ static uint8_t sdFtEmitPendingStatusFrames(void)
   return 1;
 }
 
+bool ShimSdFileTransfer_isActive(void)
+{
+  return sdFtState != SD_FT_STATE_IDLE;
+}
+
 void ShimSdFileTransfer_init(void)
 {
   stagedPath[0] = '\0';
@@ -909,6 +914,11 @@ uint16_t ShimSdFileTransfer_buildDeleteRsp(uint8_t *dst)
 
 void ShimSdFileTransfer_init(void)
 {
+}
+
+bool ShimSdFileTransfer_isActive(void)
+{
+  return false;
 }
 
 void ShimSdFileTransfer_onBtDisconnect(void)

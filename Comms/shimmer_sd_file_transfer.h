@@ -24,6 +24,7 @@
 #ifndef SHIMMER3_COMMON_SOURCE_COMMS_SHIMMER_SD_FILE_TRANSFER_H_
 #define SHIMMER3_COMMON_SOURCE_COMMS_SHIMMER_SD_FILE_TRANSFER_H_
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /* Status byte shared by the one-shot responses (SD_LIST_DIR_RESPONSE,
@@ -68,6 +69,9 @@
 #define SD_FT_BLOCKS_PER_PASS       4
 
 void ShimSdFileTransfer_init(void);
+
+/* A windowed read is streaming to the host: a reset now would cut it */
+bool ShimSdFileTransfer_isActive(void);
 
 /* The BT link has dropped. ISR-safe, and does no teardown itself: it flags
  * the release and schedules TASK_SD_FILE_TRANSFER, and the task loop does the
