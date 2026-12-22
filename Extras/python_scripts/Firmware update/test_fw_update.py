@@ -68,24 +68,27 @@ USB_REGRESSION = {"fwu.g3.capability", "fwu.g3.update_both_ways", "fwu.g3.refusa
                   "fwu.g3.bad_images", "fwu.g3.resume"}
 # The cases that verify option 1's own code (boot stage, A/B slots, USB update, recovery):
 # 37, agreed with the user on 10 Dec 2026 as the only ones to run until option 1 is
-# settled; 38 from 16 Dec, when fwu.g3.logging was split and stream_during_update added. Left out: Bluetooth OTA (G4, parked), and what does not test option 1's code
+# settled; 38 from 16 Dec, when fwu.g3.logging was split and stream_during_update added;
+# 42 from 22 Dec, when a review found two faults the 38 do not reach (the settings_* and
+# bt_* reboot cases). Left out: Bluetooth OTA (G4, parked), and what does not test option 1's code
 # (start-up time, factory test, timings, DEV-1316, option 2's busy backup).
 OPTION1 = {
-    # G1 boot stage and A/B slots (17)
+    # G1 boot stage and A/B slots, and the settings page (19)
     "fwu.g1.trial_ok", "fwu.g1.rollback_hang", "fwu.g1.rollback_reset", "fwu.g1.trial_reset_once",
     "fwu.g1.trial_reset_twice", "fwu.g1.outside_flash", "fwu.g1.compaction", "fwu.g1.migrate",
     "fwu.g1.cut_download", "fwu.g1.cut_after_end", "fwu.g1.cut_switch", "fwu.g1.cut_trial",
     "fwu.g1.torn_record", "fwu.g1.vos", "fwu.g1.wdg_hang", "fwu.g1.wdg_debug", "fwu.g1.wdg_idle",
-    # G3 USB update (14)
+    "fwu.g1.settings_bad_block", "fwu.g1.settings_cut",
+    # G3 USB update (16)
     "fwu.g3.capability", "fwu.g3.update_both_ways", "fwu.g3.same_version", "fwu.g3.refusals",
     "fwu.g3.bad_images", "fwu.g3.resume", "fwu.g3.repeat_block", "fwu.g3.abort_timeout", "fwu.g3.on_trial",
     "fwu.g3.logging", "fwu.g3.stream_during_update", "fwu.g3.no_sd", "fwu.g3.dock_and_usb",
-    "fwu.g3.no_sd_stream",
+    "fwu.g3.no_sd_stream", "fwu.g3.bt_reboot", "fwu.g3.bt_module_restart",
     # G5 recovery (7)
     "fwu.g5.cmd_0x09", "fwu.g5.no_image", "fwu.g5.button", "fwu.g5.battery_no_dfu", "fwu.g5.boot_loop",
     "fwu.g5.consensys", "fwu.g5.dock_regression",
 }
-# Option 2 (copy-install) runs the same 38, and the one case only its layout has: 39.
+# Option 2 (copy-install) runs the same 42, and the one case only its layout has: 43.
 OPTION2 = OPTION1 | {"fwu.g3.busy_backup"}
 
 # Bluetooth commands outside the update (BT_COMMUNICATION_PROTOCOL)
@@ -95,6 +98,8 @@ START_STREAMING, STOP_STREAMING = 0x07, 0x20
 GET_STATUS, INSTREAM_RESPONSE, STATUS_RESPONSE = 0x72, 0x8A, 0x71
 STATUS_SENSING, STATUS_SD_LOGGING, STATUS_BT_STREAMING = 0x02, 0x08, 0x10   # status byte 0, section 5.3
 BSL_DELAY_S = 30    # 0x09's delay in battery_no_dfu: time for an operator relayed through a chat
+SET_FEATURE, FEATURE_REBOOT_ON_DISCONNECT = 0xB7, 2
+NAME_BYTE = 187                             # infomem: the first character of the unit's name
 SD_SYNC_BYTE, SD_SYNC_BIT = 217, 0x04       # infomem: syncEnable (SHIMMER3_CONFIGURATION_INFOMEM.md)
 DOCK_INFOMEM, DOCK_VER, DOCK_TEST = 0x06, 0x03, 0x0B   # dock properties / component (SHIMMER3_DOCK_PROTOCOL.md)
 
@@ -756,6 +761,87 @@ class G1BootStage(BenchCase):
         b.ev.log("compaction", seq_before=seq0, seq_after=rec.current.seq, updates=n)
         self.assert_invariants(out.status, changed={1, 2, 3})
 
+    # --- the settings page (infomem): a save cut part-way ---------------------------------
+    def _fault_build_running(self) -> bytes:
+        """The fault_injection test build up and settled. Returns infomem, to put back."""
+        b = self.bench
+        saved = b.infomem_to_write()
+        b.ev.save("infomem_saved.bin", saved)
+        self.assertEqual(fb.settings_faults(saved[:512]), [], "the unit's own settings are bad before the test")
+        b.flash_file(b.cfg.test_builds["fault_injection"])
+        b.hard_reset()
+        self.assertTrue(b.wait_usb(True), "the fault_injection build did not come up")
+        b.wait_settled()
+        return saved
+
+    def _judge_settings(self, what: str) -> None:
+        """After the fault and a restart: it struck, and the settings in flash are usable."""
+        b = self.bench
+        self.assertTrue(b.wait_usb(True), f"{what}: the unit did not come back on USB")
+        b.wait_settled()
+        self.assertEqual(b.fault_word(), 0, f"{what}: the fault never struck, so nothing was tested")
+        page = b.read(fwu.INFOMEM_ADDR, 512)
+        b.ev.save(f"settings_{what.replace(' ', '_').replace(',', '')}.bin", page)
+        bad, ecc = fb.settings_faults(page), b.fault_ecc_count()
+        b.say(f"{what}: settings {'BAD: ' + '; '.join(bad) if bad else 'usable'}; "
+              f"{ecc} read(s) really failed the flash error check")
+        b.ev.log("settings", what=what, bad=bad, ecc_reads=ecc)
+        self.assertEqual(bad, [], f"{what}: the unit runs on a broken configuration")
+
+    @case("fwu.g1.settings_bad_block", needs=("test_build:fault_injection",), start_state=False)
+    def test_settings_bad_block(self):
+        """One 16-byte block of the settings fails the flash error check at start-up (first,
+        middle, last): the unit falls back to the default configuration."""
+        # ShimConfig_readRam() looks at bytes 0-4 only before it takes the page; hal_Infomem.c
+        # returns the whole read as 0xFF when any block in it is bad.
+        b = self.bench
+        saved = self._fault_build_running()
+        try:
+            for block in (0, 16, 31):
+                with self.subTest(block=block):
+                    b.write_infomem(saved)
+                    b.wait_usb(True)
+                    b.wait_settled()
+                    b.wait_healthy()
+                    b.arm_fault(fb.FAULT_READ, block)
+                    b.hard_reset()
+                    self._judge_settings(f"bad block {block}")
+        finally:
+            b.write_infomem(saved)
+            b.wait_usb(True)
+            b.wait_settled()
+
+    @case("fwu.g1.settings_cut", needs=("test_build:fault_injection",), start_state=False)
+    def test_settings_cut(self):
+        """A reset part-way through a settings save, at several blocks and moments: the unit
+        restarts on a usable configuration."""
+        # A reset stands in for the power cut (the write window, about 4 ms, is too short for a
+        # hand). The blocks after the cut stay blank, which is not a flash error; whether the
+        # block being written is torn as well shows in the count of failed reads.
+        b = self.bench
+        saved = self._fault_build_running()
+        cuts = [(1, 2000), (14, 2000), (31, 2000)] + [(5, d) for d in (0, 1, 2, 4, 8, 16, 32, 64, 256)]
+        try:
+            for block, delay in cuts:
+                with self.subTest(block=block, delay=delay):
+                    b.write_infomem(saved)
+                    b.wait_usb(True)
+                    b.wait_settled()
+                    b.wait_healthy()
+                    b.arm_fault(fb.FAULT_RESET, block, delay)
+                    try:
+                        with b.usb() as d:       # the same first character of the name: a save
+                            d.request(fwu.CMD_SET, 0x01, DOCK_INFOMEM,
+                                      bytes([1, NAME_BYTE & 0xFF, NAME_BYTE >> 8, saved[NAME_BYTE]]))
+                    except (fwu.DockError, OSError):
+                        pass                     # the unit reset inside the save: no reply
+                    b.wait_usb(False, 5.0)
+                    self._judge_settings(f"cut at block {block}, delay {delay}")
+        finally:
+            b.write_infomem(saved)
+            b.wait_usb(True)
+            b.wait_settled()
+
     @case("fwu.g1.outside_flash")
     def test_outside_flash(self):
         """Another image flashed through ST's DFU over a unit with records: adopted as confirmed."""
@@ -1229,6 +1315,114 @@ class G3UsbUpdate(BenchCase):
             b.prompt("Unplug USB-C, put the SD card back, then plug USB-C back in.")
             b.wait_usb(True)
             b.wait_settled()
+
+    # --- a restart asked for by the Bluetooth side during a session -------------------------
+    def _wait_software_reset(self, timeout_s: float) -> float | None:
+        """Seconds until the hand-off shows a software reset (none since the pin reset), or None."""
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout_s:
+            try:
+                _, h = self.bench.handoff_clocked()
+                if h.valid and h.reset_cause & fb.SOFTWARE_FLAG:
+                    return time.monotonic() - t0
+            except fwu.FwuError:
+                pass
+            time.sleep(1.0)
+        return None
+
+    def _bt_ready(self, timeout_s: float = 90.0):
+        """The Classic port open and answering: the module takes a while after a reset."""
+        import serial
+        end = time.monotonic() + timeout_s
+        while True:
+            bt = None
+            try:
+                bt = serial.Serial(self.bench.cfg.bt_classic_port, 1000000, timeout=3.0)
+                self.bt_status(bt)
+                return bt
+            except (OSError, AssertionError) as e:
+                if bt is not None:
+                    bt.close()
+                if time.monotonic() > end:
+                    self.fail(f"no Bluetooth connection: {e}")
+                time.sleep(3.0)
+
+    def _arm_reboot_and_disconnect(self, session: bool) -> None:
+        """From a pin reset: Bluetooth in, reboot on disconnect armed, a session open, Bluetooth out."""
+        b = self.bench
+        self.pin_reset_settled()
+        b.wait_healthy()
+        bt = self._bt_ready()
+        try:
+            bt.reset_input_buffer()
+            bt.write(bytes([SET_FEATURE, FEATURE_REBOOT_ON_DISCONNECT, 1]))
+            self.assertEqual(bt.read(1), bytes([fwu.BT_ACK]), "reboot on disconnect was not accepted")
+            if session:
+                self.send_no_end(self.newer(), stop_after=64 * 1024)
+        finally:
+            bt.close()
+
+    @case("fwu.g3.bt_reboot", needs=("classic",))
+    def test_bt_reboot(self):
+        """Reboot on disconnect (SET_FEATURE) asked for over Bluetooth during a USB update
+        session: held while the session is open, done once it is aborted or times out."""
+        b = self.bench
+        self._arm_reboot_and_disconnect(session=False)
+        took = self._wait_software_reset(60.0)
+        self.assertIsNotNone(took, "control: with no session open the unit did not reboot on disconnect")
+        b.say(f"control: rebooted {took:.0f} s after the disconnect")
+        b.wait_settled()
+        for how in ("abort", "timeout"):
+            with self.subTest(ended_by=how):
+                self._arm_reboot_and_disconnect(session=True)
+                # no USB command from here: it would keep the session alive
+                self.assertIsNone(self._wait_software_reset(took + 10.0), "the unit reset in an open session")
+                if how == "abort":
+                    self.assertEqual(b.status().session, fwu.SESSION_RECEIVING, "the session closed by itself")
+                    with b.usb() as d:
+                        fwu.FwuLink(d).abort()
+                    limit = 30.0
+                else:
+                    limit = b.timeouts["session_idle"] + 30.0
+                after = self._wait_software_reset(limit)
+                self.assertIsNotNone(after, f"the reboot was dropped: none after the session's {how}")
+                b.say(f"rebooted {after:.0f} s after the wait for the {how} began")
+                b.wait_settled()
+
+    @case("fwu.g3.bt_module_restart", needs=("classic", "test_build:fault_injection"), start_state=False)
+    def test_bt_module_restart(self):
+        """The Bluetooth module restarts by itself (test build) during a USB update session: the
+        unit's own restart, which brings Bluetooth back, is held and then done after the session."""
+        b = self.bench
+        b.flash_file(b.cfg.test_builds["fault_injection"])
+        b.hard_reset()
+        self.assertTrue(b.wait_usb(True), "the fault_injection build did not come up")
+        b.wait_settled()
+        self.cap, self.st0 = b.capability(), b.status()
+
+        def module_restart(session: bool) -> None:
+            self.pin_reset_settled()
+            b.wait_healthy()
+            self._bt_ready().close()          # the module is up, so its restart is unexpected
+            time.sleep(5.0)
+            if session:
+                self.send_no_end(self.newer(), stop_after=64 * 1024)
+            b.arm_fault(fb.FAULT_BT_MODULE)
+
+        module_restart(session=False)
+        took = self._wait_software_reset(60.0)
+        self.assertIsNotNone(took, "control: with no session open the unit did not restart after its module did")
+        b.say(f"control: restarted {took:.0f} s after the module")
+        b.wait_settled()
+        module_restart(session=True)
+        self.assertIsNone(self._wait_software_reset(took + 10.0), "the unit reset in an open session")
+        self.assertEqual(b.status().session, fwu.SESSION_RECEIVING, "the session closed by itself")
+        with b.usb() as d:
+            fwu.FwuLink(d).abort()
+        self.assertIsNotNone(self._wait_software_reset(30.0),
+                             "the restart was dropped: Bluetooth stays unusable until the unit restarts")
+        b.wait_settled()
+        self._bt_ready().close()
 
     @case("fwu.g3.dock_and_usb", how="P", needs=("dock",))
     def test_dock_and_usb(self):

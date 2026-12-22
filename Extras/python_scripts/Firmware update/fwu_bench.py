@@ -470,6 +470,10 @@ RCC_AHB2ENR1_ADDR = 0x46020C8C  # GPIOH clock bit 7; OTG_HS and USB PHY clocks b
 RCC_AHB3ENR_ADDR = 0x46020C94   # PWREN bit 2
 RCC_APB3ENR_ADDR = 0x46020CA8   # RTCAPBEN bit 21 (TAMP backup registers readable)
 PWR_DBPR_ADDR = 0x46020828      # DBP bit 0 (backup domain writable)
+# The fault_injection test build: the suite writes the fault here, the firmware clears it when used
+FAULT_ADDR = 0x46007D40         # TAMP_BKP16R: 0xEC<mode:4><block:8><delay:12>, delay in 4 loop passes
+FAULT_ECC_COUNT_ADDR = 0x46007D44   # TAMP_BKP17R: settings reads that really failed the flash error check
+FAULT_READ, FAULT_RESET, FAULT_BT_MODULE = 1, 2, 3
 HANDOFF_ARMED = 0xA5A5A5A5      # word 7 of the hand-off block, set by the suite before a DFU Go
 OTG_BASE = 0x42040000           # USB_OTG_HS (non-secure alias)
 INFOMEM_FIRMWARE_REWRITE_MAX = 16   # bytes the firmware may rewrite at a first start (switch check)
@@ -563,6 +567,24 @@ def image_from_bytes(addr: int, head: bytes, read_rest) -> FlashImage:
     ok = fwu.image_crc(data) == crc
     return FlashImage(addr, ok, (ma, mi, pa), length, crc, hashlib.sha256(data).hexdigest(),
                       "" if ok else "CRC fails")
+
+
+def settings_faults(page: bytes) -> list[str]:
+    """What in the 512-byte settings page no working configuration holds: the marks of a page
+    read or left partly blank (SHIMMER3_CONFIGURATION_INFOMEM.md). Empty when it is usable."""
+    bad = []
+    ticks = struct.unpack_from("<H", page, 0)[0]
+    if ticks in (0, 0xFFFF):
+        bad.append(f"sampling rate ticks {ticks:#06x} ({'none' if not ticks else '0.5 Hz'})")
+    if page[3:6] == b"\xff" * 3:
+        bad.append("every sensor bit set")
+    if page[217] & 0x08:
+        bad.append("Bluetooth disabled")
+    if page[187:199] == b"\xff" * 12:
+        bad.append("the unit's name blank")
+    if page[224:230] == b"\xff" * 6:
+        bad.append("the MAC address blank")
+    return bad
 
 
 def check_invariants(before: Snapshot, after: Snapshot, status: fwu.Status | None = None,
@@ -1193,6 +1215,41 @@ class Bench:
                 self._cli([*self._swd(), "-w32", f"{addr:#010x}", f"{v | mask:#010x}"])
             except fwu.FwuError:
                 pass                         # the CLI reports an error on -w32 to RCC/PWR, but writes
+
+    def _backup_registers_on(self) -> None:
+        self._set_bits(RCC_AHB3ENR_ADDR, 1 << 2)       # PWREN
+        self._set_bits(RCC_APB3ENR_ADDR, 1 << 21)      # RTCAPBEN
+        self._set_bits(PWR_DBPR_ADDR, 1 << 0)          # DBP: backup registers writable
+
+    def arm_fault(self, mode: int, block: int = 0, delay: int = 0) -> None:
+        """Set the fault_injection build's next fault. It outlives a reset, not a power cut."""
+        word = 0xEC000000 | mode << 20 | block << 12 | delay
+        self._backup_registers_on()
+        for addr, val in ((FAULT_ECC_COUNT_ADDR, 0), (FAULT_ADDR, word)):
+            try:
+                self._cli([*self._swd(), "-w32", f"{addr:#010x}", f"{val:#010x}"])
+            except fwu.FwuError:
+                pass
+        if mode != FAULT_BT_MODULE and self.fault_word() != word:   # that one acts at once
+            raise fwu.FwuError(f"the fault {word:#010x} was not taken by the backup register")
+        if self.ev:
+            self.ev.log("fault_armed", mode=mode, block=block, delay=delay)
+
+    def fault_word(self) -> int:
+        self._backup_registers_on()
+        return struct.unpack("<I", self.read(FAULT_ADDR, 4))[0]
+
+    def fault_ecc_count(self) -> int:
+        self._backup_registers_on()
+        return struct.unpack("<I", self.read(FAULT_ECC_COUNT_ADDR, 4))[0]
+
+    def write_infomem(self, data: bytes) -> None:
+        """Write infomem back and reset (the CLI erases the pages it writes)."""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "infomem.bin"
+            p.write_bytes(data)
+            self._cli([*self._swd_under_reset(), "-w", str(p), f"{fwu.INFOMEM_ADDR:#010x}", "-v", "-hardRst"],
+                      timeout_s=300)
 
     def arm_handoff(self) -> str:
         """In ST's DFU, before the write and Go: mark the hand-off block so the next read
