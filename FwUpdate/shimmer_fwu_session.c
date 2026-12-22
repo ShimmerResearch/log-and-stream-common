@@ -611,7 +611,9 @@ uint16_t ShimFwu_sessionStatus(fwu_link_t link, uint8_t *dst)
   fwu_image_header_t running;
   bool haveRunning = readRunningHeader(&running);
 
-  s.sinceCommandS = 0U;
+  /* Status does not count as a command for the restart's quiet time: a host
+   * polling Status while it waits for the restart after 14 would otherwise
+   * hold that restart off for ever */
   if ((s.state == FWU_SESSION_RECEIVING || s.state == FWU_SESSION_BACKUP) && s.owner == link)
   {
     s.quietS = 0U; /* the session's own link keeps it, Status included */

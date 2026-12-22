@@ -141,6 +141,32 @@ static fwu_boot_decision_t lastResort(const fwu_boot_inputs_t *in)
   return nothingToStart(in);
 }
 
+/* Where to restore from: the confirmed firmware's checked copy. With the record
+ * that says so unreadable, an area that still names it: a copy with no
+ * confirmed firmware on record, or a backup of the confirmed firmware whose
+ * BACKUP_DONE is gone. copyToApp() checks its CRC before the erase. */
+static fwu_loc_t restoreSource(const fwu_state_t *state, const fwu_boot_inputs_t *in)
+{
+  fwu_loc_t copy = ShimFwu_confirmedCopy(state);
+
+  for (uint8_t i = 0U; i < 2U && copy == FWU_LOC_NONE; i++)
+  {
+    const fwu_area_state_t *a = &state->area[i];
+
+    if (in->appValid && in->appCrc == a->crc)
+    {
+      continue;
+    }
+    if ((a->status == FWU_AREA_COPY && !state->confirmedValid)
+        || (a->status == FWU_AREA_BACKUP_PARTIAL && state->confirmedValid
+            && a->crc == state->confirmedCrc))
+    {
+      copy = (i == 0U) ? FWU_LOC_AREA1 : FWU_LOC_AREA2;
+    }
+  }
+  return copy;
+}
+
 /* The app slot holds the image on trial */
 static bool appIsTrial(const fwu_state_t *state, const fwu_boot_inputs_t *in)
 {
@@ -186,6 +212,10 @@ fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inpu
     if (in->appValid && !rejected(state, in->appCrc))
     {
       return startOrLeave(in, FWU_BOOT_START, 0U);
+    }
+    if (!in->restoreBlocked && restoreSource(state, in) != FWU_LOC_NONE)
+    {
+      return make(FWU_BOOT_RESTORE, restoreSource(state, in), 0U);
     }
     return lastResort(in);
   }
@@ -243,6 +273,10 @@ fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inpu
     return startOrLeave(in, FWU_BOOT_ADOPT_AND_START, 0U);
   }
 
+  if (!in->restoreBlocked && restoreSource(state, in) != FWU_LOC_NONE)
+  {
+    return make(FWU_BOOT_RESTORE, restoreSource(state, in), 0U);
+  }
   /* 8 */
   return lastResort(in);
 }
@@ -490,8 +524,8 @@ fwu_boot_decision_t ShimFwu_bootRun(const fwu_flash_ops_t *ops,
       case FWU_BOOT_RESTORE:
       {
         run->copied = true;
-        fwu_copy_result_t r = run->copyToApp(
-            areaAddr(d.location), state->confirmedLength, state->confirmedCrc);
+        fwu_copy_result_t r = run->copyToApp(areaAddr(d.location),
+            areaState(state, d.location)->length, areaState(state, d.location)->crc);
         appKnown = false;
         if (r == FWU_COPY_SOURCE_BAD)
         {

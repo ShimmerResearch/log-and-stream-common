@@ -146,8 +146,15 @@ losing any one of them leaves a good image to start:
   when the `TRIAL` before it cannot be read.
 - A `TRIAL_FAILED` names the image that failed, so it stands without its
   `TRIAL`, and that image's download is no longer pending.
-- A `DL_START` while a trial is on record means the trial was confirmed: the
-  firmware starts no download while the running image is on trial.
+- A `DL_START` while a trial is on record ends that trial: the firmware starts
+  no download while the running image is on trial. Into the area the trial
+  came from, the trial had failed (that area was free again); into the other
+  area, it was confirmed.
+- A `BACKUP_DONE` names the copy's CRC and length, so it stands without the
+  `BACKUP_START` before it.
+- An area that still names a copy (a copy with no confirmed firmware on
+  record, or a backup of the confirmed firmware whose `BACKUP_DONE` is lost) is
+  restored from before the last resort below.
 - An image the records name but no longer confirm (its `ADOPT` or `CONFIRM`
   lost) is taken back as the confirmed firmware (section 5, step 7).
 
@@ -234,7 +241,9 @@ calls for) and asks again until the answer starts something. In order:
    firmware (`ADOPT`), unless the records reject it (a failed trial, an
    unchecked download) or it is the trial image.
 8. **Any valid image at all**, even one the records reject (a failed trial with
-   no copy left to restore): it may still partly work, and its starts count
+   no copy left to restore), after a restore from an area that still names a
+   copy (section 4.3) unless the app slot already holds that image: it may
+   still partly work, and its starts count
    towards the start limit below. It is adopted (`ADOPT`) when the records can
    be written, so it is the confirmed firmware and the unit can still be
    updated; the firmware refuses an update while the running image is not on
@@ -294,7 +303,9 @@ itself, in case the NMI comes late; long reads clear a correction (`ECCC`) as
 they go, so it cannot hide a double error (`ECCD`). An NMI that still comes
 after a read, for an error outside the boot stage's own code, is cleared and
 ignored: what that read returned fails its own check (the record CRC, the image
-CRC), and a reset would meet the same error at every start. So a torn app slot
+CRC), and a reset would meet the same error at every start. So is an NMI that
+finds `ECCD` already clear: the late or second NMI for an error a read has
+already dealt with (the boot stage runs on MSIS and has no other NMI source). So a torn app slot
 reads as no image, the decision runs, and `0x09` and the button still work; an
 error in the boot stage itself, or any other NMI or fault, resets the chip.
 Every wait on the flash, the regulator and the watchdog has a time limit; the
@@ -479,10 +490,13 @@ Results, with what the host does next:
   drive). The reset after End waits for the card at most 60 s
   (`FWU_RESTART_CARD_WAIT_MAX_S`), so a host that keeps reading the drive
   cannot hold the update back; the restart for a compaction and the Bluetooth
-  reboots wait for it as long as it takes. The restart for a compaction also
-  waits 5 s after the last update command (`FWU_RESTART_QUIET_S`), so the reply
-  that said 14 has gone, and does not happen at all if the boot stage could not
-  compact at this start (start then answers 18).
+  reboots wait for it as long as it takes, so on a dock that owns the card
+  they wait until the unit is undocked (by decision: the dock's PC may be
+  writing the card, which the MCU cannot see). The restart for a compaction
+  also waits 5 s after the last update command other than Status
+  (`FWU_RESTART_QUIET_S`), so the reply that said 14 has gone (a host polling
+  Status does not hold it off), and does not happen at all if the boot stage
+  could not compact at this start (start then answers 18).
 - A unit that resets during a download starts again from offset 0.
 
 ### 7.4 The host's side
@@ -560,7 +574,9 @@ does it. An update over USB never erases infomem.
 - Its flash reads are flagged reads: the NMI handler, and the HardFault and
   BusFault vectors (pointed at a handler in a RAM copy of the vector table),
   take a flash error during one as that read's error, and a late NMI for an
-  error in bank 2 (which holds no code) is cleared, as in the boot stage. An
+  error in bank 2 (which holds no code) is cleared, as in the boot stage; so is
+  one that finds `ECCD` already clear within 2 ms of a flagged read, unless the
+  clock security system raised it. An
   error anywhere else - the running code - goes to the usual handlers. Infomem
   is read the same way: a torn settings save reports a read error, and the
   configuration falls back to its defaults
@@ -578,8 +594,9 @@ does it. An update over USB never erases infomem.
   failed starts. The Bluetooth reboots (`platform_resetPlannedWhenAllowed()`)
   wait while an update session is open, while the running image is on trial
   and not yet healthy (a reset would use up one of its two starts), and while a
-  host uses the SD card; then they run, unless sensing has started meanwhile
-  for those that must not cut a recording. Every Bluetooth reboot is counted
+  host uses the SD card; then they run, once no Bluetooth host is connected
+  (one that reconnected meanwhile keeps its link), unless sensing has started
+  meanwhile for those that must not cut a recording. Every Bluetooth reboot is counted
   (backup register 18, kept across the backup-domain resets), and they stop
   after two in a row until advertising starts, since the boot stage does not
   count them.
@@ -815,6 +832,12 @@ passes the code assumes the worst case:
 | A settings save cut between blocks or inside one (`fwu.g1.settings_cut`) | Cut the power during a settings write from Consensys at each point (or stop under a debugger after each block of `InfoMem_update()` and reset) | The unit comes back with the full new configuration or the defaults, never Bluetooth off or 0.5 Hz |
 | The card identified again at the first file access with a slow card | A card that takes long to power up; start logging after boot | No watchdog reset |
 | An LED during a slow install or restore (16), and for a rollback | Open | Decided by testing |
+
+**A limit, by decision:** a flash erase or write in the app slot that never
+ends is ended by the watchdog, and the copy is tried again after that reset,
+and after every one, since the boot stage cannot tell a slot that hangs from a
+cut. Only broken flash does that; the button hold still reaches ST's
+bootloader on external power.
 
 The boot stage's hash in `boot_stage_hashes.txt` is CI's build of it, and
 changes with every change to the boot stage until version 1 is released; after

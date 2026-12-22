@@ -1304,6 +1304,29 @@ static void test_final_batch(void)
   ticks(FWU_RESET_DELAY_S + 1U);
   expectTrue("reset once it is free", resets > 0);
 
+  /* after 14, a host that polls Status every second still gets the restart
+   * it is waiting for */
+  {
+    fwu_store_t rs;
+    fwu_state_t rst;
+
+    freshUnit();
+    ShimFwu_scan(&flashOps, &rs, &rst);
+    while (rs.nextSlot <= FWU_SLOTS_PER_PAGE - 8U)
+    {
+      ShimFwu_append(&flashOps, &rs, FWU_REC_RESULT, FWU_LOC_NONE, 0U, 0U, 0U);
+    }
+    ShimFwu_sessionInit(&platform);
+    settle();
+    expectU("records full: 14", startNew(FWU_LINK_USB), FWU_RECORDS_FULL);
+    for (uint32_t i = 0U; i < 2U * FWU_RESTART_QUIET_S && resets == 0; i++)
+    {
+      (void) statusByte(0);
+      ShimFwu_sessionTick1s();
+    }
+    expectTrue("Status polls do not hold the restart off", resets > 0);
+  }
+
   /* ... but not for ever */
   freshUnit();
   expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);

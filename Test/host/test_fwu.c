@@ -1646,6 +1646,76 @@ static void test_lost_records(void)
       ShimFwu_decide(&st, &in), FWU_BOOT_ENTER_ST_BOOTLOADER, FWU_LOC_NONE);
 }
 
+static void
+applyRec(fwu_state_t *st, fwu_rec_type_t type, fwu_loc_t loc, uint8_t count, uint32_t crc, uint32_t len);
+
+/* Final review: a record lost DURING a failing trial (after its first start,
+ * and after its second), each record in turn. The trial still fails, the old
+ * firmware comes back from its copy, and the failed image never ends up
+ * confirmed. And an earlier failed update's TRIAL_FAILED lost: the next
+ * download, into the trial's own source area, shows the trial had failed. */
+static void test_lost_records_during_trial(void)
+{
+  testCase("test_lost_records_during_trial");
+  for (uint32_t startsBefore = 1U; startsBefore <= 2U; startsBefore++)
+  {
+    fwu_store_t store;
+    fwu_state_t s;
+
+    adoptedUnit(&store);
+    firmwareDownload(&store, CRC_NEW, true);
+    for (uint32_t i = 0U; i < startsBefore; i++)
+    {
+      bootOnce(&store, false, 0U);
+    }
+    ShimFwu_scan(ops, &store, &s);
+    uint16_t slots = store.nextSlot;
+    uint32_t page = store.page;
+
+    for (uint16_t k = 1U; k < slots; k++)
+    {
+      adoptedUnit(&store);
+      firmwareDownload(&store, CRC_NEW, true);
+      for (uint32_t i = 0U; i < startsBefore; i++)
+      {
+        bootOnce(&store, false, 0U);
+      }
+      simEccBad[(page - SIM_BASE) / FWU_FLASH_WRITE_SIZE + k] = true;
+      fwu_boot_action_t a = FWU_BOOT_WAIT_FOR_POWER;
+      for (int reset = 0; reset < 6; reset++)
+      {
+        a = bootOnce(&store, false, 0U);
+      }
+      expectTrue("lost during the trial: something starts", started(a));
+      expectX("the old firmware is back", appImage, CRC_OLD);
+      ShimFwu_scan(ops, &store, &s);
+      expectFalse("the failed image is not confirmed",
+          s.confirmedValid && s.confirmedCrc == CRC_NEW);
+    }
+  }
+
+  /* case 4: the failed trial's TRIAL_FAILED unreadable, then a new download
+   * into the area the trial came from */
+  fwu_state_t st;
+  ShimFwu_stateInit(&st);
+  applyRec(&st, FWU_REC_ADOPT, FWU_LOC_APP, 0U, CRC_OLD, LEN_OLD);
+  applyRec(&st, FWU_REC_BACKUP_START, FWU_LOC_AREA1, 0U, CRC_OLD, LEN_OLD);
+  applyRec(&st, FWU_REC_BACKUP_DONE, FWU_LOC_AREA1, 0U, CRC_OLD, LEN_OLD);
+  applyRec(&st, FWU_REC_TRIAL, FWU_LOC_AREA2, 0U, CRC_NEW, LEN_NEW);
+  /* TRIAL_FAILED lost here */
+  applyRec(&st, FWU_REC_DL_START, FWU_LOC_AREA2, 0U, 0x99999999UL, LEN_NEW);
+  expectTrue("a download into the trial's source: the trial had failed",
+      st.confirmedValid && st.confirmedCrc == CRC_OLD && st.failedTrialValid
+          && st.failedTrialCrc == CRC_NEW);
+  expectU("the old copy is kept", ShimFwu_confirmedCopy(&st), FWU_LOC_AREA1);
+
+  /* BACKUP_DONE stands without its BACKUP_START */
+  ShimFwu_stateInit(&st);
+  applyRec(&st, FWU_REC_ADOPT, FWU_LOC_APP, 0U, CRC_OLD, LEN_OLD);
+  applyRec(&st, FWU_REC_BACKUP_DONE, FWU_LOC_AREA1, 0U, CRC_OLD, LEN_OLD);
+  expectU("BACKUP_DONE alone: a copy", ShimFwu_confirmedCopy(&st), FWU_LOC_AREA1);
+}
+
 /* The reset after a copy that started the watchdog, made only to leave it
  * behind: nothing is copied, and ST's bootloader or the wait follows */
 static void test_no_copy_reset(void)
@@ -2055,6 +2125,7 @@ int main(void)
   test_compaction_header_lies();
   test_records_blocked_cases();
   test_lost_records();
+  test_lost_records_during_trial();
   test_no_copy_reset();
   test_pins_records();
   test_pins_decide();

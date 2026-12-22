@@ -176,7 +176,15 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
         /* The firmware starts no download while the running image is on
          * trial, so a trial still on record here was confirmed, and its
          * CONFIRM is no longer readable */
-        if (state->trialActive)
+        if (state->trialActive && rec->location == state->trialSource)
+        {
+          /* into the area the trial came from: that area was free, so the
+           * trial had failed, and its TRIAL_FAILED is no longer readable */
+          state->failedTrialValid = true;
+          state->failedTrialCrc = state->trialCrc;
+          state->trialActive = false;
+        }
+        else if (state->trialActive)
         {
           confirmImage(state, state->trialCrc, state->trialLength, state->trialSource);
           state->failedTrialValid = false;
@@ -317,9 +325,14 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
       break;
 
     case FWU_REC_BACKUP_DONE:
-      if (area != NULL && area->status == FWU_AREA_BACKUP_PARTIAL && area->crc == rec->imageCrc32)
+      /* the record itself names the checked copy, so it stands even with the
+       * BACKUP_START before it unreadable */
+      if (area != NULL && rec->imageLength != 0U
+          && !(area->status == FWU_AREA_BACKUP_PARTIAL && area->crc != rec->imageCrc32))
       {
         area->status = FWU_AREA_COPY;
+        area->crc = rec->imageCrc32;
+        area->length = rec->imageLength;
       }
       break;
 
