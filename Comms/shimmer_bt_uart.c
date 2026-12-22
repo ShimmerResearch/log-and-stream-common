@@ -33,9 +33,6 @@
 #include "log_and_stream_includes.h"
 #include "shimmer_definitions.h"
 #include "version.h"
-#if defined(SHIMMER3R)
-#include "FwUpdate/shimmer_fwu_session.h"
-#endif
 
 uint8_t unwrappedResponse[256] = { 0 };
 volatile uint8_t gAction;
@@ -2952,21 +2949,18 @@ void ShimBt_handleBtRfCommStateChange(uint8_t isConnected)
    * power-cycling the device by hand.
    *
    * Deliberately skipped while sensing so an armed reboot can never truncate
-   * an active SD recording, and on Shimmer3R while a firmware update session
-   * is open, so it can never cut a flash write (DEV-699); the flag is cleared
-   * either way so that a request is strictly one-shot and can never linger
-   * into a later disconnect. A planned reset: the boot stage does not count
-   * the start that follows as a failed one. */
+   * an active SD recording; the flag is cleared either way so that a request
+   * is strictly one-shot and can never linger into a later disconnect. On
+   * Shimmer3R the reboot waits while a firmware update session is open, a
+   * trial is not yet healthy, or a host is using the card, and runs once that
+   * is over, unless sensing has started by then (DEV-699). A planned reset:
+   * the boot stage does not count the start that follows as a failed one. */
   if (!isConnected && rebootOnDisconnect)
   {
     rebootOnDisconnect = 0;
-    if (!shimmerStatus.sensing
-#if defined(SHIMMER3R)
-        && !ShimFwu_sessionActive()
-#endif
-    )
+    if (!shimmerStatus.sensing)
     {
-      platform_resetPlanned();
+      platform_resetPlannedWhenAllowed(true);
     }
   }
 }

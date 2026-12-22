@@ -31,6 +31,13 @@ PLATFORM_WEAK void platform_resetPlanned(void)
   platform_reset();
 }
 
+PLATFORM_WEAK void platform_resetPlannedWhenAllowed(bool dropIfSensing)
+{
+  /* nothing to wait for here: the caller has checked sensing already */
+  (void) dropIfSensing;
+  platform_resetPlanned();
+}
+
 PLATFORM_WEAK void platform_delayMs(const uint32_t delay_time_ms)
 {
   //This function can be overridden by the main application to provide a custom
