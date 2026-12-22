@@ -471,7 +471,7 @@ without an EEPROM, are classic-only.
 **A Shimmer3R can't be connected to until about 8 s after power-on.** After a
 power-on or a reset the firmware starts BLE advertising, and makes the classic
 side discoverable and connectable, only 3.5 to 3.6 s after the Bluetooth
-module's boot message. On the bench a unit became connectable 7.7 to 8.1 s after
+module's boot message. On the bench a unit became connectable 7.7 to 8.3 s after
 power-on, about 2.4 s after the firmware had finished booting, so the idle blue
 blink is already running by then. What a host needs to allow for:
 
@@ -4380,11 +4380,11 @@ them.
 - **The Shimmer3R's delayed advertising start ([§2.2](#22-ble)) is not yet in a
   pinned revision, and its times are bench measurements.** It describes a
   `shimmer3r-firmware` change that was in review when written. The
-  times come from one unit with IF820 v1.4.16.16. What the module does 3.0 s
-  after its boot is not known, and whether a classic link is hit at that moment
-  too was not tested. **To do:** once the change is on `shimmer3r-firmware`'s
-  main branch, move the **Verified against** pin to that commit and remove the
-  first part of this entry.
+  times come from two units, one with IF820 v1.4.16.16 and one with v1.4.18.18.
+  What the module does 3.0 s after its boot is not known, and whether a classic
+  link is hit at that moment too was not tested. **To do:** once the change is on
+  `shimmer3r-firmware`'s main branch, move the **Verified against** pin to that
+  commit and remove the first part of this entry.
 - **The Shimmer3 classic group size ([§6.3](#63-interleaving)) is not yet in a
   pinned revision, and its figures and the Android sniff behaviour
   (`DUMMY_COMMAND`, [§7.12](#712-control-and-test)) are bench measurements.**
