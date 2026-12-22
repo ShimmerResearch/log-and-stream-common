@@ -294,6 +294,23 @@ class PredictAB(unittest.TestCase):
         self.assertEqual((lambda d: (d.action, d.loc))(fb.predict(rp, imgs, False, True)), ("adopt", 2))
         self.assertEqual(fb.predict(rp, imgs, False, True, 10).action, "st_bootloader")
 
+    def test_a_lost_record_does_not_make_a_named_image_look_new(self):
+        # common b9016c5: beside a good confirmed image it is kept as the fallback
+        good = [E(fb.ADOPT, 1, 0, OLD), E(fb.KNOWN, 2, 0, OTHER)]
+        imgs = {1: img(1, OLD), 2: img(2, NEW)}
+        page = lambda *e: fb.make_page(1, list(e))
+        rep = lambda raw: (lambda r: fb.replay(AB, r.records, r.skipped))(fb.decode_records(raw, fb.make_page(None), AB))
+        act = lambda raw, i=imgs, **kw: (lambda d: (d.action, d.loc))(fb.predict(rep(raw), i, False, True, **kw))
+        torn = page(good[0], b"\x00" * 16)
+        self.assertEqual(act(page(*good)), ("adopt", 2), "clean records: new, adopted")
+        self.assertEqual(act(torn), ("start", 1), "a torn entry: kept, the confirmed one starts")
+        self.assertEqual(act(torn, from_st=True), ("adopt", 2), "flashed through ST's bootloader: new")
+        self.assertEqual(act(torn, {1: img(1, 0, valid=False), 2: img(2, NEW)}), ("adopt", 2), "no good confirmed image")
+        lost = b"\x00" * 16 + page(*good)[16:]
+        self.assertEqual(rep(lost).confirmed_crc, OLD, "a page whose header went bad is still read")
+        self.assertEqual(act(lost), ("start", 1))
+        self.assertIsNone(fb.decode_records(lost, fb.make_page(None), CI).current, "layout 1 only")
+
     def test_handoff_healthy_trial(self):
         self.assertEqual(fb.Handoff(True, 0, 0, 0, fb.STARTED_TRIAL | 2).healthy_trial_loc, 2)
         self.assertIsNone(fb.Handoff(True, 0, 0, 1, fb.STARTED_TRIAL | 2).healthy_trial_loc)

@@ -428,7 +428,7 @@ class BenchCase(unittest.TestCase):
 
     def check_model(self, snap: fb.Snapshot, external_power: bool = True) -> fb.Decision:
         d = fb.predict(snap.replay, snap.images, snap.handoff.st_requested, external_power,
-                       snap.handoff.failed_starts, snap.handoff.healthy_trial_loc)
+                       snap.handoff.failed_starts, snap.handoff.healthy_trial_loc, snap.handoff.st_entered_marker)
         self.bench.ev.log("model", decision=d.text())
         self.bench.say(f"model: next reset -> {d.text()}")
         return d

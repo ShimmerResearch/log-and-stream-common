@@ -133,6 +133,7 @@ class Page:
     torn: list[int] = field(default_factory=list)        # entries written but failing their CRC
     first_free: int = ENTRIES        # the first erased entry; ENTRIES when full
     blank: bool = False
+    lost_header: bool = False        # written, but no longer valid: layout 1 still reads its records
 
     @property
     def free(self) -> int:
@@ -164,8 +165,11 @@ def decode_page(addr: int, raw: bytes) -> Page:
     magic, fmt, _res, seq, crc = struct.unpack("<IHHII", head)
     if magic != PAGE_MAGIC or fmt != RECORD_FORMAT or crc != record_crc(head):
         page.first_free = 1 if head == b"\xff" * ENTRY else ENTRIES
-        return page
-    page.seq = seq
+        if head == b"\xff" * ENTRY:
+            return page
+        page.lost_header = True
+    else:
+        page.seq = seq
     page.first_free = ENTRIES
     for i in range(1, ENTRIES):
         e = raw[i * ENTRY:(i + 1) * ENTRY]
@@ -186,6 +190,11 @@ class Records:
     current: Page | None
 
     @property
+    def skipped(self) -> bool:
+        """An entry could not be read, so a record written correctly may be missing."""
+        return self.current is not None and bool(self.current.torn or self.current.lost_header)
+
+    @property
     def records(self) -> list[Record]:
         return self.current.records if self.current else []
 
@@ -193,7 +202,7 @@ class Records:
         out = []
         for p in self.pages:
             mark = " (current)" if p is self.current else ""
-            if p.seq is None:
+            if p.seq is None and p is not self.current:
                 out.append(f"page {p.addr:#010x}: {'erased' if p.blank else 'no valid header'}{mark}")
                 continue
             out.append(f"page {p.addr:#010x}: sequence {p.seq}, {len(p.records)} records, "
@@ -204,12 +213,16 @@ class Records:
         return "\n".join(out)
 
 
-def decode_records(raw1: bytes, raw2: bytes) -> Records:
-    """Of two pages with a valid header, the higher sequence number is current."""
+def decode_records(raw1: bytes, raw2: bytes, layout: int = fwu.LAYOUT_COPY_INSTALL) -> Records:
+    """Of two pages with a valid header, the higher sequence number is current. Layout 1, with no
+    valid header (common b9016c5): the first page whose header went bad and that still holds a
+    record that checks out."""
     p1 = decode_page(fwu.STATUS_PAGES[0], raw1)
     p2 = decode_page(fwu.STATUS_PAGES[1], raw2)
     valid = [p for p in (p1, p2) if p.seq is not None]
     current = max(valid, key=lambda p: p.seq) if valid else None
+    if current is None and layout == fwu.LAYOUT_AB:
+        current = next((p for p in (p1, p2) if p.lost_header and p.records), None)
     return Records((p1, p2), current)
 
 
@@ -237,6 +250,7 @@ class Replay:
     failed_trial_crc: int | None = None               # layout 2: the last image that failed its trial
     pending_route: int = fwu.ROUTE_NONE               # layout 1: the route of the image installed or on trial
     last_route: int = fwu.ROUTE_NONE                  # layout 1: how the last successful update came
+    entry_skipped: bool = False                       # layout 1: a record may be missing (Records.skipped)
 
     def named(self, loc: int, crc: int) -> bool:
         if self.layout == fwu.LAYOUT_COPY_INSTALL:
@@ -271,7 +285,7 @@ class Replay:
 
 
 def _apply_ab(rp: Replay, r: Record) -> None:
-    """One record, as ShimFwu_apply takes it in layout 1 (common ec59ec6)."""
+    """One record, as ShimFwu_apply takes it in layout 1 (common b9016c5)."""
     lo = rp.locs.get(r.loc)
 
     def confirm(loc, crc, length):
@@ -393,14 +407,14 @@ def _apply_copy(rp: Replay, r: Record) -> None:
     elif r.type == TRIAL_FAILED and rp.trial_crc is not None:
         rp.locs[1] = Loc("rejected", rp.trial_crc, r.length)
         if rp.trial_loc in (2, 3):
-            rp.locs[rp.trial_loc] = Loc()
+            rp.locs[rp.trial_loc].state = "empty"      # its CRC stays, as in the firmware's state
         rp.failed_trial_crc = rp.trial_crc
         end_trial()
         rp.last_result = fwu.LAST_ROLLED_BACK
     elif r.type == TRIAL_FAILED and r.crc:            # its TRIAL is unreadable: never installed again
         for n in (2, 3):
             if rp.locs[n].state in ("ready", "trial source") and rp.locs[n].crc == r.crc:
-                rp.locs[n] = Loc()
+                rp.locs[n].state = "empty"
                 if rp.install_loc == n:
                     rp.install_loc = rp.install_crc = None
         if rp.confirmed_crc != r.crc:
@@ -443,9 +457,9 @@ def _apply(rp: Replay, r: Record) -> None:
         _apply_copy(rp, r)
 
 
-def replay(layout: int, records: list[Record]) -> Replay:
+def replay(layout: int, records: list[Record], skipped: bool = False) -> Replay:
     """Replay the records in order into what each slot or area holds."""
-    rp = Replay(layout, {n: Loc() for n in LOCATIONS[layout]})
+    rp = Replay(layout, {n: Loc() for n in LOCATIONS[layout]}, entry_skipped=skipped)
     for r in records:
         _apply(rp, r)
     return rp
@@ -481,12 +495,13 @@ class Decision:
 
 
 def predict(rp: Replay, images: dict[int, FlashImage], request_st: bool, external_power: bool,
-            failed_starts: int = 0, healthy_trial_loc: int | None = None) -> Decision:
+            failed_starts: int = 0, healthy_trial_loc: int | None = None, from_st: bool = False) -> Decision:
     """What the boot stage must do at the next reset (section 5 of the layout's doc), when the
     records can be written and a copy into the app slot works.
 
     `images` maps each record location to what is in flash there. `healthy_trial_loc`
     (layout 1, Handoff.healthy_trial_loc): the trial slot whose last start got healthy.
+    `from_st` (layout 1, Handoff.st_entered_marker): the unit was last in ST's bootloader.
     Like the boot stage's loop (ShimFwu_bootRun), each step may write a record and decide again."""
     if request_st and external_power:
         return Decision("st_bootloader", why="ST's bootloader asked for, with external power")
@@ -494,7 +509,7 @@ def predict(rp: Replay, images: dict[int, FlashImage], request_st: bool, externa
     crcs = {n: im.crc for n, im in images.items() if im is not None and im.valid}
     step = _step_ab if rp.layout == fwu.LAYOUT_AB else _step_copy
     for _ in range(16):
-        d = step(rp, crcs, healthy_trial_loc)
+        d = step(rp, crcs, healthy_trial_loc, from_st)
         if d is None:
             continue
         if d.action in ("start", "confirm", "adopt", "restore") and "clean count" not in d.why \
@@ -510,7 +525,7 @@ def _write(rp: Replay, rtype: int, loc: int, crc: int | None = None, count: int 
     _apply(rp, Record(0, rtype, 1, loc, count, crc or 0, length))
 
 
-def _step_ab(rp: Replay, crcs: dict[int, int], healthy: int | None) -> Decision | None:
+def _step_ab(rp: Replay, crcs: dict[int, int], healthy: int | None, from_st: bool) -> Decision | None:
     """One decision of layout 1 (ShimFwu_decide), or None after a record it writes first."""
     def holds(loc):
         return loc in crcs and rp.named(loc, crcs[loc])
@@ -536,6 +551,9 @@ def _step_ab(rp: Replay, crcs: dict[int, int], healthy: int | None) -> Decision 
     if len(new) == 2:
         _write(rp, KNOWN, 2, crcs[2])
         return None
+    if new and rp.entry_skipped and not from_st and rp.confirmed_loc not in (None, new[0]) and holds(rp.confirmed_loc):
+        _write(rp, KNOWN, new[0], crcs[new[0]])       # a lost record may have named it: kept, not started
+        return None
     if new:
         return Decision("adopt", new[0], crcs[new[0]], "a valid image no record names, with a clean count")
     if rp.confirmed_loc is not None and holds(rp.confirmed_loc):
@@ -548,7 +566,7 @@ def _step_ab(rp: Replay, crcs: dict[int, int], healthy: int | None) -> Decision 
     return Decision("nothing")
 
 
-def _step_copy(rp: Replay, crcs: dict[int, int], _healthy: int | None) -> Decision | None:
+def _step_copy(rp: Replay, crcs: dict[int, int], _healthy: int | None, _from_st: bool) -> Decision | None:
     """One decision of layout 2 (ShimFwu_decide and the copies), or None after a record."""
     app = crcs.get(1)
     confirmed = app is not None and app == rp.confirmed_crc
@@ -696,11 +714,12 @@ class Snapshot:
 
     @property
     def records(self) -> Records:
-        return decode_records(*self.pages)
+        return decode_records(*self.pages, self.layout)
 
     @property
     def replay(self) -> Replay:
-        return replay(self.layout, self.records.records)
+        rec = self.records
+        return replay(self.layout, rec.records, rec.skipped)
 
     def text(self) -> str:
         lines = [f"snapshot {self.tag}:"]
@@ -808,7 +827,7 @@ def check_invariants(before: Snapshot, after: Snapshot, status: fwu.Status | Non
             bad.append(f"I6: the confirmed image at {LOCATION_NAMES[lay][loc]} changed before a new one was confirmed")
 
     # I7 the pages decode, at most one torn entry, at the end of the current page
-    if rec.current is None and any(not p.blank for p in rec.pages):
+    if (rec.current is None or rec.current.seq is None) and any(not p.blank for p in rec.pages):
         bad.append("I7: neither status page has a valid header, and they are not both erased")
     if rec.current is not None:
         torn = rec.current.torn
@@ -1604,7 +1623,7 @@ class Bench:
 
     def read_records(self) -> Records:
         return decode_records(self.read(fwu.STATUS_PAGES[0], fwu.PAGE_SIZE),
-                              self.read(fwu.STATUS_PAGES[1], fwu.PAGE_SIZE))
+                              self.read(fwu.STATUS_PAGES[1], fwu.PAGE_SIZE), self.cfg.layout)
 
     def read_image(self, loc: int) -> FlashImage:
         addr = LOCATIONS[self.cfg.layout][loc]
@@ -1798,7 +1817,8 @@ def _main(argv: list[str]) -> int:
         print("status:", st.text() if st else f"none ({b.unit_state()})")
         rp = snap.replay
         print("next reset:", predict(rp, snap.images, snap.handoff.st_requested, b.usb_present(),
-                                     snap.handoff.failed_starts, snap.handoff.healthy_trial_loc).text())
+                                     snap.handoff.failed_starts, snap.handoff.healthy_trial_loc,
+                                     snap.handoff.st_entered_marker).text())
     elif a.command == "switch":
         if not a.hex or not a.layout:
             ap.error("switch needs HEX and --layout")
