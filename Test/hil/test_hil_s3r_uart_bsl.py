@@ -12,6 +12,7 @@ place.
 """
 
 import contextlib
+import io
 import sys
 import tempfile
 import types
@@ -53,17 +54,34 @@ class FakeBootloader:
     `flash` maps address -> byte (absent = erased, 0xFF). `pid` is the product
     ID GET_ID reports. `stuck` maps address -> a value that address reads back
     whatever was written (a flash fault). `in_app` is True until a reset with
-    BOOT0 high, and an application ignores the sync byte."""
+    BOOT0 high, and an application ignores the sync byte.
+
+    A page erase clears those 8 KB pages and is recorded in `page_erases`; as on
+    the real one, a page number that does not exist is ignored and still ACKed.
+    `refuse` page erases are answered NACK first, erasing nothing, as when a byte
+    arrives damaged. `silent_erase` never answers one. `leak` is a set of
+    addresses that any page erase clears too (a fault the tool must catch).
+
+    `late` is how many reads time out before an erase's answer arrives; each one
+    moves `clock` on by the port's timeout. Setting `timeout` while the port is
+    open fails the test: pyserial would reconfigure the port, and on Windows that
+    garbles what is still being sent."""
 
     instances = []
 
-    def __init__(self, pid=bsl.STM32U5_PID, flash=None, stuck=None, answers=True):
+    def __init__(self, pid=bsl.STM32U5_PID, flash=None, stuck=None, answers=True, refuse=0,
+                 silent_erase=False, leak=(), late=0):
+        self.refuse, self.silent_erase, self.leak = refuse, silent_erase, set(leak)
+        self.late, self.waits = late, 0     # waits: reads still to time out
+        self.clock = 0.0
+        self.is_open = False
+        self.page_erases = []       # the page list of each page erase carried out
+        self.refusals = 0
         self.pid, self.flash, self.stuck, self.answers = pid, dict(flash or {}), dict(stuck or {}), answers
         self.port = self.baudrate = self.bytesize = self.parity = self.stopbits = self.timeout = None
         self._rts, self._dtr = None, None
         self.pins = []              # (rts, dtr) after each change made while open
         self.opened_with = None
-        self.is_open = False
         self.in_bootloader = False
         self.synced = False
         self.out = bytearray()
@@ -73,6 +91,16 @@ class FakeBootloader:
         FakeBootloader.instances.append(self)
 
     # --- serial.Serial surface ---
+
+    @property
+    def timeout(self):
+        return self._timeout
+
+    @timeout.setter
+    def timeout(self, v):
+        if self.is_open:
+            raise AssertionError("ser.timeout set on an open port")
+        self._timeout = v
 
     @property
     def rts(self):
@@ -111,6 +139,10 @@ class FakeBootloader:
         self.out.clear()
 
     def read(self, n=1):
+        if self.waits or not self.out:
+            self.waits = max(0, self.waits - 1)
+            self.clock += self.timeout
+            return b""
         r, self.out[:n] = bytes(self.out[:n]), b""
         return r
 
@@ -165,12 +197,32 @@ class FakeBootloader:
             self.out += ACK + bytes([1]) + self.pid.to_bytes(2, "big") + ACK
         elif c == bsl.EXTENDED_ERASE:
             self.out += ACK
-            arg = yield from self._take(3)
-            if arg != b"\xff\xff\x00":
+            count = yield from self._take(2)
+            if count == b"\xff\xff":     # mass erase
+                if (yield from self._take(1)) != b"\x00":
+                    self.out += NACK
+                    return
+                self.waits = self.late
+                self.flash.clear()
+                self.erases += 1
+                self.out += ACK
+                return
+            n = int.from_bytes(count, "big") + 1
+            body = yield from self._take(2 * n)
+            chk = (yield from self._take(1))[0]
+            if self.silent_erase:
+                return
+            self.waits = self.late
+            if self.refuse or chk != xor(count + body):
+                self.refuse = max(0, self.refuse - 1)
+                self.refusals += 1
                 self.out += NACK
                 return
-            self.flash.clear()
-            self.erases += 1
+            pages = [int.from_bytes(body[i:i + 2], "big") for i in range(0, 2 * n, 2)]
+            self.page_erases.append(pages)
+            gone = {bsl.FLASH_START + p * bsl.PAGE for p in pages if p < 512}
+            self.flash = {a: v for a, v in self.flash.items()
+                          if a - a % bsl.PAGE not in gone and a not in self.leak}
             self.out += ACK
         elif c == bsl.WRITE_MEMORY:
             self.out += ACK
@@ -226,7 +278,8 @@ def fake_port(**kw):
         f = FakeBootloader(**kw)
         made.append(f)
         return f
-    with mock.patch.object(bsl.serial, "Serial", factory), mock.patch.object(bsl.time, "sleep", lambda s: None):
+    with mock.patch.object(bsl.serial, "Serial", factory), mock.patch.object(bsl.time, "sleep", lambda s: None), \
+            mock.patch.object(bsl.time, "monotonic", lambda: sum(f.clock for f in made)):
         yield made
 
 
@@ -284,21 +337,138 @@ class Blocks(unittest.TestCase):
             self.assertEqual(a // bsl.BLOCK, (a + len(d) - 1) // bsl.BLOCK)
 
 
+# What a unit in use holds: configuration, calibration, the last byte of the area.
+SETTINGS = {bsl.SETTINGS_START: 0x80, bsl.SETTINGS_START + 0x200: 0x15, 0x083FFFFF: 0x5A}
+
+
+class PagesToErase(unittest.TestCase):
+    def test_every_page_below_the_settings_and_none_of_theirs(self):
+        # hal_Infomem.h: 32 KB at 0x083F8000 of 4 MB, in 8 KB pages: 508-511.
+        self.assertEqual(list(bsl.pages_to_erase()), list(range(508)))
+        self.assertEqual(bsl.SETTINGS_START + bsl.SETTINGS_SIZE, bsl.FLASH_END)
+
+
+class ErasePages(unittest.TestCase):
+    @contextlib.contextmanager
+    def bootloader(self, **kw):
+        with fake_port(**kw) as made, bsl.Bsl("COM4") as b:
+            b.invoke()
+            yield b, made[0]
+
+    def test_every_page_asked_for_once_in_small_groups(self):
+        with self.bootloader() as (b, f):
+            self.assertEqual(b.erase_pages(range(20), log=lambda s: None), 0)
+        self.assertEqual([n for group in f.page_erases for n in group], list(range(20)))
+        self.assertLessEqual(max(map(len, f.page_erases)), bsl.PAGES_PER_ERASE)
+
+    def test_only_those_pages_erased(self):
+        flash = {bsl.FLASH_START + n * bsl.PAGE + o: 0x11 for n in range(4) for o in (0, bsl.PAGE - 1)}
+        with self.bootloader(flash=flash) as (b, f):
+            b.erase_pages([1, 2], log=lambda s: None)
+        self.assertEqual(sorted({(a - bsl.FLASH_START) // bsl.PAGE for a in f.flash}), [0, 3])
+
+    def test_a_refused_erase_is_sent_again(self):
+        said = []
+        with self.bootloader(refuse=bsl.ERASE_TRIES - 1) as (b, f):
+            self.assertEqual(b.erase_pages(range(10), said.append), bsl.ERASE_TRIES - 1)
+        self.assertEqual([n for group in f.page_erases for n in group], list(range(10)))
+        self.assertEqual(len(said), bsl.ERASE_TRIES - 1)
+        self.assertIn("erase of pages 0-7: refused", said[0])
+
+    def test_an_erase_that_stays_refused_fails_after_the_limit(self):
+        with self.bootloader(refuse=1000) as (b, f):
+            with self.assertRaisesRegex(bsl.BslError, f"pages 0-7 refused {bsl.ERASE_TRIES} times"):
+                b.erase_pages(range(10), log=lambda s: None)
+        self.assertEqual(f.refusals, bsl.ERASE_TRIES)
+        self.assertEqual(f.page_erases, [])
+
+    def test_no_answer_is_not_sent_again(self):
+        # The bootloader may be waiting for the rest of the command.
+        said = []
+        with self.bootloader(silent_erase=True) as (b, f):
+            with self.assertRaisesRegex(bsl.BslError, "erase of pages 0-7: no answer"):
+                b.erase_pages(range(10), said.append)
+        self.assertEqual(said, [])
+        self.assertEqual(f.clock, 6.0)      # PAGE_ERASE_TIMEOUT_S, in the port's reads of 2 s
+
+    def test_a_slow_answer_is_waited_for_without_touching_the_ports_timeout(self):
+        with self.bootloader(late=2) as (b, f):
+            self.assertEqual(b.erase_pages(range(8), log=lambda s: None), 0)
+        self.assertEqual((f.page_erases, f.clock), ([list(range(8))], 4.0))
+        with self.bootloader(late=20) as (b, f):
+            b.mass_erase()
+        self.assertEqual((f.erases, f.clock), (1, 40.0))
+
+    def test_a_settings_page_is_refused_before_anything_is_erased(self):
+        for page in (508, 511, 512, -1):
+            with self.bootloader(flash=SETTINGS) as (b, f):
+                with self.assertRaisesRegex(bsl.BslError, f"refusing to erase page {page}"):
+                    b.erase_pages([0, page], log=lambda s: None)
+            self.assertEqual(f.page_erases, [])
+            self.assertEqual(f.flash, SETTINGS)
+
+
 class Program(TmpImage, unittest.TestCase):
     SEGS = [(0x0000, bytes((i * 7) & 0xFF for i in range(1000))), (0x2000, b"\x5a" * 33)]
 
-    def test_writes_and_verifies_the_image_after_a_mass_erase(self):
+    def test_writes_and_verifies_the_image_and_keeps_the_settings(self):
         p = self.image(self.SEGS)
-        with fake_port(flash={0x08100000: 0x00}) as made:
+        # An older, longer image: code past the new one's end, and just below the settings.
+        old = {0x08000010: 0x00, 0x08100000: 0x00, bsl.SETTINGS_START - 1: 0x00}
+        with fake_port(flash={**SETTINGS, **old}) as made:
             r = bsl.program("COM4", p, log=lambda s: None)
         f = made[0]
-        self.assertEqual(f.erases, 1)
-        self.assertNotIn(0x08100000, f.flash)      # outside the image: erased
+        self.assertEqual(f.erases, 0)
+        self.assertEqual({a: v for a, v in f.flash.items() if a >= bsl.SETTINGS_START}, SETTINGS)
+        self.assertNotIn(0x08100000, f.flash)
+        self.assertNotIn(bsl.SETTINGS_START - 1, f.flash)
         for addr, data in bsl.read_intel_hex(p):
             self.assertEqual(bytes(f.flash.get(addr + i, 0xFF) for i in range(len(data))), data)
         self.assertEqual(r["bytes"], 1033)
         self.assertEqual(r["pid"], "0x481")
         self.assertEqual(r["bsl_version"], "3.1")
+        self.assertEqual((r["mass_erase"], r["erase_refused"]), (False, 0))
+
+    def test_flashes_through_a_refused_erase(self):
+        p = self.image(self.SEGS)
+        with fake_port(flash=SETTINGS, refuse=2) as made:
+            r = bsl.program("COM4", p, log=lambda s: None)
+        self.assertEqual(r["erase_refused"], 2)
+        self.assertEqual({a: v for a, v in made[0].flash.items() if a >= bsl.SETTINGS_START}, SETTINGS)
+
+    def test_settings_changed_by_the_erase_stops_it_and_saves_them(self):
+        with fake_port(flash=SETTINGS, leak={bsl.SETTINGS_START + 0x200}) as made:
+            with self.assertRaisesRegex(bsl.BslError, "changed the settings area, first at 0x083f8200") as e:
+                bsl.program("COM4", self.image(self.SEGS), log=lambda s: None)
+        self.assertEqual(made[0].writes, [])
+        self.assertNotEqual(made[0].pins[-1][0], True)      # left in the bootloader
+        saved = Path(str(e.exception).rsplit(" is in ", 1)[1])
+        self.addCleanup(saved.unlink)
+        held = saved.read_bytes()
+        self.assertEqual(len(held), bsl.SETTINGS_SIZE)
+        self.assertEqual((held[0], held[0x200], held[-1]), (0x80, 0x15, 0x5A))
+
+    def test_mass_erase_only_when_asked_for(self):
+        said = []
+        with fake_port(flash=SETTINGS) as made:
+            r = bsl.program("COM4", self.image(self.SEGS), log=said.append, mass_erase=True)
+        f = made[0]
+        self.assertEqual((f.erases, f.page_erases, r["mass_erase"]), (1, [], True))
+        self.assertFalse(set(SETTINGS) & set(f.flash))
+        self.assertTrue(any("loses its configuration and calibration" in s for s in said))
+
+    def test_image_reaching_the_settings_refused_before_the_port_opens(self):
+        p = self.image([(0x7FF0, b"\x00" * 32)], upper=0x083F)
+        with fake_port() as made:
+            with self.assertRaisesRegex(bsl.BslError, "reaches the settings area"):
+                bsl.program("COM4", p, log=lambda s: None)
+        self.assertEqual(made, [])
+
+    def test_unknown_chip_gets_no_page_erase(self):
+        with fake_port(pid=0x450, flash={0x08000000: 0x12}) as made:
+            with self.assertRaisesRegex(bsl.BslError, "page layout is not known"):
+                bsl.program("COM4", self.image(self.SEGS), expect_pid=None, log=lambda s: None)
+        self.assertEqual((made[0].page_erases, made[0].flash), ([], {0x08000000: 0x12}))
 
     def test_port_opened_8e1_with_boot0_low_and_reset_released(self):
         with fake_port() as made:
@@ -318,7 +488,7 @@ class Program(TmpImage, unittest.TestCase):
         with fake_port(pid=0x450, flash={0x08000000: 0x12}) as made:
             with self.assertRaisesRegex(bsl.BslError, "product ID 0x450"):
                 bsl.program("COM4", self.image(self.SEGS), log=lambda s: None)
-        self.assertEqual(made[0].erases, 0)
+        self.assertEqual((made[0].erases, made[0].page_erases), (0, []))
         self.assertEqual(made[0].flash, {0x08000000: 0x12})
 
     def test_no_bootloader_says_so(self):
@@ -397,6 +567,22 @@ class FlashBase6Slot(TmpImage, unittest.TestCase):
             with self.assertRaises(bsl.BslError):
                 bsl.flash_base6_slot(b6, 2, self.image(Program.SEGS), log=lambda s: None)
         self.assertEqual(b6.calls[-1], ("lines", False))
+
+
+class CommandLine(TmpImage, unittest.TestCase):
+    def run_main(self, *extra):
+        with fake_port(flash=SETTINGS) as made, \
+                mock.patch.object(dock, "open_when_ready", dock_reporting("1.01.030", [])), \
+                mock.patch.object(bsl, "single_dock_ports", lambda serial: ("COM4", "COM5")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(bsl.main(["--dock", "FT1", *extra, str(self.image(Program.SEGS))]), 0)
+        return made[0]
+
+    def test_keeps_the_settings_unless_told_to_mass_erase(self):
+        f = self.run_main()
+        self.assertEqual((f.erases, set(SETTINGS) <= set(f.flash)), (0, True))
+        f = self.run_main("--mass-erase")
+        self.assertEqual((f.erases, set(SETTINGS) & set(f.flash)), (1, set()))
 
 
 if __name__ == "__main__":
