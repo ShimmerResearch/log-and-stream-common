@@ -221,7 +221,11 @@ void ShimTask_NORM_manage(void)
 #endif
         break;
       case TASK_FACTORY_TEST:
+        /* One task that runs far longer than a watchdog timeout (the LED
+         * test alone takes about 20 s) */
+        platform_watchdogLongOperationBegin();
         ShimFactoryTest_run();
+        platform_watchdogLongOperationEnd();
         break;
       case TASK_DOCK_OR_USB_STATE_CHANGE:
         LogAndStream_dockOrUsbStateUpdate();

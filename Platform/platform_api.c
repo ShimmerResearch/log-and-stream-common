@@ -94,3 +94,13 @@ PLATFORM_WEAK void platform_ledTickShift(int16_t rtcTicks)
   //default no-op
   (void) rtcTicks;
 }
+
+PLATFORM_WEAK void platform_watchdogLongOperationBegin(void)
+{
+  //default no-op: no hardware watchdog
+}
+
+PLATFORM_WEAK void platform_watchdogLongOperationEnd(void)
+{
+  //default no-op: no hardware watchdog
+}

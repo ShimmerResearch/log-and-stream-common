@@ -141,6 +141,27 @@ block are three distinct regions of one 32 KB reservation, addressed through the
 `INFOMEM_MASK_RAM` / `INFOMEM_MASK_CALIB` masks. Only the first 512 bytes are
 the subject of this document.
 
+The rest of bank 2, below infomem, belongs to the firmware update (DEV-699,
+[SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) §2):
+
+| Address | Size | Content |
+|---|---|---|
+| `0x08200000` | 2000 KB | Firmware slot B: a firmware build that runs from here |
+| `0x083F4000` | 8 KB | Update status page 1 (the update records) |
+| `0x083F6000` | 8 KB | Update status page 2 |
+| `0x083F8000` | 32 KB | Infomem, to the end of bank 2 (`0x08400000`) |
+
+Nothing in the update touches infomem: the firmware's update writes are limited
+to the slot it is not running from and the status pages, the boot stage writes
+only the status pages, and the release file does not cover it. A firmware
+update keeps the configuration and the calibration. A mass erase wipes
+infomem and the update records, so a tool that uses one must write the
+configuration and calibration back afterwards, as Consensys's dock route does
+(it reads them before the flash and writes them back over the dock once the
+unit restarts). A firmware running from slot B shares bank 2 with
+infomem, so a settings save stalls its code for the length of the write, as it
+already turns interrupts off for it.
+
 ### 1.4 Bluetooth transfer
 
 `GET_INFOMEM_COMMAND` and `SET_INFOMEM_COMMAND` are **paged, with a hard cap of

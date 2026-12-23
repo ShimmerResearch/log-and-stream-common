@@ -416,11 +416,12 @@ static void LogAndStream_assignSdToUsb(void)
   /* Route SD to MCU so USBX MSC can access it */
   Board_sd2Mcu();
 
-  /* Bring up USB device only if SD card initialised successfully and not
-   * currently streaming over BT. If BT streaming is active, USB init is
-   * deferred; it will be restored by ShimSens_stopSensing(1) when streaming
-   * ends. */
-  if (shimmerStatus.sdPeripheralInit && LogAndStream_allowDockComms())
+  /* Bring up the USB device unless streaming over BT. If BT streaming is
+   * active, USB init is deferred; it will be restored by
+   * ShimSens_stopSensing(1) when streaming ends. USB starts with or without
+   * an SD card (DEV-699): with no card the drive reports no medium, and the
+   * CDC port, which carries the commands and firmware updates, still works. */
+  if (LogAndStream_allowDockComms())
   {
     USB_init();
   }
@@ -520,10 +521,73 @@ void LogAndStream_releaseSdToMcu(void)
   USB_deinit();
 #endif
   DockUart_deinit();
+#if defined(SHIMMER3R)
+  /* No external owner any more. Board_sd2Mcu() also records this, but it only
+   * runs when a card is in the slot: without one the old owner stayed, and
+   * the next dock or USB-C of the same kind was taken as "owner still
+   * connected" in LogAndStream_setupDock(), so its link never came up
+   * (DEV-1650). */
+  shimmerStatus.sdOwner = SD_OWNER_MCU;
+#endif
 }
+
+#if defined(SHIMMER3R)
+/**
+ * @brief Bring back the SD card owner's link, and only that one, when sensing
+ *        stops (DEV-1650).
+ *
+ * LogAndStream_setupDock() keeps one link at a time - USB-C or the dock UART,
+ * whichever owns the SD card - and ShimSens_startSensing() turns both off.
+ * Turning back on every link still connected left both running after a
+ * stream stopped while docked and on USB-C: two hosts feeding one command
+ * parser, and every reply going to USB. An owner that is no longer connected
+ * (or none yet, with something connected) is settled by the dock set-up task.
+ */
+void LogAndStream_restoreOwnerComms(void)
+{
+  uint8_t ownerConnected = 0;
+
+  if (!LogAndStream_allowDockComms())
+  {
+    return;
+  }
+
+  switch (shimmerStatus.sdOwner)
+  {
+    case SD_OWNER_USB:
+      ownerConnected = shimmerStatus.usbPluggedIn;
+      /* with or without an SD card, as LogAndStream_assignSdToUsb() starts
+       * it: the CDC port carries the commands and firmware updates (DEV-699) */
+      if (ownerConnected)
+      {
+        USB_init();
+      }
+      break;
+    case SD_OWNER_DOCK:
+      ownerConnected = shimmerStatus.docked;
+      if (ownerConnected)
+      {
+        DockUart_init();
+      }
+      break;
+    case SD_OWNER_MCU:
+    default:
+      break;
+  }
+
+  if (!ownerConnected && LogAndStream_isDockedOrUsbIn())
+  {
+    ShimTask_set(TASK_SETUP_DOCK);
+  }
+}
+#endif
 
 void LogAndStream_setupDock(void)
 {
+#if defined(SHIMMER3R)
+  uint8_t wasSensing = shimmerStatus.sensing;
+#endif
+
   //Only one of these conditions needs to be true to stop logging
   shimmerStatus.sdlogCmd = SD_LOG_CMD_STATE_STOP;
   shimmerStatus.sdlogReady = 0;
@@ -578,7 +642,14 @@ void LogAndStream_setupDock(void)
       LogAndStream_releaseSdToMcu();
     }
   }
-  /* else: current owner still connected — no SD switchover needed. */
+  /* else: current owner still connected — no SD switchover needed. But if
+   * the stop above ended a stream (one already due to stop), it brought no
+   * link back, and the later stop task finds nothing to stop: bring back the
+   * owner's link here, or USB-C stays down until a replug (DEV-699). */
+  else if (wasSensing && !shimmerStatus.sensing)
+  {
+    LogAndStream_restoreOwnerComms();
+  }
 
 #else
   /* Non-SHIMMER3R: dock-only, no SD owner arbitration needed */

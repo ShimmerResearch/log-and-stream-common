@@ -88,6 +88,9 @@ void ShimConfig_readRam(void)
    * copy first made this one of the deepest stack frames in the firmware. */
   uint8_t sensors1;
   uint16_t samplingRateTicks;
+#if defined(SHIMMER3R)
+  (void) InfoMem_readFailed(); /* clear: only the reads below count */
+#endif
   InfoMem_read(NV_SENSORS1, &sensors1, sizeof(sensors1));
   InfoMem_read(NV_SAMPLING_RATE, (uint8_t *) &samplingRateTicks, sizeof(samplingRateTicks));
   if ((sensors1 == 0xFF) || samplingRateTicks == 0)
@@ -99,6 +102,14 @@ void ShimConfig_readRam(void)
   else
   {
     InfoMem_read(0, storedConfig.rawBytes, STOREDCONFIG_SIZE);
+#if defined(SHIMMER3R)
+    /* DEV-699: part of the page was torn by a power cut (it read as 0xFF):
+     * the defaults, as for a blank page, not a half-blank configuration */
+    if (InfoMem_readFailed())
+    {
+      ShimConfig_setDefaultConfig();
+    }
+#endif
   }
 #endif //USE_DEFAULT_SENSOR
 

@@ -132,6 +132,12 @@ means differs by generation:
 | Cleared by | any MCU reset — the offset lives in RAM | a backup-domain reset only — the RTC and its backup registers survive an MCU reset |
 | Calendar after the clear | counter + zero offset, so near the Unix epoch | `MX_RTC_Init` restarts it at **2000-01-01 00:00:00** |
 
+Shimmer3R's other backup registers: DR0 holds `0x32F2` once `MX_RTC_Init` has
+set the RTC up, and DR24-DR31 are the firmware update's hand-off block, written
+by the boot stage and the firmware
+([SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) section 6). A
+backup-domain reset clears all of them.
+
 Shimmer3R `v1.01.020` and earlier answered from a date threshold instead, and
 got it wrong — see §6.
 
