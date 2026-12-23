@@ -289,7 +289,7 @@ class Replay:
 
 
 def _apply_ab(rp: Replay, r: Record) -> None:
-    """One record, as ShimFwu_apply takes it in layout 1 (common b9016c5)."""
+    """One record, as ShimFwu_apply takes it in layout 1 (common 15e4f59)."""
     lo = rp.locs.get(r.loc)
 
     def confirm(loc, crc, length):
@@ -363,7 +363,7 @@ def _apply_ab(rp: Replay, r: Record) -> None:
 
 
 def _apply_copy(rp: Replay, r: Record) -> None:
-    """One record, as ShimFwu_apply takes it in layout 2 (common 4154781)."""
+    """One record, as ShimFwu_apply takes it in layout 2 (common fca9b3b)."""
     lo = rp.locs.get(r.loc) if r.loc in (2, 3) else None
 
     def end_trial():
@@ -600,7 +600,7 @@ def _step_copy(rp: Replay, crcs: dict[int, int], _healthy: int | None) -> Decisi
         return Decision("adopt", 1, app, "named but no longer confirmed: taken back")
     if kept is None:                                  # an area that still names a copy
         kept = next((n for n in (2, 3) if rp.locs[n].crc != app and (
-            (rp.locs[n].state == "copy" and rp.confirmed_crc is None)
+            rp.locs[n].state == "copy"
             or (rp.locs[n].state == "backup" and rp.locs[n].crc == rp.confirmed_crc))), None)
     if kept is not None:
         if crcs.get(kept) == rp.locs[kept].crc:

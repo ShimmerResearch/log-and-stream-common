@@ -263,7 +263,7 @@ class ReplayCopyInstall(unittest.TestCase):
         self.assertIsNone(rp.confirmed_crc, "another image's CONFIRM during a trial")
 
     def test_one_lost_record(self):
-        # SHIMMER3R_FIRMWARE_UPDATE.md 4.3 at common 4154781: any one record unreadable
+        # SHIMMER3R_FIRMWARE_UPDATE.md 4.3 at common fca9b3b: any one record unreadable
         done = lambda *e: fb.replay(CI, recs(CI, *e))
         rp = done(E(fb.ADOPT, 1, 0, OLD), E(fb.CONFIRM, 1, 0, NEW))
         self.assertEqual((rp.confirmed_crc, rp.last_result), (NEW, fwu.LAST_OK), "CONFIRM without its TRIAL")
