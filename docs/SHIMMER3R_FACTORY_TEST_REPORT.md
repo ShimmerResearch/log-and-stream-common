@@ -126,6 +126,37 @@ data-ready/interrupt line not toggling.
 > first is a bus or power problem; the second means the part answered and its
 > data was wrong. Do not treat them as the same reject category.
 
+### 3.1 `S3R_TEST_0018` — why the ADXL371 self-test failed
+
+The test starts the ADXL371's own self-test, which pushes the sensing element
+with an electrostatic force for about 0.26 s, and compares the z-axis over the
+first and last 50 ms. It passes if the two averages differ by more than 5 LSB
+(ADXL371 datasheet Rev. A, "Self Test Procedure", p. 26-27). When the self-test
+doesn't run properly, a second line gives the reason:
+
+```
+ - S3R_TEST_0018 - FAIL: ADXL371 - Signal issue
+ - ADXL371 self-test: did not start
+```
+
+| `S3R_TEST_0018` line ends | Reason line | Meaning |
+|---|---|---|
+| `Signal issue` | *(none)* | The self-test ran, but the z-axis moved 5 LSB or less |
+| `Signal issue` | `did not start` | `ST_DONE` never cleared within 1 s of starting the self-test |
+| `Signal issue` | `started but did not finish` | `ST_DONE` cleared, but was not set again within 1 s |
+| `Signal issue` | `finished too early` | Fewer than 32 samples arrived before `ST_DONE` was set, too few for two separate averages. About 81 is normal |
+| `DRDY/INT issue` | `no new sample (DATA_RDY stayed low)` | 50 ms passed without a new sample. The test polls the chip's status register, so this isn't about the interrupt pin |
+| `Chip not detected` | *(none)* | No answer, or not an ADXL371's. No self-test was tried |
+
+> **On firmware up to v1.01.032 the report can stop after `S3R_TEST_0017`
+> instead (DEV-1869).** The firmware could take an `ST_DONE` left over from an
+> earlier self-test as the end of the new one, and crash on the next step. The
+> unit then drops off USB until its power is cut. It isn't a sign of a faulty
+> ADXL371: run the report again, on later firmware if there is any.
+
+> Read from the DEV-1869 change to `shimmer3r-firmware`,
+> `Shimmer_Driver/ADXL371/hal_adxl371.c` (`adxl371_self_test()`).
+
 ## 4. Test ID registry
 
 `shimmerStatus.testResult` is a 32-bit mask. **Bit position is
