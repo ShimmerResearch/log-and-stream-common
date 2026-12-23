@@ -23,6 +23,21 @@ PLATFORM_WEAK void platform_reset(void)
   //default no-op
 }
 
+/* A reset the firmware chose, as opposed to one that recovers from a fault.
+ * By default the same as platform_reset(); Shimmer3R marks it for its boot
+ * stage, which then does not count the next start as a failed one (DEV-699). */
+PLATFORM_WEAK void platform_resetPlanned(void)
+{
+  platform_reset();
+}
+
+PLATFORM_WEAK void platform_resetPlannedWhenAllowed(bool dropIfSensing)
+{
+  /* nothing to wait for here: the caller has checked sensing already */
+  (void) dropIfSensing;
+  platform_resetPlanned();
+}
+
 PLATFORM_WEAK void platform_delayMs(const uint32_t delay_time_ms)
 {
   //This function can be overridden by the main application to provide a custom
@@ -93,4 +108,14 @@ PLATFORM_WEAK void platform_ledTickShift(int16_t rtcTicks)
 {
   //default no-op
   (void) rtcTicks;
+}
+
+PLATFORM_WEAK void platform_watchdogLongOperationBegin(void)
+{
+  //default no-op: no hardware watchdog
+}
+
+PLATFORM_WEAK void platform_watchdogLongOperationEnd(void)
+{
+  //default no-op: no hardware watchdog
 }

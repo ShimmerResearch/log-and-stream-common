@@ -50,6 +50,7 @@
 #include "log_and_stream_externs.h"
 #include "log_and_stream_includes.h"
 #include "shimmer_channel_rules.h"
+#include "shimmer_config_load.h"
 #include "shimmer_definitions.h"
 #include "shimmer_exg_regs.h"
 
@@ -83,22 +84,12 @@ void ShimConfig_readRam(void)
 #if USE_DEFAULT_SENSOR
   ShimConfig_setDefaultConfig();
 #else
-  /* Check the two bytes that say whether InfoMem holds a configuration before
-   * reading it straight into storedConfig. Reading all 512 bytes into a local
-   * copy first made this one of the deepest stack frames in the firmware. */
-  uint8_t sensors1;
-  uint16_t samplingRateTicks;
-  InfoMem_read(NV_SENSORS1, &sensors1, sizeof(sensors1));
-  InfoMem_read(NV_SAMPLING_RATE, (uint8_t *) &samplingRateTicks, sizeof(samplingRateTicks));
-  if ((sensors1 == 0xFF) || samplingRateTicks == 0)
+  /* InfoMem never written, erased, or (on Shimmer3R) with a word that will not
+   * read after a save cut by a power cut: the defaults (DEV-699) */
+  if (!ShimConfigLoad_fromInfoMem(storedConfig.rawBytes, STOREDCONFIG_SIZE,
+          NV_SENSORS1, NV_SAMPLING_RATE))
   {
-    //if config was never written to Infomem, write default
-    //assuming some other app didn't make use of InfoMem, or else InfoMem was erased
     ShimConfig_setDefaultConfig();
-  }
-  else
-  {
-    InfoMem_read(0, storedConfig.rawBytes, STOREDCONFIG_SIZE);
   }
 #endif //USE_DEFAULT_SENSOR
 

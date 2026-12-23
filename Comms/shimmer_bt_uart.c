@@ -2950,13 +2950,17 @@ void ShimBt_handleBtRfCommStateChange(uint8_t isConnected)
    *
    * Deliberately skipped while sensing so an armed reboot can never truncate
    * an active SD recording; the flag is cleared either way so that a request
-   * is strictly one-shot and can never linger into a later disconnect. */
+   * is strictly one-shot and can never linger into a later disconnect. On
+   * Shimmer3R the reboot waits while a firmware update session is open, a
+   * trial is not yet healthy, or a host is using the card, and runs once that
+   * is over, unless sensing has started by then (DEV-699). A planned reset:
+   * the boot stage does not count the start that follows as a failed one. */
   if (!isConnected && rebootOnDisconnect)
   {
     rebootOnDisconnect = 0;
     if (!shimmerStatus.sensing)
     {
-      platform_reset();
+      platform_resetPlannedWhenAllowed(true);
     }
   }
 }

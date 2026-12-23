@@ -66,7 +66,8 @@ STANDALONE_SUITES := test_swcrc test_packet_ring test_util test_sd_pressure_id \
                      test_leds_phase test_sd_card_id test_autostop test_cat24c16 \
                      test_event_record test_button_gesture test_button_log_mode \
                      test_audio_mode test_audio_file test_audio_level \
-                     test_bt_stale_str test_exg_regs
+                     test_bt_stale_str test_exg_regs test_fwu test_fwu_session \
+                     test_config_load test_config_load_s3 test_fwu_model
 
 # Suites built once per SD write-buffer count. That count is a compile-time
 # constant because the buffers are a fixed array, so covering more than one
@@ -99,6 +100,22 @@ PLATFORMS := SHIMMER3 SHIMMER3R
 SRC_test_swcrc       := test_swcrc.c $(REPO)/CRC/shimmer_swCrc.c
 SRC_test_packet_ring := test_packet_ring.c $(REPO)/Sensing/shimmer_packet_ring.c
 SRC_test_util        := test_util.c $(REPO)/Util/shimmer_util.c
+SRC_test_fwu         := test_fwu.c $(REPO)/FwUpdate/shimmer_fwu_image.c \
+                        $(REPO)/FwUpdate/shimmer_fwu_records.c \
+                        $(REPO)/FwUpdate/shimmer_fwu_boot.c
+SRC_test_fwu_session := test_fwu_session.c $(REPO)/FwUpdate/shimmer_fwu_image.c \
+                        $(REPO)/FwUpdate/shimmer_fwu_records.c \
+                        $(REPO)/FwUpdate/shimmer_fwu_boot.c \
+                        $(REPO)/FwUpdate/shimmer_fwu_session.c
+# The update fault simulator: CI runs its quick set (about 1-2 minutes);
+# "out/test_fwu_model full" runs every state (see the file's header)
+SRC_test_fwu_model   := test_fwu_model.c $(REPO)/FwUpdate/shimmer_fwu_image.c \
+                        $(REPO)/FwUpdate/shimmer_fwu_records.c \
+                        $(REPO)/FwUpdate/shimmer_fwu_boot.c \
+                        $(REPO)/FwUpdate/shimmer_fwu_session.c
+SRC_test_config_load := test_config_load.c $(REPO)/Configuration/shimmer_config_load.c
+# The same suite with Shimmer3's InfoMem_read() convention (1 = a good read)
+SRC_test_config_load_s3 := test_config_load.c $(REPO)/Configuration/shimmer_config_load.c
 SRC_test_sd_pressure_id := test_sd_pressure_id.c \
                         $(REPO)/SDCard/shimmer_sd_pressure_id.c
 SRC_test_sd_card_id  := test_sd_card_id.c $(REPO)/SDCard/shimmer_sd_card_id.c
@@ -201,6 +218,11 @@ INC_test_exg_regs   := -I . -I $(REPO)
 INC_test_audio_file := -I . -I $(REPO)
 INC_test_audio_level := -I . -I $(REPO)
 INC_test_cat24c16    := -I . -I $(REPO)
+INC_test_fwu         := -I . -I $(REPO)
+INC_test_fwu_session := -I . -I $(REPO)
+INC_test_config_load := -I . -I $(REPO)
+INC_test_fwu_model   := -I . -I $(REPO)
+INC_test_config_load_s3 := -I . -I $(REPO) -DSHIMMER3
 
 ALL_SUITES := $(STANDALONE_SUITES) $(SINGLE_PLATFORM_SUITES) \
               $(DUAL_PLATFORM_SUITES) $(SD_WRBUF_SUITES)

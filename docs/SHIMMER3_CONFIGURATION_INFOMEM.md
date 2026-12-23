@@ -141,6 +141,37 @@ block are three distinct regions of one 32 KB reservation, addressed through the
 `INFOMEM_MASK_RAM` / `INFOMEM_MASK_CALIB` masks. Only the first 512 bytes are
 the subject of this document.
 
+The rest of bank 2, below infomem, belongs to the firmware update (DEV-699,
+[SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) §2):
+
+| Address | Size | Content |
+|---|---|---|
+| `0x08200000` | 1000 KB | Holding area 1: a firmware image being received, or a backup copy |
+| `0x082FA000` | 1000 KB | Holding area 2: the same |
+| `0x083F4000` | 8 KB | Update status page 1 (the update records) |
+| `0x083F6000` | 8 KB | Update status page 2 |
+| `0x083F8000` | 32 KB | Infomem, to the end of bank 2 (`0x08400000`) |
+
+Nothing in the update touches infomem: the firmware's update writes are limited
+to the holding areas and the status pages, the boot stage never writes it, and
+neither release file covers it. A firmware update keeps the configuration and
+the calibration. A mass erase does not: it wipes infomem with the rest of the
+flash. A tool that uses one must read the configuration and calibration out
+first and write them back after. Consensys's dock route mass-erases and does
+not do this in full: it never puts the calibration back, and puts the
+configuration back only with its "Reload" option ticked, and not in every case
+([SHIMMER3R_FIRMWARE_UPDATE.md](SHIMMER3R_FIRMWARE_UPDATE.md) section 7.4).
+
+A settings save cut by a power cut can leave a word that fails the flash's
+error check. The firmware reads infomem with the update's flagged reads, so
+such a word reads as blank and is reported, and the configuration falls back
+to its defaults (`Configuration/shimmer_config_load.c`, DEV-699), as for a
+blank page; the calibration read reports it too. A save cut between two blocks
+leaves the later ones erased, which read as 0xFF with no error, so a save
+programs block 0 (the sampling rate and the sensors byte, which the load
+checks) last, after the rest of the configuration and the calibration: a save
+that did not finish then reads as a blank page.
+
 ### 1.4 Bluetooth transfer
 
 `GET_INFOMEM_COMMAND` and `SET_INFOMEM_COMMAND` are **paged, with a hard cap of

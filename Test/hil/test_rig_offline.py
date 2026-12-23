@@ -1393,28 +1393,51 @@ class BuildInfoBinding(unittest.TestCase):
     TAG = "LogAndStream_Shimmer3R_v1.01.022"
     SHA = "0123456789abcdef0123456789abcdef01234567"
 
-    def fetch_with(self, info_commit, has_build_info=True, download_fails=False):
+    def fetch_with(self, info_commit, has_build_info=True, download_fails=False,
+                   hex_files=("LogAndStream_Shimmer3R.hex",), image=None):
         import json
         import subprocess
         import tempfile
 
         def gh(*args, **kw):
             if args[:2] == ("release", "view"):
-                return "LogAndStream_Shimmer3R.hex" + ("\nbuild-info.json" if has_build_info else "")
+                return "\n".join(hex_files) + ("\nbuild-info.json" if has_build_info else "")
             out = Path(args[args.index("-D") + 1])
             if "*.hex" in args:
-                (out / "LogAndStream_Shimmer3R.hex").write_text(":00000001FF\n", encoding="utf-8")
+                for name in hex_files:
+                    (out / name).write_text(":00000001FF\n", encoding="utf-8")
             elif download_fails:
                 raise subprocess.CalledProcessError(1, "gh", stderr="HTTP 502")
             else:
-                (out / "build-info.json").write_text(json.dumps(
-                    {"platform": "shimmer3r", "firmware_version": "1.01.022", "commit": info_commit}), encoding="utf-8")
+                info = {"platform": "shimmer3r", "firmware_version": "1.01.022", "commit": info_commit}
+                if image is not None:
+                    info["image"] = image
+                (out / "build-info.json").write_text(json.dumps(info), encoding="utf-8")
             return ""
 
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.object(run_rc, "gh", gh), \
                 mock.patch.object(run_rc, "tag_commit", lambda repo, tag: self.SHA):
             return run_rc.fetch(self.TAG, Path(d))
+
+    # DEV-699: a release with the boot stage carries the combined image and the
+    # update image; build-info.json's "image" says which one a unit is flashed
+    # with
+    TWO = ("LogAndStream_Shimmer3R_v1.01.022.hex", "LogAndStream_Shimmer3R_v1.01.022_update.hex")
+
+    def test_two_hex_files_take_the_one_build_info_names(self):
+        _, image = self.fetch_with(self.SHA, hex_files=self.TWO, image=self.TWO[0])
+        self.assertEqual(image.name, self.TWO[0])
+
+    def test_build_info_naming_a_file_not_on_the_release_is_refused(self):
+        with self.assertRaisesRegex(SystemExit, "not a"):
+            self.fetch_with(self.SHA, hex_files=self.TWO, image="other.hex")
+
+    def test_two_hex_files_and_no_image_named_are_refused(self):
+        with self.assertRaisesRegex(SystemExit, "names no image"):
+            self.fetch_with(self.SHA, hex_files=self.TWO)
+        with self.assertRaisesRegex(SystemExit, "cannot tell"):
+            self.fetch_with(None, has_build_info=False, hex_files=self.TWO)
 
     def test_build_info_for_the_tags_commit_is_accepted_in_lowercase(self):
         # The report needs a lowercase SHA, whatever case build-info.json had.

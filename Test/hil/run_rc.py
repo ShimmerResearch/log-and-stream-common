@@ -78,8 +78,6 @@ def fetch(tag: str, out: Path) -> tuple[dict, Path]:
     platform, repo, pattern, version = parse_tag(tag)
     gh("release", "download", tag, "-R", repo, "-p", pattern, "-D", str(out), "--clobber")
     images = sorted(out.glob(pattern))
-    if len(images) != 1:
-        raise SystemExit(f"{tag}: expected one {pattern} image on the release, found {len(images)}")
     info_path = out / "build-info.json"
     # The report is bound to the commit in build-info.json, and the gate binds
     # the release to the commit its tag points at, so the two must agree.
@@ -92,6 +90,9 @@ def fetch(tag: str, out: Path) -> tuple[dict, Path]:
         gh("release", "download", tag, "-R", repo, "-p", "build-info.json", "-D", str(out), "--clobber")
         info = json.loads(info_path.read_text(encoding="utf-8"))
     else:
+        if len(images) != 1:
+            raise SystemExit(f"{tag}: no build-info.json, and {len(images)} {pattern} images "
+                             f"on the release: cannot tell which to flash")
         info = {"schema": "shimmer-build-info/1", "platform": platform, "tag": tag,
                 "firmware_version": version, "commit": commit,
                 "image": images[0].name, "synthesised": True}
@@ -104,6 +105,19 @@ def fetch(tag: str, out: Path) -> tuple[dict, Path]:
     # tag's, which the API gives in lowercase, whatever case build-info.json had.
     info["commit"] = commit
     info_path.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    # The image the release names: a Shimmer3R release with the boot stage
+    # (DEV-699) carries two hex files, the combined image (what a unit is
+    # flashed with) and the update image, and build-info.json says which is
+    # which.
+    named = info.get("image")
+    if named:
+        image = out / named
+        if image not in images:
+            raise SystemExit(f"build-info.json names {named}, which is not a {pattern} file on the release")
+        return info, image
+    if len(images) != 1:
+        raise SystemExit(f"{tag}: build-info.json names no image, and the release has "
+                         f"{len(images)} {pattern} files")
     return info, images[0]
 
 

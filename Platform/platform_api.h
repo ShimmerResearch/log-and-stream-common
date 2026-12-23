@@ -40,6 +40,14 @@ extern "C"
    * wins only by link order, or the link fails on toolchains that reject two
    * weak definitions. The same applies to every __weak hook in this library. */
   void platform_reset(void);
+  /* a reset the firmware chose (a reboot on disconnect, a Bluetooth module
+   * restart), as opposed to one that recovers from a fault */
+  void platform_resetPlanned(void);
+  /* A planned reset that may have to wait: on Shimmer3R, while a firmware
+   * update session is open, a trial is not yet healthy, or a host is using the
+   * card (DEV-699). It then runs once it may, or, with dropIfSensing, is
+   * dropped if sensing has started meanwhile. The default runs it at once. */
+  void platform_resetPlannedWhenAllowed(bool dropIfSensing);
   void platform_delayMs(const uint32_t delay_time_ms);
   uint32_t platform_getTick(void);
   void platform_processHwRevision(void);
@@ -68,6 +76,13 @@ extern "C"
    * the clock but leaves the tick itself up to 100 ms off. */
   uint16_t platform_ledTickElapsedRtcTicks(void);
   void platform_ledTickShift(int16_t rtcTicks);
+  /* Bracket a task step that may block for longer than the platform's
+   * hardware watchdog timeout, such as the factory test. Shimmer3R feeds its
+   * watchdog from passes of the main loop, and between these calls from a
+   * timer interrupt instead. They nest. The defaults do nothing, so a
+   * platform without a watchdog needs no change. */
+  void platform_watchdogLongOperationBegin(void);
+  void platform_watchdogLongOperationEnd(void);
 
 #ifdef __cplusplus
 }
