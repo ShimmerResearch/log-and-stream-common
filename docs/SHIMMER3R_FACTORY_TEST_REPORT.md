@@ -131,8 +131,9 @@ data-ready/interrupt line not toggling.
 The test starts the ADXL371's own self-test, which pushes the sensing element
 with an electrostatic force for about 0.26 s, and compares the z-axis over the
 first and last 50 ms. It passes if the two averages differ by more than 5 LSB
-(ADXL371 datasheet Rev. A, "Self Test Procedure", p. 26-27). When the self-test
-doesn't run properly, a second line gives the reason:
+(ADXL371 datasheet Rev. A, "Self Test Procedure", p. 26-27). Two good sensors
+moved it by 28 to 34 LSB. When the self-test doesn't run properly, a second line
+gives the reason:
 
 ```
  - S3R_TEST_0018 - FAIL: ADXL371 - Signal issue
@@ -154,7 +155,13 @@ doesn't run properly, a second line gives the reason:
 > unit then drops off USB until its power is cut. It isn't a sign of a faulty
 > ADXL371: run the report again, on later firmware if there is any.
 
-> Read from the DEV-1869 change to `shimmer3r-firmware`,
+> **On firmware up to v1.01.032 a PASS doesn't prove that the sensor moved
+> (DEV-1870).** That firmware read the signed z-axis as unsigned, so a small
+> negative reading counted as about 4095. A sensor that didn't move could pass,
+> mostly when its z-axis read close to 0 g or below. To check such a unit, run
+> the report again on later firmware.
+
+> Read from the DEV-1869 and DEV-1870 changes to `shimmer3r-firmware`,
 > `Shimmer_Driver/ADXL371/hal_adxl371.c` (`adxl371_self_test()`).
 
 ## 4. Test ID registry
