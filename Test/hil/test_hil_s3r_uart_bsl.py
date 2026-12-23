@@ -300,6 +300,36 @@ class Program(TmpImage, unittest.TestCase):
         self.assertEqual(r["pid"], "0x481")
         self.assertEqual(r["bsl_version"], "3.1")
 
+    def test_infomem_survives_the_mass_erase(self):
+        # infomem is internal flash (0x083F8000): configuration and calibration (review N9)
+        base = bsl.INFOMEM_START
+        info = {base + i: (i * 3) & 0xFF for i in range(0, 64)}
+        info.update({base + 0x1000 + i: 0x42 for i in range(16)})
+        with fake_port(flash={**info, 0x08100000: 0x00}) as made:
+            r = bsl.program("COM4", self.image(self.SEGS), log=lambda s: None)
+        f = made[0]
+        self.assertEqual(f.erases, 1)
+        self.assertTrue(r["infomem_kept"])
+        for a, v in info.items():
+            self.assertEqual(f.flash.get(a, 0xFF), v, f"infomem byte at {a:#010x}")
+        self.assertNotIn(0x08100000, f.flash, "the rest of flash is still erased")
+        written = {a for a, n in f.writes if a >= base}
+        self.assertEqual(written, {base, base + 0x1000}, "only infomem blocks that hold data are written")
+
+    def test_blank_infomem_is_not_written_back(self):
+        with fake_port() as made:
+            r = bsl.program("COM4", self.image(self.SEGS), log=lambda s: None)
+        self.assertFalse(r["infomem_kept"])
+        self.assertFalse([a for a, n in made[0].writes if a >= bsl.INFOMEM_START])
+
+    def test_an_image_that_writes_infomem_is_not_overridden(self):
+        base = bsl.INFOMEM_START
+        with fake_port(flash={base: 0x11}) as made:
+            r = bsl.program("COM4", self.image([(base & 0xFFFF, b"\x22" * 16)], upper=base >> 16),
+                            log=lambda s: None)
+        self.assertFalse(r["infomem_kept"])
+        self.assertEqual(made[0].flash[base], 0x22)
+
     def test_port_opened_8e1_with_boot0_low_and_reset_released(self):
         with fake_port() as made:
             bsl.program("COM4", self.image(self.SEGS), log=lambda s: None)
