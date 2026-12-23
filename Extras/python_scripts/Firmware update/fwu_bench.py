@@ -728,12 +728,14 @@ class Snapshot:
         return "\n".join(lines)
 
 
-def image_from_bytes(addr: int, head: bytes, read_rest) -> FlashImage:
-    """`head` is the first 0x420 bytes at addr; read_rest(length) returns the whole image."""
+def image_from_bytes(addr: int, head: bytes, read_rest, link_addr: int | None = None) -> FlashImage:
+    """`head` is the first 0x420 bytes at addr; read_rest(length) returns the whole image.
+    `link_addr` is where the image must be linked to run: addr itself when not given. Layout 2's
+    holding areas keep images linked for the app slot."""
     magic, _hv, _prod, ma, mi, pa, length, crc, link, _r = struct.unpack_from(fwu.HEADER_FMT, head, fwu.HEADER_OFFSET)
     if magic != fwu.HEADER_MAGIC:
         return FlashImage(addr, False, why="no header" if head[:8] == b"\xff" * 8 else f"magic {magic:#010x}")
-    if link != addr or length % fwu.WRITE_UNIT or length < fwu.HEADER_OFFSET + fwu.HEADER_SIZE or length > 2016 * 1024:
+    if link != (addr if link_addr is None else link_addr) or length % fwu.WRITE_UNIT or length < fwu.HEADER_OFFSET + fwu.HEADER_SIZE or length > 2016 * 1024:
         return FlashImage(addr, False, (ma, mi, pa), length, crc, why=f"header: link {link:#010x}, length {length}")
     data = read_rest(length)
     ok = fwu.image_crc(data) == crc
@@ -1079,6 +1081,7 @@ class Bench:
 
     def say(self, text: str) -> None:
         if not self.quiet:
+            text = text.encode("ascii", "replace").decode()      # the CLI's progress bar breaks a cp1252 log
             print(f"[{_dt.datetime.now():%H:%M:%S}] {text}", flush=True)
         if self.ev:
             self.ev.log("note", text=text)
@@ -1688,7 +1691,8 @@ class Bench:
     def read_image(self, loc: int) -> FlashImage:
         addr = LOCATIONS[self.cfg.layout][loc]
         head = self.read(addr, fwu.HEADER_OFFSET + fwu.HEADER_SIZE)
-        return image_from_bytes(addr, head, lambda n: self.read(addr, n))
+        link = fwu.APP_ADDR if self.cfg.layout == fwu.LAYOUT_COPY_INSTALL else addr
+        return image_from_bytes(addr, head, lambda n: self.read(addr, n), link)
 
     def snapshot(self, tag: str, full: bool = True) -> Snapshot:
         """The flash as the cases judge it. `full` adds the boot stage and infomem."""

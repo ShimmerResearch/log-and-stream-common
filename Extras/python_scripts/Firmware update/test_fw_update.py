@@ -692,9 +692,13 @@ class G1BootStage(BenchCase):
         t_end = time.monotonic()
         self.assertTrue(b.wait_usb(False, b.timeouts["port_gone"]), "no reset after End")
         b.hard_reset()                       # the CLI takes about 1 s to connect: mid-copy
-        app = b.read_image(1)
-        b.say(f"app slot just after the reset: {app.text()}")
-        b.ev.log("cut", step="ST-Link reset during the copy", app_valid=app.valid, app_crc=app.crc)
+        try:
+            app = b.read_image(1)
+            b.say(f"app slot just after the reset: {app.text()}")
+            b.ev.log("cut", step="ST-Link reset during the copy", app_valid=app.valid, app_crc=app.crc)
+        except fwu.FwuError as e:            # the boot stage is erasing or writing it: a note, not a verdict
+            b.say(f"app slot not readable just after the reset: {str(e).splitlines()[-1][-60:]}")
+            b.ev.log("cut", step="ST-Link reset during the copy", app_valid=None, error=str(e))
         out = b.wait_settled(img.version, t_end)
         self.assert_settled(out, img.version, fwu.LAST_OK)
         self.assert_invariants(out.status, changed=self.target_locs())

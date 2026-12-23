@@ -65,6 +65,23 @@ def img(loc, crc, layout=AB, version=(1, 1, 30), valid=True):
                          crc if valid else None, f"sha{crc:x}" if valid else "")
 
 
+class ReadImage(unittest.TestCase):
+    """Bench.read_image() on an image linked for the app slot, in each location of each layout."""
+
+    def test_link_address(self):
+        data = bytearray(b"\x5a" * 0x1000)
+        head = [fwu.HEADER_MAGIC, 1, fwu.PRODUCT_SHIMMER3R, 1, 1, 32, len(data), 0, fwu.APP_ADDR, b""]
+        struct.pack_into(fwu.HEADER_FMT, data, fwu.HEADER_OFFSET, *head)
+        head[7] = fwu.image_crc(bytes(data))
+        struct.pack_into(fwu.HEADER_FMT, data, fwu.HEADER_OFFSET, *head)
+        for layout, valid in ((fwu.LAYOUT_COPY_INSTALL, {1: True, 2: True, 3: True}), (AB, {1: True, 2: False})):
+            for loc, want in valid.items():
+                b = types.SimpleNamespace(cfg=types.SimpleNamespace(layout=layout),
+                                          read=lambda addr, n: bytes(data[:n]))
+                got = fb.Bench.read_image(b, loc)
+                self.assertEqual(got.valid, want, f"layout {layout}, {fb.LOCATION_NAMES[layout][loc]}: {got.text()}")
+
+
 class ElfSymbol(unittest.TestCase):
 
     def elf(self, *symbols):
