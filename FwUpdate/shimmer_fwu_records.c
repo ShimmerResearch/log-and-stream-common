@@ -16,7 +16,10 @@
 _Static_assert(sizeof(fwu_record_t) == FWU_FLASH_WRITE_SIZE, "a record is one flash write");
 _Static_assert(sizeof(fwu_page_header_t) == FWU_FLASH_WRITE_SIZE, "a header is one flash write");
 _Static_assert(FWU_SLOTS_PER_PAGE *FWU_FLASH_WRITE_SIZE == FWU_FLASH_PAGE_SIZE,
-    "slots fill the page");
+    "places fill the page");
+_Static_assert(FWU_SLOTS_PER_RECORD == 2U && FWU_FIRST_RECORD_SLOT == 2U
+        && (FWU_SLOTS_PER_PAGE % FWU_SLOTS_PER_RECORD) == 0U,
+    "the header pair, then whole record pairs");
 
 #define RECORD_CRC_BYTES 12U
 
@@ -24,8 +27,15 @@ typedef enum
 {
   PAGE_BLANK,   /* header slot erased */
   PAGE_VALID,   /* header checks out */
-  PAGE_INVALID, /* header slot written but not valid: an unfinished compaction */
+  PAGE_INVALID, /* header written but not valid: an unfinished compaction */
 } page_kind_t;
+
+typedef enum
+{
+  PAIR_BLANK, /* both copies erased: the end of the records */
+  PAIR_BAD,   /* written, and neither copy checks out: skipped */
+  PAIR_GOOD,
+} pair_kind_t;
 
 static const uint32_t pageAddr[2] = { FWU_STATUS_PAGE1_ADDR, FWU_STATUS_PAGE2_ADDR };
 
@@ -54,7 +64,55 @@ static fwu_area_state_t *areaFor(fwu_state_t *state, uint8_t location)
   return NULL;
 }
 
-static page_kind_t readHeader(const fwu_flash_ops_t *ops, uint32_t addr, uint32_t *sequence)
+/* Writes the 16 bytes at src to the two places from addr, one copy after the
+ * other, and reads each back: true if at least one copy reads back right. What
+ * reads back is what counts, whatever the write reported (on the target a read
+ * after a write reads the flash itself: the firmware invalidates the
+ * instruction cache, which also serves data reads of flash, and the boot stage
+ * never turns it on). */
+static bool writePair(const fwu_flash_ops_t *ops, uint32_t addr, const void *src)
+{
+  bool good = false;
+
+  for (uint32_t i = 0U; i < FWU_SLOTS_PER_RECORD; i++)
+  {
+    uint32_t copy = addr + i * FWU_FLASH_WRITE_SIZE;
+    uint8_t back[FWU_FLASH_WRITE_SIZE];
+
+    (void) ops->write16(copy, src);
+    if (ops->read(copy, back, sizeof(back)) && memcmp(back, src, sizeof(back)) == 0)
+    {
+      good = true;
+    }
+  }
+  return good;
+}
+
+/* The record in the pair of places at addr: the first copy that checks out */
+static pair_kind_t readPair(const fwu_flash_ops_t *ops, uint32_t addr, fwu_record_t *rec)
+{
+  pair_kind_t kind = PAIR_BLANK;
+
+  for (uint32_t i = 0U; i < FWU_SLOTS_PER_RECORD; i++)
+  {
+    bool ok = ops->read(addr + i * FWU_FLASH_WRITE_SIZE, rec, sizeof(*rec));
+
+    if (ok && isErased((const uint8_t *) rec, sizeof(*rec)))
+    {
+      continue;
+    }
+    if (ok && rec->format == FWU_RECORD_FORMAT
+        && rec->recordCrc32 == ShimFwu_crc32(0U, (const uint8_t *) rec, RECORD_CRC_BYTES))
+    {
+      return PAIR_GOOD;
+    }
+    kind = PAIR_BAD; /* torn: the chip's error check or the CRC failed, or a
+                      * format this code does not know */
+  }
+  return kind;
+}
+
+static page_kind_t readHeaderCopy(const fwu_flash_ops_t *ops, uint32_t addr, uint32_t *sequence)
 {
   fwu_page_header_t hdr;
 
@@ -75,6 +133,24 @@ static page_kind_t readHeader(const fwu_flash_ops_t *ops, uint32_t addr, uint32_
   return PAGE_VALID;
 }
 
+/* The page's header: valid if either copy is, blank only if both are */
+static page_kind_t readHeader(const fwu_flash_ops_t *ops, uint32_t addr, uint32_t *sequence)
+{
+  page_kind_t first = readHeaderCopy(ops, addr, sequence);
+
+  if (first == PAGE_VALID)
+  {
+    return PAGE_VALID;
+  }
+  page_kind_t second = readHeaderCopy(ops, addr + FWU_FLASH_WRITE_SIZE, sequence);
+
+  if (second == PAGE_VALID || first == PAGE_BLANK)
+  {
+    return second;
+  }
+  return first;
+}
+
 static bool writeHeader(const fwu_flash_ops_t *ops, uint32_t addr, uint32_t sequence)
 {
   fwu_page_header_t hdr;
@@ -84,7 +160,7 @@ static bool writeHeader(const fwu_flash_ops_t *ops, uint32_t addr, uint32_t sequ
   hdr.reserved = 0xFFFFU;
   hdr.sequence = sequence;
   hdr.headerCrc32 = ShimFwu_crc32(0U, (const uint8_t *) &hdr, RECORD_CRC_BYTES);
-  return ops->write16(addr, &hdr);
+  return writePair(ops, addr, &hdr);
 }
 
 static void makeRecord(fwu_record_t *rec,
@@ -162,26 +238,6 @@ static void confirmImage(fwu_state_t *state, uint32_t crc, uint32_t length, uint
     state->failedTrialValid = false;
   }
   state->lastResult = FWU_RESULT_SUCCESS;
-}
-
-/* CONFIRM is written twice. The second one, for the image already confirmed and
- * with no area still waiting to become its copy, changes nothing: taking it
- * again would drop the copy. The same image installed again does have one. */
-static bool isRepeatedConfirm(const fwu_state_t *state, const fwu_record_t *rec)
-{
-  if (!state->confirmedValid || state->confirmedCrc != rec->imageCrc32)
-  {
-    return false;
-  }
-  for (uint8_t i = 0U; i < 2U; i++)
-  {
-    if ((state->area[i].status == FWU_AREA_READY || state->area[i].status == FWU_AREA_TRIAL_SOURCE)
-        && state->area[i].crc == rec->imageCrc32)
-    {
-      return false;
-    }
-  }
-  return true;
 }
 
 void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
@@ -268,8 +324,7 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
         confirmImage(state, state->trialCrc, state->trialLength, state->trialSource);
         state->failedTrialValid = false;
       }
-      else if (!state->trialActive && rec->imageLength != 0U
-          && !isRepeatedConfirm(state, rec))
+      else if (!state->trialActive && rec->imageLength != 0U)
       {
         /* the TRIAL before it is not readable (or a compaction never saw
          * it): the record itself names the image, its CRC and length */
@@ -342,13 +397,6 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
     case FWU_REC_BACKUP_START:
       if (area != NULL)
       {
-        if (!state->trialActive && rec->imageLength != 0U
-            && !(state->confirmedValid && state->confirmedCrc == rec->imageCrc32))
-        {
-          uint8_t last = state->lastResult;
-          confirmImage(state, rec->imageCrc32, rec->imageLength, FWU_LOC_NONE);
-          state->lastResult = last;
-        }
         area->status = FWU_AREA_BACKUP_PARTIAL;
         area->crc = rec->imageCrc32;
         area->length = rec->imageLength;
@@ -386,7 +434,7 @@ void ShimFwu_scan(const fwu_flash_ops_t *ops, fwu_store_t *store, fwu_state_t *s
   ShimFwu_stateInit(state);
   store->page = 0U;
   store->sequence = 0U;
-  store->nextSlot = 1U;
+  store->nextSlot = FWU_FIRST_RECORD_SLOT;
 
   for (int i = 0; i < 2; i++)
   {
@@ -394,17 +442,6 @@ void ShimFwu_scan(const fwu_flash_ops_t *ops, fwu_store_t *store, fwu_state_t *s
     if (kind[i] == PAGE_VALID && (current < 0 || seq[i] > seq[current]))
     {
       current = i;
-    }
-  }
-  for (int i = 0; i < 2 && current < 0; i++)
-  {
-    fwu_record_t r;
-    if (kind[i] == PAGE_INVALID
-        && ops->read(pageAddr[i] + FWU_FLASH_WRITE_SIZE, &r, sizeof(r)) && r.format == FWU_RECORD_FORMAT
-        && r.recordCrc32 == ShimFwu_crc32(0U, (const uint8_t *) &r, RECORD_CRC_BYTES))
-    {
-      current = i;
-      seq[i] = 1U;
     }
   }
   if (current < 0)
@@ -416,25 +453,20 @@ void ShimFwu_scan(const fwu_flash_ops_t *ops, fwu_store_t *store, fwu_state_t *s
   store->sequence = seq[current];
 
   uint16_t slot;
-  for (slot = 1U; slot < FWU_SLOTS_PER_PAGE; slot++)
+  for (slot = FWU_FIRST_RECORD_SLOT; slot < FWU_SLOTS_PER_PAGE; slot += FWU_SLOTS_PER_RECORD)
   {
     fwu_record_t rec;
-    uint32_t addr = store->page + (uint32_t) slot * FWU_FLASH_WRITE_SIZE;
+    pair_kind_t pair
+        = readPair(ops, store->page + (uint32_t) slot * FWU_FLASH_WRITE_SIZE, &rec);
 
-    if (!ops->read(addr, &rec, sizeof(rec)))
-    {
-      continue; /* torn: the chip's error check failed */
-    }
-    if (isErased((const uint8_t *) &rec, sizeof(rec)))
+    if (pair == PAIR_BLANK)
     {
       break;
     }
-    if (rec.format != FWU_RECORD_FORMAT
-        || rec.recordCrc32 != ShimFwu_crc32(0U, (const uint8_t *) &rec, RECORD_CRC_BYTES))
+    if (pair == PAIR_GOOD)
     {
-      continue; /* torn, or a format this code does not know */
+      ShimFwu_apply(state, &rec);
     }
-    ShimFwu_apply(state, &rec);
   }
   store->nextSlot = slot;
 }
@@ -469,20 +501,31 @@ bool ShimFwu_append(const fwu_flash_ops_t *ops,
     }
     store->page = first;
     store->sequence = 1U;
-    store->nextSlot = 1U;
+    store->nextSlot = FWU_FIRST_RECORD_SLOT;
   }
-  if (store->nextSlot >= FWU_SLOTS_PER_PAGE)
+  if (store->nextSlot > FWU_SLOTS_PER_PAGE - FWU_SLOTS_PER_RECORD)
   {
     return false;
   }
 
   makeRecord(&rec, type, location, count, imageCrc, imageLength);
   uint32_t addr = store->page + (uint32_t) store->nextSlot * FWU_FLASH_WRITE_SIZE;
-  store->nextSlot++;
-  return ops->write16(addr, &rec);
+  if (writePair(ops, addr, &rec))
+  {
+    store->nextSlot += FWU_SLOTS_PER_RECORD;
+    return true;
+  }
+  /* neither copy reads back right: the pair is used up unless both places are
+   * still erased (nothing was written), and the reader steps over it */
+  fwu_record_t back;
+  if (readPair(ops, addr, &back) != PAIR_BLANK)
+  {
+    store->nextSlot += FWU_SLOTS_PER_RECORD;
+  }
+  return false;
 }
 
-/* Writes one record of a compaction at *slot */
+/* Writes one record of a compaction, twice, at *slot */
 static bool putRecord(const fwu_flash_ops_t *ops,
     uint32_t page,
     uint16_t *slot,
@@ -495,8 +538,8 @@ static bool putRecord(const fwu_flash_ops_t *ops,
   fwu_record_t rec;
 
   makeRecord(&rec, type, location, count, crc, length);
-  bool ok = ops->write16(page + (uint32_t) (*slot) * FWU_FLASH_WRITE_SIZE, &rec);
-  (*slot)++;
+  bool ok = writePair(ops, page + (uint32_t) (*slot) * FWU_FLASH_WRITE_SIZE, &rec);
+  *slot = (uint16_t) (*slot + FWU_SLOTS_PER_RECORD);
   return ok;
 }
 
@@ -504,7 +547,7 @@ static bool
 compactInto(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_state_t *state, uint32_t target)
 {
   uint32_t oldPage = store->page;
-  uint16_t slot = 1U;
+  uint16_t slot = FWU_FIRST_RECORD_SLOT;
   bool ok;
 
   ok = ops->erasePage(target);
@@ -559,14 +602,8 @@ compactInto(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_state_t *s
   }
   if (ok && state->trialActive)
   {
-    if (state->trialSource != FWU_LOC_NONE)
-    {
-      ok = putRecord(ops, target, &slot, FWU_REC_INSTALL,
-          (fwu_loc_t) state->trialSource, 0U, state->trialCrc, state->trialLength);
-    }
-    ok = ok
-        && putRecord(ops, target, &slot, FWU_REC_TRIAL,
-            (fwu_loc_t) state->trialSource, 0U, state->trialCrc, state->trialLength);
+    ok = putRecord(ops, target, &slot, FWU_REC_TRIAL,
+        (fwu_loc_t) state->trialSource, 0U, state->trialCrc, state->trialLength);
     if (ok && state->attempts != 0U)
     {
       ok = putRecord(ops, target, &slot, FWU_REC_ATTEMPT, FWU_LOC_APP,

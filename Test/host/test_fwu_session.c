@@ -828,10 +828,20 @@ static void test_records_cannot_write(void)
   readState(&rec);
   expectFalse("nothing to install", rec.installPending);
 
+  /* room for exactly eight more records (two places each): Start goes ahead */
+  freshUnit();
+  ShimFwu_scan(&flashOps, &store, &rec);
+  while (store.nextSlot < FWU_SLOTS_PER_PAGE - 8U * FWU_SLOTS_PER_RECORD)
+  {
+    ShimFwu_append(&flashOps, &store, FWU_REC_RESULT, FWU_LOC_NONE, 0U, 0U, 0U);
+  }
+  expectU("room for eight records: Start goes ahead (the backup first)",
+      startNew(FWU_LINK_USB), FWU_BUSY);
+
   /* the records nearly full: 14, and a restart for the compaction */
   freshUnit();
   ShimFwu_scan(&flashOps, &store, &rec);
-  while (store.nextSlot <= FWU_SLOTS_PER_PAGE - 8U)
+  while (store.nextSlot <= FWU_SLOTS_PER_PAGE - 8U * FWU_SLOTS_PER_RECORD)
   {
     ShimFwu_append(&flashOps, &store, FWU_REC_RESULT, FWU_LOC_NONE, 0U, 0U, 0U);
   }
@@ -844,7 +854,7 @@ static void test_records_cannot_write(void)
   freshUnit();
   compactionFailedAt = true;
   ShimFwu_scan(&flashOps, &store, &rec);
-  while (store.nextSlot <= FWU_SLOTS_PER_PAGE - 8U)
+  while (store.nextSlot <= FWU_SLOTS_PER_PAGE - 8U * FWU_SLOTS_PER_RECORD)
   {
     ShimFwu_append(&flashOps, &store, FWU_REC_RESULT, FWU_LOC_NONE, 0U, 0U, 0U);
   }
@@ -1136,7 +1146,7 @@ static void test_host_follows_the_doc(void)
    * Start again, done */
   freshUnit();
   ShimFwu_scan(&flashOps, &store, &st);
-  while (store.nextSlot <= FWU_SLOTS_PER_PAGE - 8U)
+  while (store.nextSlot <= FWU_SLOTS_PER_PAGE - 8U * FWU_SLOTS_PER_RECORD)
   {
     ShimFwu_append(&flashOps, &store, FWU_REC_RESULT, FWU_LOC_NONE, 0U, 0U, 0U);
   }
@@ -1150,7 +1160,7 @@ static void test_host_follows_the_doc(void)
    * after one restart */
   freshUnit();
   ShimFwu_scan(&flashOps, &store, &st);
-  while (store.nextSlot <= FWU_SLOTS_PER_PAGE - 8U)
+  while (store.nextSlot <= FWU_SLOTS_PER_PAGE - 8U * FWU_SLOTS_PER_RECORD)
   {
     ShimFwu_append(&flashOps, &store, FWU_REC_RESULT, FWU_LOC_NONE, 0U, 0U, 0U);
   }
@@ -1312,7 +1322,7 @@ static void test_final_batch(void)
 
     freshUnit();
     ShimFwu_scan(&flashOps, &rs, &rst);
-    while (rs.nextSlot <= FWU_SLOTS_PER_PAGE - 8U)
+    while (rs.nextSlot <= FWU_SLOTS_PER_PAGE - 8U * FWU_SLOTS_PER_RECORD)
     {
       ShimFwu_append(&flashOps, &rs, FWU_REC_RESULT, FWU_LOC_NONE, 0U, 0U, 0U);
     }
@@ -1333,44 +1343,6 @@ static void test_final_batch(void)
   hostCard = true;
   ticks(FWU_RESTART_CARD_WAIT_MAX_S + FWU_RESET_DELAY_S + 1U);
   expectTrue("reset after the cap, the card still in use", resets > 0);
-}
-
-/* Last review, fault 4: the firmware writes CONFIRM twice; a repeat that will
- * not write changes nothing (no compaction asked for, nothing handed over) */
-static void test_confirm_twice(void)
-{
-  fwu_store_t store;
-  fwu_state_t st;
-
-  testCase("test_confirm_twice");
-  freshUnit();
-  expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
-  bootStageInstall();
-  ShimFwu_sessionInit(&platform);
-  ShimFwu_scan(&flashOps, &store, &st);
-  uint16_t before = store.nextSlot;
-  ShimFwu_sessionHealthy();
-  ShimFwu_scan(&flashOps, &store, &st);
-  expectU("two records written", (uint32_t) (store.nextSlot - before), 2U);
-  expectTrue("confirmed", !st.trialActive && st.confirmedCrc == crcNew);
-
-  /* the repeat will not write */
-  freshUnit();
-  expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
-  bootStageInstall();
-  ShimFwu_sessionInit(&platform);
-  ShimFwu_scan(&flashOps, &store, &st);
-  failFrom = store.page + (uint32_t) (store.nextSlot + 1U) * FWU_FLASH_WRITE_SIZE;
-  failTo = failFrom + FWU_FLASH_WRITE_SIZE;
-  compactionsAsked = 0;
-  keptRecord = 0U;
-  ShimFwu_sessionHealthy();
-  ShimFwu_scan(&flashOps, &store, &st);
-  expectTrue("confirmed by the first", !st.trialActive && st.confirmedCrc == crcNew);
-  expectU("no compaction asked for", (uint32_t) compactionsAsked, 0U);
-  expectX("nothing handed over", keptRecord, 0U);
-  ticks(3U * FWU_RESTART_QUIET_S);
-  expectU("no restart", resets, 0);
 }
 
 int main(void)
@@ -1397,7 +1369,6 @@ int main(void)
   test_host_follows_the_doc();
   test_pins_session();
   test_final_batch();
-  test_confirm_twice();
   test_backup_failures();
   test_backup_sensing_and_timeout();
   test_abort_and_after_end();

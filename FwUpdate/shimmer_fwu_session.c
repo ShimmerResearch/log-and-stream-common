@@ -371,7 +371,7 @@ fwu_result_code_t ShimFwu_sessionStart(fwu_link_t link, const uint8_t *args)
   {
     return done(FWU_REFUSED_BATTERY);
   }
-  if (store.nextSlot > FWU_SLOTS_PER_PAGE - 8U)
+  if (store.nextSlot > FWU_SLOTS_PER_PAGE - 8U * FWU_SLOTS_PER_RECORD)
   {
     /* the boot stage compacts at the restart this asks for */
     recordsFailed();
@@ -838,18 +838,7 @@ void ShimFwu_sessionHealthy(void)
   ShimFwu_scan(plat->flash, &store, &rec);
   if (rec.trialActive && readRunningHeader(&running) && running.imageCrc32 == rec.trialCrc)
   {
-    uint32_t crc = rec.trialCrc;
-    uint32_t len = rec.trialLength;
-
-    /* written twice, so one that later becomes unreadable does not put the
-     * confirmed image back on trial (ShimFwu_apply() ignores the repeat). The
-     * repeat is a spare: if it will not write, the first one stands, and no
-     * compaction or restart is asked for. */
-    if (append(FWU_REC_CONFIRM, FWU_LOC_APP, 0U, crc, len))
-    {
-      (void) ShimFwu_append(plat->flash, &store, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, crc, len);
-      ShimFwu_scan(plat->flash, &store, &rec);
-    }
+    append(FWU_REC_CONFIRM, FWU_LOC_APP, 0U, rec.trialCrc, rec.trialLength);
   }
 }
 

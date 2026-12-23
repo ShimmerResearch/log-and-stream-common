@@ -49,7 +49,10 @@ static uint32_t simOps;
 static uint32_t simDeadPage; /* pages whose erase always fails (0 = none) */
 static uint32_t simDeadPage2;
 static bool simHeaderLies; /* the next page header written lands, but reports failure */
-static int simFailSlot = -1; /* this slot of either page never programs; -1 = none */
+static int simFailSlot = -1; /* this record of either page (both its places)
+                              * never programs; -1 = none */
+static int simGarble[2] = { -1, -1 }; /* these places of either page store a wrong
+                                       * byte, yet the write reports success */
 
 static void simReset(void)
 {
@@ -63,6 +66,7 @@ static void simReset(void)
   simDeadPage2 = 0U;
   simHeaderLies = false;
   simFailSlot = -1;
+  simGarble[0] = simGarble[1] = -1;
 }
 
 static void simPowerOn(void)
@@ -114,7 +118,8 @@ static bool simWrite16(uint32_t addr, const void *src)
   {
     return false;
   }
-  if (simFailSlot >= 0 && (int) ((off % FWU_FLASH_PAGE_SIZE) / FWU_FLASH_WRITE_SIZE) == simFailSlot)
+  if (simFailSlot >= 0
+      && (int) ((off % FWU_FLASH_PAGE_SIZE) / FWU_FLASH_WRITE_SIZE / FWU_SLOTS_PER_RECORD) == simFailSlot)
   {
     simWritten[q] = true;
     return false;
@@ -134,6 +139,11 @@ static bool simWrite16(uint32_t addr, const void *src)
     return false;
   }
   memcpy(&simMem[off], src, FWU_FLASH_WRITE_SIZE);
+  int place = (int) ((off % FWU_FLASH_PAGE_SIZE) / FWU_FLASH_WRITE_SIZE);
+  if (place == simGarble[0] || place == simGarble[1])
+  {
+    simMem[off + 5U] ^= 0x10U;
+  }
   if (simHeaderLies && (off % FWU_FLASH_PAGE_SIZE) == 0U)
   {
     simHeaderLies = false;
@@ -418,12 +428,15 @@ static void test_update_replays(void)
   expectU("area 2 holds its copy", state.area[1].status, FWU_AREA_COPY);
   expectU("area 1 (the old firmware) is free", state.area[0].status, FWU_AREA_EMPTY);
   expectU("result", state.lastResult, FWU_RESULT_SUCCESS);
-  expectU("next slot after 8 records", store.nextSlot, 9U);
+  expectU("next place after 8 records, two places each", store.nextSlot,
+      FWU_FIRST_RECORD_SLOT + 8U * FWU_SLOTS_PER_RECORD);
   expectU("confirmed copy", ShimFwu_confirmedCopy(&state), FWU_LOC_AREA2);
 }
 
-/* A power cut on the write of record k, in both ways a write can tear: the
- * record is lost, nothing else is, and the next write goes after it */
+/* A power cut on the write of record k, in both ways a write can tear. Cut in
+ * its first copy (so neither copy is written whole): the record is lost,
+ * nothing else is, and the next write goes after it. Cut in its second copy:
+ * the first stands, and so does the record. */
 static void test_torn_record_write(void)
 {
   testCase("test_torn_record_write");
@@ -444,18 +457,37 @@ static void test_torn_record_write(void)
         appendStep(&store, &updateSteps[i]);
         applyStep(&before, &updateSteps[i]);
       }
-      simOpsLeft = 0; /* the next op is cut */
+      fwu_state_t kept = before;
+      applyStep(&kept, &updateSteps[k]);
+
+      simOpsLeft = 0; /* the next op, the first copy's write, is cut */
       expectFalse("cut write reports failure", appendStep(&store, &updateSteps[k]));
       simPowerOn();
 
       ShimFwu_scan(ops, &store, &state);
       expectTrue("torn record ignored, the ones before stand", statesEqual(&state, &before));
-      expectU("next write goes after the torn slot", store.nextSlot, k + 2U);
+      expectU("next write goes after the torn pair", store.nextSlot,
+          FWU_FIRST_RECORD_SLOT + (k + 1U) * FWU_SLOTS_PER_RECORD);
 
-      expectTrue("append after a torn slot", appendStep(&store, &updateSteps[k]));
+      expectTrue("append after a torn pair", appendStep(&store, &updateSteps[k]));
       applyStep(&before, &updateSteps[k]);
       ShimFwu_scan(ops, &store, &state);
       expectTrue("and it replays", statesEqual(&state, &before));
+
+      /* the cut in the second copy */
+      simReset();
+      ShimFwu_scan(ops, &store, &state);
+      for (uint32_t i = 0U; i < k; i++)
+      {
+        appendStep(&store, &updateSteps[i]);
+      }
+      simOpsLeft = 1;
+      (void) appendStep(&store, &updateSteps[k]);
+      simPowerOn();
+      ShimFwu_scan(ops, &store, &state);
+      expectTrue("cut in the second copy: the record stands", statesEqual(&state, &kept));
+      expectU("and the next write goes after it", store.nextSlot,
+          FWU_FIRST_RECORD_SLOT + (k + 1U) * FWU_SLOTS_PER_RECORD);
     }
   }
   simTear = TEAR_ECC;
@@ -492,13 +524,13 @@ static void test_page_full_refuses(void)
   testCase("test_page_full_refuses");
   simReset();
   ShimFwu_scan(ops, &store, &state);
-  for (uint32_t i = 1U; i < FWU_SLOTS_PER_PAGE; i++)
+  uint32_t written = 0U;
+  while (ShimFwu_append(ops, &store, FWU_REC_RESULT, FWU_LOC_NONE, FWU_RESULT_NONE, 0U, 0U))
   {
-    if (!ShimFwu_append(ops, &store, FWU_REC_RESULT, FWU_LOC_NONE, FWU_RESULT_NONE, 0U, 0U))
-    {
-      expectU("only the last slot may fail", i, FWU_SLOTS_PER_PAGE);
-    }
+    written++;
   }
+  expectU("a page holds 255 records, two places each", written,
+      (FWU_SLOTS_PER_PAGE - FWU_FIRST_RECORD_SLOT) / FWU_SLOTS_PER_RECORD);
   expectFalse("a full page refuses",
       ShimFwu_append(ops, &store, FWU_REC_RESULT, FWU_LOC_NONE, 0U, 0U, 0U));
   ShimFwu_scan(ops, &store, &state);
@@ -1037,15 +1069,16 @@ static void adoptedUnit(fwu_store_t *store)
   bootOnce(store, false, 0U);
 }
 
-/* The next record slot will not program (a power cut left it half written),
- * and neither page will erase: no record can be written at this reset, not
- * even after a compaction */
+/* Both places of the next record will not program (a power cut left them half
+ * written), and neither page will erase: no record can be written at this
+ * reset, not even after a compaction */
 static void blockRecords(fwu_store_t *store)
 {
   fwu_state_t s;
 
   ShimFwu_scan(ops, store, &s);
   simWritten[(store->page - SIM_BASE) / FWU_FLASH_WRITE_SIZE + store->nextSlot] = true;
+  simWritten[(store->page - SIM_BASE) / FWU_FLASH_WRITE_SIZE + store->nextSlot + 1U] = true;
   simDeadPage = (store->page == FWU_STATUS_PAGE1_ADDR) ? FWU_STATUS_PAGE2_ADDR :
                                                          FWU_STATUS_PAGE1_ADDR;
   /* and the current page will not erase either, so no compaction in place */
@@ -1055,6 +1088,14 @@ static void blockRecords(fwu_store_t *store)
 static bool started(fwu_boot_action_t a)
 {
   return a == FWU_BOOT_START || a == FWU_BOOT_START_TRIAL || a == FWU_BOOT_ADOPT_AND_START;
+}
+
+/* Both copies of the record whose pair starts at place `first` of the page
+ * fail the chip's error check: the record is lost */
+static void loseBothCopies(uint32_t page, uint16_t first)
+{
+  simEccBad[(page - SIM_BASE) / FWU_FLASH_WRITE_SIZE + first] = true;
+  simEccBad[(page - SIM_BASE) / FWU_FLASH_WRITE_SIZE + first + 1U] = true;
 }
 
 static void test_copy_faults(void)
@@ -1217,7 +1258,7 @@ static void test_copy_cut(void)
   expectX("the old firmware is back", appImage, CRC_OLD);
 }
 
-/* A record slot that will not program: compacted once and tried again */
+/* A record whose two places will not program: compacted once and tried again */
 static void test_record_slot_unwritable(void)
 {
   fwu_store_t store;
@@ -1227,8 +1268,10 @@ static void test_record_slot_unwritable(void)
   adoptedUnit(&store);
   firmwareDownload(&store, CRC_NEW, true);
   ShimFwu_scan(ops, &store, &s);
-  /* the next slot will not program (a power cut left it half written) */
+  /* neither place of the next record will program (a power cut left them
+   * half written) */
   simWritten[(store.page - SIM_BASE) / FWU_FLASH_WRITE_SIZE + store.nextSlot] = true;
+  simWritten[(store.page - SIM_BASE) / FWU_FLASH_WRITE_SIZE + store.nextSlot + 1U] = true;
   expectU("compacted past it: the install goes ahead",
       bootOnce(&store, false, 0U), FWU_BOOT_START_TRIAL);
   ShimFwu_scan(ops, &store, &s);
@@ -1553,7 +1596,7 @@ static void test_lost_records(void)
     uint16_t slots = store.nextSlot;
     uint32_t page = store.page;
 
-    for (uint16_t k = 1U; k < slots; k++)
+    for (uint16_t k = FWU_FIRST_RECORD_SLOT; k < slots; k += FWU_SLOTS_PER_RECORD)
     {
       if (rolledBack)
       {
@@ -1563,7 +1606,7 @@ static void test_lost_records(void)
       {
         buildConfirmed(&store, later);
       }
-      simEccBad[(page - SIM_BASE) / FWU_FLASH_WRITE_SIZE + k] = true;
+      loseBothCopies(page, k);
       for (int reset = 0; reset < 4; reset++)
       {
         fwu_boot_action_t a = bootOnce(&store, false, 0U);
@@ -1577,18 +1620,17 @@ static void test_lost_records(void)
     }
   }
 
-  /* the ADOPT of a rolled-back unit unreadable: the image in the app slot is
-   * still the confirmed firmware (its backup's BACKUP_START names it) */
+  /* both copies of the ADOPT of a rolled-back unit unreadable: the image in
+   * the app slot is taken back as the confirmed firmware, and the records say
+   * so again */
   {
     fwu_store_t store;
     fwu_state_t s;
 
     buildRolledBack(&store, false);
     ShimFwu_scan(ops, &store, &s);
-    simEccBad[(store.page - SIM_BASE) / FWU_FLASH_WRITE_SIZE + 1U] = true; /* the ADOPT */
-    /* the backup's BACKUP_START names the image that was confirmed when it
-     * was made, so the records still confirm it: a plain start */
-    expectU("still confirmed by its backup", bootOnce(&store, false, 0U), FWU_BOOT_START);
+    loseBothCopies(store.page, FWU_FIRST_RECORD_SLOT); /* the ADOPT */
+    expectU("taken back", bootOnce(&store, false, 0U), FWU_BOOT_ADOPT_AND_START);
     ShimFwu_scan(ops, &store, &s);
     expectTrue("confirmed again", s.confirmedValid && s.confirmedCrc == CRC_OLD);
     expectU("then a plain start", bootOnce(&store, false, 0U), FWU_BOOT_START);
@@ -1674,7 +1716,7 @@ static void test_lost_records_during_trial(void)
     uint16_t slots = store.nextSlot;
     uint32_t page = store.page;
 
-    for (uint16_t k = 1U; k < slots; k++)
+    for (uint16_t k = FWU_FIRST_RECORD_SLOT; k < slots; k += FWU_SLOTS_PER_RECORD)
     {
       adoptedUnit(&store);
       firmwareDownload(&store, CRC_NEW, true);
@@ -1682,7 +1724,7 @@ static void test_lost_records_during_trial(void)
       {
         bootOnce(&store, false, 0U);
       }
-      simEccBad[(page - SIM_BASE) / FWU_FLASH_WRITE_SIZE + k] = true;
+      loseBothCopies(page, k);
       fwu_boot_action_t a = FWU_BOOT_WAIT_FOR_POWER;
       for (int reset = 0; reset < 6; reset++)
       {
@@ -1718,13 +1760,15 @@ static void test_lost_records_during_trial(void)
   expectU("BACKUP_DONE alone: a copy", ShimFwu_confirmedCopy(&st), FWU_LOC_AREA1);
 }
 
-/* Makes the last record of this type and CRC on the current page unreadable */
+/* Makes both copies of the last record of this type and CRC on the current
+ * page unreadable */
 static bool loseRecord(fwu_store_t *store, fwu_rec_type_t type, uint32_t crc)
 {
   fwu_state_t s;
 
   ShimFwu_scan(ops, store, &s);
-  for (int slot = (int) store->nextSlot - 1; slot > 0; slot--)
+  for (int slot = (int) store->nextSlot - (int) FWU_SLOTS_PER_RECORD;
+       slot >= (int) FWU_FIRST_RECORD_SLOT; slot -= (int) FWU_SLOTS_PER_RECORD)
   {
     fwu_record_t r;
     uint32_t off = store->page - SIM_BASE + (uint32_t) slot * FWU_FLASH_WRITE_SIZE;
@@ -1732,7 +1776,7 @@ static bool loseRecord(fwu_store_t *store, fwu_rec_type_t type, uint32_t crc)
     memcpy(&r, &simMem[off], sizeof(r));
     if (r.type == (uint8_t) type && r.imageCrc32 == crc)
     {
-      simEccBad[off / FWU_FLASH_WRITE_SIZE] = true;
+      loseBothCopies(store->page, (uint16_t) slot);
       return true;
     }
   }
@@ -1800,145 +1844,280 @@ static void test_lost_record_extra(void)
   expectFalse("B: NEW is not confirmed", s.confirmedValid && s.confirmedCrc == CRC_NEW);
 }
 
-/* Records of one type on the current page */
-static int countRecords(fwu_store_t *store, fwu_rec_type_t type)
+/* ---- every entry stored twice ---------------------------------------- */
+
+/* The histories the one-copy test damages: each ends with records a later
+ * fault could find in a pair. */
+#define HISTORIES 9
+
+static void buildHistory(int h, fwu_store_t *store)
 {
   fwu_state_t s;
-  int n = 0;
 
-  ShimFwu_scan(ops, store, &s);
-  for (uint16_t slot = 1U; slot < store->nextSlot; slot++)
+  switch (h)
   {
-    fwu_record_t r;
-    memcpy(&r, &simMem[store->page - SIM_BASE + (uint32_t) slot * FWU_FLASH_WRITE_SIZE],
-        sizeof(r));
-    if (r.type == (uint8_t) type)
-    {
-      n++;
-    }
+    case 0:
+    case 1:
+      buildConfirmed(store, h == 1);
+      break;
+    case 2:
+    case 3:
+      buildRolledBack(store, h == 3);
+      break;
+    case 4:
+    case 5: /* a trial after one start, after two */
+      adoptedUnit(store);
+      firmwareDownload(store, CRC_NEW, true);
+      bootOnce(store, false, 0U);
+      if (h == 5)
+      {
+        bootOnce(store, false, 0U);
+      }
+      break;
+    case 6: /* an image flashed from outside over the confirmed one, adopted
+             * and backed up (its ADOPT lost was the last review's fault 1) */
+      buildConfirmed(store, false);
+      appImage = 0x44444444UL;
+      appLen = LEN_OLD;
+      bootOnce(store, false, 0U);
+      ShimFwu_append(ops, store, FWU_REC_BACKUP_START, FWU_LOC_AREA1, 0U,
+          0x44444444UL, LEN_OLD);
+      areaImage[0] = 0x44444444UL;
+      ShimFwu_append(ops, store, FWU_REC_BACKUP_DONE, FWU_LOC_AREA1, 0U, 0x44444444UL, LEN_OLD);
+      break;
+    case 7: /* compacted during a trial, then confirmed (its TRIAL lost was
+             * fault 3) */
+      adoptedUnit(store);
+      firmwareDownload(store, CRC_NEW, true);
+      bootOnce(store, false, 0U);
+      ShimFwu_scan(ops, store, &s);
+      expectTrue("compacted during the trial", ShimFwu_compact(ops, store, &s));
+      ShimFwu_append(ops, store, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
+      break;
+    default: /* the same image installed again and confirmed (its TRIAL or
+              * CONFIRM lost was fault 4) */
+      buildConfirmed(store, false);
+      firmwareDownload(store, CRC_NEW, true);
+      bootOnce(store, false, 0U);
+      ShimFwu_append(ops, store, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
+      break;
   }
-  return n;
 }
 
-/* Last review, four faults with one unreadable record word each (found by the
- * fault simulator, test_fwu_model) */
-static void test_last_review_faults(void)
+typedef struct
+{
+  fwu_state_t scanned;
+  fwu_boot_action_t action[6];
+  uint32_t app[6];
+  int copies;
+  fwu_state_t after;
+  uint32_t areas[2];
+} outcome_t;
+
+/* What the records say now, then six resets of the boot stage */
+static void outcomeOf(fwu_store_t *store, outcome_t *o)
+{
+  memset(o, 0, sizeof(*o));
+  ShimFwu_scan(ops, store, &o->scanned);
+  copies = 0;
+  for (int i = 0; i < 6; i++)
+  {
+    o->action[i] = bootOnce(store, false, 0U);
+    o->app[i] = appImage;
+  }
+  o->copies = copies;
+  ShimFwu_scan(ops, store, &o->after);
+  o->areas[0] = areaImage[0];
+  o->areas[1] = areaImage[1];
+}
+
+static bool outcomesEqual(const outcome_t *a, const outcome_t *b)
+{
+  return statesEqual(&a->scanned, &b->scanned) && statesEqual(&a->after, &b->after)
+      && memcmp(a->action, b->action, sizeof(a->action)) == 0
+      && memcmp(a->app, b->app, sizeof(a->app)) == 0 && a->copies == b->copies
+      && a->areas[0] == b->areas[0] && a->areas[1] == b->areas[1];
+}
+
+/* One copy of any record, or of the page header, unreadable or holding a
+ * wrong byte: nothing changes. The records say what they said, and the next
+ * six resets start, copy and write exactly what they would have. This covers
+ * the last review's four lost-record faults (ADOPT, page header, TRIAL after a
+ * compaction, CONFIRM) and K6 (a lost TRIAL_FAILED), which with one copy left
+ * do not happen. */
+static void test_one_copy_lost(void)
+{
+  testCase("test_one_copy_lost");
+  for (int h = 0; h < HISTORIES; h++)
+  {
+    fwu_store_t store;
+    fwu_state_t s;
+    outcome_t clean;
+
+    buildHistory(h, &store);
+    ShimFwu_scan(ops, &store, &s);
+    uint32_t page = store.page;
+    uint16_t places = store.nextSlot;
+    outcomeOf(&store, &clean);
+    expectTrue("the history has records", places > FWU_FIRST_RECORD_SLOT);
+
+    for (uint16_t p = 0U; p < places; p++) /* the header's two places, then each copy */
+    {
+      for (int how = 0; how < 2; how++)
+      {
+        char what[96];
+        outcome_t damaged;
+
+        buildHistory(h, &store);
+        if (how == 0)
+        {
+          simEccBad[(page - SIM_BASE) / FWU_FLASH_WRITE_SIZE + p] = true;
+        }
+        else
+        {
+          simMem[page - SIM_BASE + (uint32_t) p * FWU_FLASH_WRITE_SIZE + 5U] ^= 0x10U;
+        }
+        outcomeOf(&store, &damaged);
+        snprintf(what, sizeof(what), "history %d, place %u %s: as if undamaged",
+            h, (unsigned) p, (how == 0) ? "unreadable" : "wrong");
+        expectTrue(what, outcomesEqual(&damaged, &clean));
+      }
+    }
+  }
+}
+
+/* The write side: each copy is read back. A copy that will not program, or
+ * that stores a wrong byte though its write reports success, costs nothing
+ * while the other copy reads back right; with both bad the write fails and
+ * the pair is stepped over. */
+static void test_write_read_back(void)
 {
   fwu_store_t store;
   fwu_state_t s;
-  fwu_state_t st;
-  fwu_boot_run_t run;
-  const uint32_t CRC_B = 0x44444444UL;
+  fwu_state_t expect;
 
-  testCase("test_last_review_faults");
+  testCase("test_write_read_back");
+  for (int bad = 0; bad < 4; bad++) /* copy 1 or 2 will not program, or stores a wrong byte */
+  {
+    simReset();
+    ShimFwu_scan(ops, &store, &s);
+    appendStep(&store, &updateSteps[0]);
+    uint16_t at = store.nextSlot;
+    uint32_t q = (store.page - SIM_BASE) / FWU_FLASH_WRITE_SIZE + at
+        + (uint32_t) (bad & 1);
+    if (bad < 2)
+    {
+      simWritten[q] = true;
+    }
+    else
+    {
+      simGarble[0] = (int) (at + (uint16_t) (bad & 1));
+    }
+    expectTrue("one copy bad: the write succeeds", appendStep(&store, &updateSteps[1]));
+    expectU("and the next goes after the pair", store.nextSlot, at + FWU_SLOTS_PER_RECORD);
+    ShimFwu_scan(ops, &store, &s);
+    ShimFwu_stateInit(&expect);
+    applyStep(&expect, &updateSteps[0]);
+    applyStep(&expect, &updateSteps[1]);
+    expectTrue("and the record stands", statesEqual(&s, &expect));
+  }
 
-  /* 1: an image flashed from outside and backed up, its ADOPT then lost: its
-   * BACKUP_START names it as the confirmed image, and the older firmware the
-   * records named before is not copied over it */
-  adoptedUnit(&store);
-  firmwareDownload(&store, CRC_NEW, true);
-  bootOnce(&store, false, 0U);
-  ShimFwu_append(ops, &store, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
-  bootOnce(&store, false, 0U);
-  appImage = CRC_B;
+  /* both copies store a wrong byte, though both writes report success: the
+   * read-back fails the record, its pair is used up and skipped */
+  simReset();
+  ShimFwu_scan(ops, &store, &s);
+  appendStep(&store, &updateSteps[0]);
+  uint16_t at = store.nextSlot;
+  simGarble[0] = (int) at;
+  simGarble[1] = (int) at + 1;
+  expectFalse("both copies wrong: the write fails", appendStep(&store, &updateSteps[1]));
+  expectU("the pair is used up", store.nextSlot, at + FWU_SLOTS_PER_RECORD);
+  simGarble[0] = simGarble[1] = -1;
+  expectTrue("the next write goes after it", appendStep(&store, &updateSteps[1]));
+  ShimFwu_scan(ops, &store, &s);
+  ShimFwu_stateInit(&expect);
+  applyStep(&expect, &updateSteps[0]);
+  applyStep(&expect, &updateSteps[1]);
+  expectTrue("the bad pair skipped, the record after it read", statesEqual(&s, &expect));
+  expectU("scan goes past it", store.nextSlot, at + 2U * FWU_SLOTS_PER_RECORD);
+
+  /* neither copy will program and both still read erased: the write fails,
+   * the pair is not used up (nothing was written), and a scan ends there */
+  simReset();
+  ShimFwu_scan(ops, &store, &s);
+  appendStep(&store, &updateSteps[0]);
+  at = store.nextSlot;
+  simWritten[(store.page - SIM_BASE) / FWU_FLASH_WRITE_SIZE + at] = true;
+  simWritten[(store.page - SIM_BASE) / FWU_FLASH_WRITE_SIZE + at + 1U] = true;
+  expectFalse("neither copy programs: the write fails",
+      appendStep(&store, &updateSteps[1]));
+  expectU("nothing written: the same pair next time", store.nextSlot, at);
+  ShimFwu_scan(ops, &store, &s);
+  expectU("a scan ends there too", store.nextSlot, at);
+
+  /* the header: one copy will not program, or stores a wrong byte; the page
+   * is still created and valid */
+  for (int bad = 0; bad < 4; bad++)
+  {
+    simReset();
+    ShimFwu_scan(ops, &store, &s);
+    if (bad < 2)
+    {
+      simWritten[(uint32_t) (bad & 1)] = true; /* page 1's header place */
+    }
+    else
+    {
+      simGarble[0] = bad & 1;
+    }
+    expectTrue("a header copy bad: the first record writes",
+        appendStep(&store, &updateSteps[0]));
+    ShimFwu_scan(ops, &store, &s);
+    expectX("on page 1", store.page, FWU_STATUS_PAGE1_ADDR);
+    expectTrue("and it is read", s.confirmedValid && s.confirmedCrc == CRC_OLD);
+  }
+}
+
+/* Pages written by development builds before every entry was stored twice
+ * (format 1, one place a record) are not read: to this code they hold no
+ * records, as after erasing the status pages. The boot stage then adopts the
+ * image in the app slot, on a page of the current format. */
+static void test_old_format_not_read(void)
+{
+  fwu_store_t store;
+  fwu_state_t s;
+  fwu_page_header_t hdr;
+  fwu_record_t r;
+
+  testCase("test_old_format_not_read");
+  simReset();
+  hdr.magic = FWU_PAGE_MAGIC;
+  hdr.format = 1U;
+  hdr.reserved = 0xFFFFU;
+  hdr.sequence = 5U;
+  hdr.headerCrc32 = ShimFwu_crc32(0U, (const uint8_t *) &hdr, 12U);
+  memcpy(&simMem[0], &hdr, sizeof(hdr));
+  simWritten[0] = true;
+  memset(&r, 0, sizeof(r));
+  r.type = FWU_REC_ADOPT;
+  r.format = 1U;
+  r.location = FWU_LOC_APP;
+  r.imageCrc32 = 0x55555555UL;
+  r.imageLength = LEN_OLD;
+  r.recordCrc32 = ShimFwu_crc32(0U, (const uint8_t *) &r, 12U);
+  memcpy(&simMem[FWU_FLASH_WRITE_SIZE], &r, sizeof(r));
+  simWritten[1] = true;
+
+  ShimFwu_scan(ops, &store, &s);
+  expectU("a format 1 page is not current", store.page, 0U);
+  expectFalse("and names nothing", s.confirmedValid);
+
+  appImage = CRC_OLD;
   appLen = LEN_OLD;
-  expectU("1: B adopted", bootOnce(&store, false, 0U), FWU_BOOT_ADOPT_AND_START);
-  ShimFwu_append(ops, &store, FWU_REC_BACKUP_START, FWU_LOC_AREA1, 0U, CRC_B, LEN_OLD);
-  ShimFwu_append(ops, &store, FWU_REC_BACKUP_DONE, FWU_LOC_AREA1, 0U, CRC_B, LEN_OLD);
-  areaImage[0] = CRC_B;
-  expectTrue("1: B's ADOPT lost", loseRecord(&store, FWU_REC_ADOPT, CRC_B));
-  copies = 0;
-  expectU("1: B starts", bootOnce(&store, false, 0U), FWU_BOOT_START);
-  expectX("1: B still runs", appImage, CRC_B);
-  expectU("1: nothing copied over it", copies, 0);
-
-  /* 2: the status page's header unreadable while a bad image is on trial:
-   * the page is still used (its first record is valid), and the trial is
-   * rolled back */
-  adoptedUnit(&store);
-  firmwareDownload(&store, CRC_NEW, true);
-  bootOnce(&store, false, 0U); /* trial start 1 */
+  areaImage[0] = areaImage[1] = 0U;
+  expectU("the image in the app slot is adopted", bootOnce(&store, false, 0U),
+      FWU_BOOT_ADOPT_AND_START);
   ShimFwu_scan(ops, &store, &s);
-  simEccBad[(store.page - SIM_BASE) / FWU_FLASH_WRITE_SIZE] = true; /* the header */
-  for (int reset = 0; reset < 4; reset++)
-  {
-    bootOnce(&store, false, 0U);
-  }
-  expectX("2: header lost: the old firmware back", appImage, CRC_OLD);
-  ShimFwu_scan(ops, &store, &s);
-  expectFalse("2: the bad image not confirmed", s.confirmedValid && s.confirmedCrc == CRC_NEW);
-
-  /* 3: a compaction during a trial writes INSTALL for the trial's source
-   * before TRIAL, so with the TRIAL later unreadable the CONFIRM still finds
-   * the area that becomes the copy */
-  adoptedUnit(&store);
-  firmwareDownload(&store, CRC_NEW, true);
-  bootOnce(&store, false, 0U); /* trial start 1 */
-  ShimFwu_scan(ops, &store, &s);
-  expectTrue("3: compacted during the trial", ShimFwu_compact(ops, &store, &s));
-  ShimFwu_append(ops, &store, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
-  ShimFwu_append(ops, &store, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
-  expectTrue("3: the TRIAL lost", loseRecord(&store, FWU_REC_TRIAL, CRC_NEW));
-  ShimFwu_scan(ops, &store, &s);
-  expectTrue("3: confirmed, with its copy",
-      s.confirmedCrc == CRC_NEW && ShimFwu_confirmedCopy(&s) == FWU_LOC_AREA2);
-
-  /* 4: CONFIRM written twice: either one lost, the image stays confirmed
-   * with its copy, and is not put back on trial */
-  for (int lose = 0; lose < 2; lose++)
-  {
-    adoptedUnit(&store);
-    firmwareDownload(&store, CRC_NEW, true);
-    bootOnce(&store, false, 0U);
-    ShimFwu_append(ops, &store, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
-    ShimFwu_scan(ops, &store, &s);
-    uint16_t first = (uint16_t) (store.nextSlot - 1U);
-    ShimFwu_append(ops, &store, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
-    simEccBad[(store.page - SIM_BASE) / FWU_FLASH_WRITE_SIZE + first + (uint16_t) lose]
-        = true;
-    expectU("4: a CONFIRM lost: plain start", bootOnce(&store, false, 0U), FWU_BOOT_START);
-    ShimFwu_scan(ops, &store, &s);
-    expectTrue("4: confirmed, with its copy",
-        !s.trialActive && s.confirmedCrc == CRC_NEW && ShimFwu_confirmedCopy(&s) == FWU_LOC_AREA2);
-  }
-
-  /* 4, the repeat: the second CONFIRM does not drop the copy the first made */
-  ShimFwu_stateInit(&st);
-  applyRec(&st, FWU_REC_ADOPT, FWU_LOC_APP, 0U, CRC_OLD, LEN_OLD);
-  applyRec(&st, FWU_REC_BACKUP_START, FWU_LOC_AREA1, 0U, CRC_OLD, LEN_OLD);
-  applyRec(&st, FWU_REC_BACKUP_DONE, FWU_LOC_AREA1, 0U, CRC_OLD, LEN_OLD);
-  applyRec(&st, FWU_REC_DL_START, FWU_LOC_AREA2, 0U, CRC_NEW, LEN_NEW);
-  applyRec(&st, FWU_REC_INSTALL, FWU_LOC_AREA2, 0U, CRC_NEW, LEN_NEW);
-  applyRec(&st, FWU_REC_TRIAL, FWU_LOC_AREA2, 0U, CRC_NEW, LEN_NEW);
-  applyRec(&st, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
-  applyRec(&st, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
-  expectU("4: the repeat keeps the copy", ShimFwu_confirmedCopy(&st), FWU_LOC_AREA2);
-
-  /* 4, the same image installed again with its TRIAL unreadable: that
-   * CONFIRM is not a repeat, and moves the copy to the area it came from */
-  ShimFwu_stateInit(&st);
-  applyRec(&st, FWU_REC_ADOPT, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
-  applyRec(&st, FWU_REC_BACKUP_START, FWU_LOC_AREA1, 0U, CRC_NEW, LEN_NEW);
-  applyRec(&st, FWU_REC_BACKUP_DONE, FWU_LOC_AREA1, 0U, CRC_NEW, LEN_NEW);
-  applyRec(&st, FWU_REC_DL_START, FWU_LOC_AREA2, 0U, CRC_NEW, LEN_NEW);
-  applyRec(&st, FWU_REC_INSTALL, FWU_LOC_AREA2, 0U, CRC_NEW, LEN_NEW);
-  /* TRIAL (area 2) unreadable */
-  applyRec(&st, FWU_REC_ATTEMPT, FWU_LOC_APP, 1U, CRC_NEW, 0U);
-  applyRec(&st, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
-  applyRec(&st, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
-  expectFalse("4: reinstalled, TRIAL lost: the install is done", st.installPending);
-  expectU("4: reinstalled, TRIAL lost: its copy moved",
-      ShimFwu_confirmedCopy(&st), FWU_LOC_AREA2);
-
-  /* the boot stage writes a pending CONFIRM twice too */
-  adoptedUnit(&store);
-  firmwareDownload(&store, CRC_NEW, true);
-  bootOnce(&store, false, 0U);
-  runFor(&run, false, 0U);
-  run.pendingRecord = FWU_PENDING_CONFIRM | (CRC_NEW & 0xFFFFU);
-  ShimFwu_bootRun(ops, &store, &s, &run);
-  expectU("the boot stage's CONFIRM: twice",
-      (uint32_t) countRecords(&store, FWU_REC_CONFIRM), 2U);
+  expectTrue("on a page of this format", store.page != 0U && s.confirmedCrc == CRC_OLD);
 }
 
 /* The reset after a copy that started the watchdog, made only to leave it
@@ -2215,7 +2394,7 @@ static void test_pins_boot_run(void)
   firmwareDownload(&store, CRC_NEW, true);
   ShimFwu_scan(ops, &store, &s);
   seq = store.sequence;
-  simFailSlot = 7; /* the TRIAL, after the compaction's six records */
+  simFailSlot = 7; /* the TRIAL, after the header and the compaction's six records */
   runFor(&run, false, 0U);
   run.compactRequested = true;
   expectU("TRIAL will not write after the compaction: old firmware",
@@ -2352,7 +2531,9 @@ int main(void)
   test_lost_records();
   test_lost_records_during_trial();
   test_lost_record_extra();
-  test_last_review_faults();
+  test_one_copy_lost();
+  test_write_read_back();
+  test_old_format_not_read();
   test_no_copy_reset();
   test_pins_records();
   test_pins_decide();

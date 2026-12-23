@@ -14,10 +14,12 @@
  * retried), and repeats each run once for every single fault at every step: a
  * power cut or failed write or erase of each kind, a reset with and without
  * the hand-off block, sensing starting, the host going silent, power
- * toggling, a flash from outside, a dead page, or a record or image word that
- * becomes unreadable. After each it checks the unit ends on the newest good
- * firmware, never starts a failed or older image, tells the host the truth,
- * and still takes the next update.
+ * toggling, a flash from outside, a dead page, or a status-page or image word
+ * that becomes unreadable (a status-page word is one copy of a record or of
+ * the page header; each copy is also a write of its own, so the power cuts
+ * fall in each copy and between the two). After each it checks the unit ends on
+ * the newest good firmware, never starts a failed or older image, tells the
+ * host the truth, and still takes the next update.
  *
  * KNOWN OUTCOMES are listed in knownClass(), as narrowly as each can be put;
  * any other outcome fails the test.
@@ -30,9 +32,10 @@
  * RUNS:
  *   (no arguments)  CI: states 1, 13, 21 and 27 with the good and bad
  *                   sequences, every fault: about 150,000 runs, 1-2 minutes.
- *   full            every state and sequence: about 3.4 million runs, about
+ *   full            every state and sequence: about 3.5 million runs, about
  *                   45 minutes on one core (each state runs on its own, so
- *                   "<n>" for n = 0..29 splits it across cores).
+ *                   "<n>" for n = 0..29 splits it across cores: about 5
+ *                   minutes on 12).
  *   <n>             state n, every sequence.
  *   list            the states and the length of each sequence.
  *   x 0x420 <state> <sequence> <kind> <step> <mode> <keep> <page> <word>
@@ -1526,7 +1529,10 @@ static void buildStates(void)
     newest = S[from].newest;
     fwu_store_t a;
     fwu_state_t b;
-    int want[4] = { 470, 479, 482, 500 };
+    /* each record takes two places: 10 below the tidy-up point (the boot
+     * stage compacts above FWU_SLOTS_PER_PAGE - FWU_COMPACT_BELOW_FREE = 448),
+     * at it, just past it, and at Start's limit (496) */
+    int want[4] = { 438, 448, 450, 496 };
     int w = 0;
     for (int k = 0; k < 400 && w < 4; k++)
     {
@@ -1536,6 +1542,15 @@ static void buildStates(void)
       runViol = 0;
       /* no reset between: aborts in one run */
       ShimFwu_scan(&fops, &a, &b);
+      if ((int) (a.nextSlot + 3U * FWU_SLOTS_PER_RECORD) > want[w])
+      {
+        /* the last few places one record at a time, so the state lands on
+         * the place wanted */
+        while (a.nextSlot < want[w])
+        {
+          ShimFwu_append(&fops, &a, FWU_REC_RESULT, 0, 3, 0, 0);
+        }
+      }
       if (a.nextSlot >= want[w])
       {
         char n[40];
@@ -1550,6 +1565,7 @@ static void buildStates(void)
         }
         nS++;
         w++;
+        continue; /* the next place wanted may be close */
       }
       ShimFwu_append(&fops, &a, FWU_REC_DL_START, FWU_LOC_AREA1 + 0, 0, icrc[2], ilen[2]);
       { /* undo location: use the area that is not the copy */
@@ -1557,7 +1573,7 @@ static void buildStates(void)
       ShimFwu_append(&fops, &a, FWU_REC_INVALIDATE, FWU_LOC_AREA1, 0, 0, 0);
       ShimFwu_append(&fops, &a, FWU_REC_RESULT, 0, 3, 0, 0);
     }
-  } /*13..16*/
+  } /* states 15..18 */
   addState("just compacted", G({ G_RESET, 0 }, { G_IDLE, 0 }), nS - 1);
   addState("compacted+1upd", G({ G_UPD, 2 }), nS - 1);
   addState("1upd+outside+backup", G({ G_BKCUT, 1 }), 10);
@@ -1570,14 +1586,14 @@ static void buildStates(void)
     fwu_store_t a;
     fwu_state_t b;
     ShimFwu_scan(&fops, &a, &b);
-    while (a.nextSlot < 485)
+    while (a.nextSlot < 454) /* past the tidy-up point (448) */
     {
       ShimFwu_append(&fops, &a, FWU_REC_RESULT, 0, 2, 0, 0);
     }
     S[k].u = U;
     addState("failed+compacted", G({ G_RESET, 0 }, { G_IDLE, 0 }), k);
   }
-  for (int fill = 476; fill <= 480; fill++)
+  for (int fill = 440; fill <= 448; fill += 2) /* up to the tidy-up point */
   {
     U = S[1].u;
     newest = S[1].newest;
@@ -1720,10 +1736,9 @@ static void dry(void)
  * K4 the "last update" byte after the same image is installed again (the
  *    sequence's update is the image the start state already runs);
  * K5 an image flashed from outside while an End waits for its restart: the
- *    waiting update is installed over it;
- * K6 the "last update" byte after a rollback whose TRIAL_FAILED becomes
- *    unreadable (reads 0, not 2; the firmware that runs is right). Reported
- *    to review, not yet decided. */
+ *    waiting update is installed over it.
+ * A word of a status page is one copy of a record or of the page header: the
+ * other copy stands, so no outcome is known for it. */
 static const char *knownClass(fault_t f, const char *v)
 {
   bool area = f.pg >= NP && f.pg < 3 * NP;
@@ -1754,10 +1769,6 @@ static const char *knownClass(fault_t f, const char *v)
       && !strncmp(v, "started image other than newest healthy", 39))
   {
     return "K5";
-  }
-  if (f.kind == F_WORD && f.pg >= 3 * NP && !strcmp(v, "told none after a rollback"))
-  {
-    return "K6";
   }
   return NULL;
 }
@@ -1904,7 +1915,7 @@ static void sweepState(int part, uint32_t L)
             char w[80];
             if (p >= 3 * NP)
             {
-              sprintf(w, "word: status %s", q == 0 ? "HEADER" : "record");
+              sprintf(w, "word: status %s", q < 2 ? "HEADER" : "record");
             }
             else
             {

@@ -32,8 +32,8 @@ copy of these numbers.
 | App slot | `0x08008000` | 2016 KB | The firmware always runs here (bank 1) |
 | Holding area 1 | `0x08200000` | 1000 KB | Storage (bank 2) |
 | Holding area 2 | `0x082FA000` | 1000 KB | Storage (bank 2) |
-| Status page 1 | `0x083F4000` | 8 KB | Update records |
-| Status page 2 | `0x083F6000` | 8 KB | Update records |
+| Status page 1 | `0x083F4000` | 8 KB | Update records, each stored twice (section 4) |
+| Status page 2 | `0x083F6000` | 8 KB | Update records, each stored twice (section 4) |
 | Infomem | `0x083F8000` | 32 KB | Unchanged ([InfoMem](SHIMMER3_CONFIGURATION_INFOMEM.md)) |
 
 A firmware image may be at most **1000 KB**, the size of a holding area, header
@@ -77,25 +77,27 @@ boot stage reads this format for the life of the product and cannot be
 updated, so once it is released the format never changes**: type values stay
 fixed, new types take new values, and a record of an unknown type is skipped.
 
-### 4.1 Pages and slots
+### 4.1 Pages and places
 
-Each 8 KB page is 512 slots of 16 bytes, the unit the flash is written in. Slot
-0 is the page header:
+Each 8 KB page is 512 places of 16 bytes, the unit the flash is written in.
+**Everything on a page is stored twice**, as two flash writes side by side:
+the page header in places 0 and 1, then each record in a pair of places (2 and
+3, 4 and 5, ...), so a page holds up to 255 records. The page header:
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 4 | magic `"FWU1"` (`0x31555746`) |
-| 4 | 2 | format, 1 |
+| 4 | 2 | format, 2 |
 | 6 | 2 | reserved, `0xFFFF` |
 | 8 | 4 | sequence number |
 | 12 | 4 | CRC-32 of bytes 0 to 11 |
 
-Slots 1 to 511 hold records, appended to the first erased slot:
+A record, appended to the first pair with both places erased:
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | type |
-| 1 | 1 | format, 1 |
+| 1 | 1 | format, 2 |
 | 2 | 1 | location: 0 none, 1 app slot, 2 holding area 1, 3 holding area 2 |
 | 3 | 1 | count: start attempts, or a result |
 | 4 | 4 | image CRC-32 |
@@ -103,7 +105,23 @@ Slots 1 to 511 hold records, appended to the first erased slot:
 | 12 | 4 | CRC-32 of bytes 0 to 11 |
 
 Of two pages with a valid header, the one with the higher sequence number is
-current. A slot is written once between erases.
+current. A place is written once between erases.
+
+**Two copies.** Each copy is read back after it is written (on the unit that
+read reads the flash itself: the firmware drops the instruction cache's lines,
+which also serve data reads of flash, after every write, and the boot stage
+never turns the cache on). A write has succeeded when at least one copy reads
+back right; when neither does, it has failed, as a single write would have. A
+reader takes whichever copy checks out (the header: either copy valid makes the
+page valid), skips a pair with neither, and stops at the first pair with both
+places erased. So one copy that becomes unreadable, or that a cut or a fault
+left wrong, loses nothing. Both copies of the same record lost is not covered:
+the record is then skipped, and the rules in section 4.3 apply.
+
+Format 2 is the two-copy layout. Pages of format 1 (one place a record,
+development builds before 23 December 2026) are not read: to this code they
+hold no records, as after erasing the status pages, and the boot stage adopts
+the image in the app slot. Units that ran such a build need nothing else.
 
 ### 4.2 Record types
 
@@ -124,23 +142,27 @@ current. A slot is written once between erases.
 ### 4.3 Power cuts and lost records
 
 A write cut short by a power cut either fails the chip's error check on every
-later read, or reads back with a wrong CRC. Either way the slot is skipped and
-the record before it stands. Nothing the firmware has received is adopted
+later read, or reads back with a wrong CRC. A cut in a record's first copy
+loses the record (its pair is skipped, and the record before it stands); a cut
+in its second copy loses nothing, since the first is whole. Nothing the firmware has received is adopted
 before it passes a trial: an image that an `INSTALL` or `TRIAL` record names is
 never taken for one programmed from outside. An image that only a `DL_START`
 names (a download End never checked) is different: the boot stage never copies
 one, so a valid image with its CRC in the app slot was flashed from outside (a
 DFU of the same build), and is adopted.
 
-A slot that a cut left half written cannot be written again until its page is
-erased, so it blocks every later append. The firmware never compacts: when a
+A place that a cut left half written cannot be written again until its page is
+erased. A pair with something written in it is used up, and the next record
+goes after it; a pair that a failed write left erased in both places is tried
+again, so it blocks every later append until a compaction. The firmware never compacts: when a
 record will not write it asks the boot stage to, through the hand-off block
 (section 6), and restarts once the unit is quiet (section 7.3). A `CONFIRM` or
 `RESULT` that would not write goes with the request, and the boot stage writes
 it after the compaction.
 
-A record can also become unreadable later. The records are built so that
-losing any one of them leaves a good image to start:
+A record can also become unreadable later. With its other copy readable
+nothing is lost (section 4.1). The rules below are for both copies lost: they
+leave a good image to start whichever record it is.
 
 - A `CONFIRM` names its image's CRC and length, so it confirms that image even
   when the `TRIAL` before it cannot be read.
@@ -153,18 +175,6 @@ losing any one of them leaves a good image to start:
   without one); into the other area, it was confirmed.
 - A `BACKUP_DONE` names the copy's CRC and length, so it stands without the
   `BACKUP_START` before it.
-- A `BACKUP_START` names the image that was confirmed when the backup was
-  started (the firmware backs up only the confirmed image), so with no trial
-  on it makes that image the confirmed one if an earlier record (its `ADOPT`)
-  is unreadable.
-- `CONFIRM` is written twice, by the firmware and by the boot stage for a
-  handed-over one, so one of them unreadable does not put the confirmed image
-  back on trial. The repeat changes nothing, unless an area still waits to
-  become that image's copy (the same image installed again, its `TRIAL`
-  unreadable). If the repeat will not write, the first stands, and nothing
-  more is asked for.
-- A page whose header is unreadable is still used when the other page has no
-  valid header either and its first record is valid.
 - An area that still names a copy (a copy of firmware that was confirmed
   once, whatever the records confirm now, since the `ADOPT` that superseded an
   older firmware may be the record lost; or a backup of the confirmed firmware
@@ -175,8 +185,9 @@ losing any one of them leaves a good image to start:
 
 ### 4.4 Compaction
 
-Only the boot stage compacts, at most once per reset: when fewer than 32 slots
-are left (so the firmware always has room for a whole update), when the
+Only the boot stage compacts, at most once per reset: when fewer than 64
+places are left, 32 records (so the firmware always has room for a whole
+update), when the
 firmware asked for it, and after a record of its own would not write. The first
 two wait while the firmware keeps failing to start (two failed starts in a
 row), so a bad page is not erased at every reset; the third does not, since
@@ -186,8 +197,8 @@ sequence number (this is the commit), and then erases the old page. A power cut
 before the header is written leaves the old page current; a cut after it
 leaves the new one current, and if the old page's erase never happens either,
 the higher sequence number still wins (of two pages with the same sequence,
-page 1). During a trial it writes `INSTALL` for the trial's source area before
-`TRIAL`, so the area stays tied to the image if `TRIAL` becomes unreadable. A header that lands although its write reported a failure is found by
+page 1). Its header is written twice like everything else; the first copy
+that lands is the commit. A header that lands although its write reported a failure is found by
 reading the pages back, and that page is taken as current. With no current
 page, page 1 is used, or page 2 if page 1 will not take a header.
 
@@ -252,8 +263,8 @@ calls for) and asks again until the answer starts something. In order:
    that does not read back whole is invalidated and not tried again at this
    reset; a failure writing the app slot is tried once more, then left for the
    next reset.
-7. **A valid image the records name but no longer confirm** (the `ADOPT` or
-   `CONFIRM` that confirmed it became unreadable): taken back as the confirmed
+7. **A valid image the records name but no longer confirm** (both copies of
+   the `ADOPT` or `CONFIRM` that confirmed it became unreadable): taken back as the confirmed
    firmware (`ADOPT`), unless the records reject it (a failed trial, an
    unchecked download) or it is the trial image.
 8. **Any valid image at all**, even one the records reject (a failed trial with
@@ -653,13 +664,13 @@ does it. An update over USB never erases infomem.
 [`Test/host/test_fwu.c`](../Test/host/test_fwu.c) runs the records, the boot
 decision and the boot stage's own loop (`ShimFwu_bootRun()`) against a
 simulated flash that can cut the power at any write or erase, in both ways a
-write can tear, and that refuses to write a slot twice between erases; the app
+write can tear, and that refuses to write a place twice between erases; the app
 slot and the holding areas are a model whose copies can fail or be cut. It
 walks a power cut at every record of an update, at every step of a
 compaction, and during the copies, and whole updates: a good one, one that
 never confirms and is rolled back, an abandoned download, a flash from outside,
 120 updates in a row through several compactions. It also covers copy failures
-in the app slot and in either source, a record slot that will not program,
+in the app slot and in either source, a record whose two places will not program,
 records that cannot be written at all, a `CONFIRM` handed to the boot stage, an
 outside flash before a pending install, a compaction during a trial, a dead
 page 1 and two valid pages. From the second review's round 2: an app slot page
@@ -672,7 +683,16 @@ outside image, a healthy trial, a bad backup, a `TRIAL_FAILED` that will not
 write, the start limit while `ADOPT` cannot be written and under a debugger,
 the reset that leaves the watchdog behind, and the rules each earlier mutation
 left untested (compaction thresholds and limits, pending records, the hand-off
-check word, the bus-error test of a flagged read).
+check word, the bus-error test of a flagged read). The tests that make a record
+unreadable make both its copies so. For the two copies: a power cut in a
+record's first copy and in its second; one copy, or both, that will not program
+or that stores a wrong byte although its write reported success (the
+read-back); either copy of the page header bad; a format 1 page, which is not
+read; and, for nine update histories (confirmed, rolled back, a trial after one
+start and after two, an outside image backed up, a compaction during a trial,
+the same image installed again), each copy of each record and of the header
+unreadable or wrong in turn, which must change nothing: the same state, and the
+same six resets after it.
 
 [`Test/host/test_fwu_session.c`](../Test/host/test_fwu_session.c) runs the
 update session against a simulated 4 MB flash with fault injection: a whole
@@ -704,14 +724,18 @@ each for every single fault at every step (cuts and failed writes and erases
 of each kind, resets, the hand-off block lost, sensing, a silent host, power,
 an outside flash, a dead page, an unreadable word), and checks the unit ends on
 the newest good firmware, never starts a failed or older image, tells the host
-the truth and takes the next update. CI runs four states with the good and bad
-sequences (about 150,000 runs); `test_fwu_model full` runs all of them (about
-3.4 million). The outcomes it accepts are listed in the file, narrowly: the
-only copy unreadable while a bad image is on trial, an app slot word
-unreadable, a dead page, the "last update" byte after the same image is
-installed again, an outside flash while End waits for its restart (the waiting
-update is installed over it), and the "last update" byte after a rollback
-whose `TRIAL_FAILED` is unreadable (it reads 0, not 2).
+the truth and takes the next update. A status-page word it makes unreadable is
+one copy of a record or of the header, and each place of a page's first 61 and
+last 52, and four between, is tried in turn; its states include pages at and just past the point
+where the boot stage compacts (place 448) and at Start's limit (496). CI runs
+four states with the good and bad sequences (about 150,000 runs, under two
+minutes); `test_fwu_model full` runs all of them (about 3.5 million, about 5
+minutes on 12 cores). The outcomes it accepts are listed in the file,
+narrowly: the only copy of an image unreadable while a bad image is on trial,
+an app slot word unreadable, a dead page, the "last update" byte after the
+same image is installed again, and an outside flash while End waits for its
+restart (the waiting update is installed over it). No status-page word gives
+any.
 
 Mutation: of the second review's 150 changes to this code, 102 are caught and
 8 survive, all of them equivalent to the code (6), the step limit's value, or
@@ -724,17 +748,21 @@ cover them (DEV-1667).
 
 ## 9. Decisions and pending items
 
-Decided 23 December 2026, from the last review (found by the fault
-simulator, one unreadable record word each):
+Decided 23 December 2026, from the last review:
 
-- **A `BACKUP_START` names the confirmed image** when its `ADOPT` is lost, so
-  an image flashed from outside and backed up is not overwritten by an older
-  one (section 4.3).
-- **A page with an unreadable header is still used** when no page has a valid
-  one and its first record is valid, so a bad image on trial is rolled back.
-- **A compaction during a trial writes `INSTALL` for the trial's source.**
-- **`CONFIRM` is written twice**, and the repeat is ignored unless an area
-  still waits to become the copy.
+- **Every record and the page header are stored twice** (section 4.1), each
+  copy read back after it is written, and read from whichever copy checks out.
+  The fault simulator found one unreadable record word able to lose an
+  update's state in four ways (an `ADOPT`, a page header, a `TRIAL` after a
+  compaction, a `CONFIRM`) and to misreport a rollback (a `TRIAL_FAILED`); the
+  second copy covers them all, where separate rules covered one each. Those
+  rules were taken out again. The record format is 2; the boot stage compacts
+  below 64 free places and Start needs 16. Both copies of the same record lost
+  is accepted.
+- **Normal update: the latest successful image wins.** A new image stays on
+  trial until it is healthy and is rolled back if it is not, as before. ST's
+  bootloader and the dock stay a separate route that writes no records: the
+  image they flash starts, adopted, with no trial.
 - **The reboot when advertising will not start never cuts a recording**: held,
   it waits for the recording to end (section 7.5).
 
