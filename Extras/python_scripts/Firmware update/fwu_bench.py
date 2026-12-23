@@ -1385,12 +1385,16 @@ class Bench:
 
     def write_page(self, addr: int, data: bytes) -> None:
         """Rewrite one status page and reset, with the core held in reset meanwhile (the CLI
-        erases the page it writes)."""
+        erases the page it writes).
+
+        The blank end of the page is left out: a place written with FFs reads as erased, but the
+        chip refuses the firmware's next write there (seen on unit E, 23 Dec 2026)."""
         if addr not in fwu.STATUS_PAGES or len(data) != fwu.PAGE_SIZE:
             raise ValueError(f"not a whole status page: {addr:#010x}, {len(data)} bytes")
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "page.bin"
-            p.write_bytes(data)
+            used = -(-len(data.rstrip(b"\xff")) // ENTRY) * ENTRY
+            p.write_bytes(data[:used])
             self._cli([*self._swd_under_reset(), "-w", str(p), f"{addr:#010x}", "-v", "-hardRst"], timeout_s=300)
         self.erases["status pages"] = self.erases.get("status pages", 0) + 1
 
@@ -1515,6 +1519,19 @@ class Bench:
     def fault_state(self) -> str:
         """"armed", "struck", or "lost" (the backup register no longer holds the fault)."""
         return {FAULT_ARMED: "armed", FAULT_STRUCK: "struck"}.get(self.fault_word() >> 24, "lost")
+
+    def wait_struck(self, timeout_s: float) -> str:
+        """The fault's state once it has struck, or at the timeout. A read just as the unit restarts
+        gives zeros (the backup registers' clock is off) or fails, so "lost" is not taken at once."""
+        end = time.monotonic() + timeout_s
+        state = "not read"
+        while state != "struck" and time.monotonic() < end:
+            time.sleep(1.0)
+            try:
+                state = self.fault_state()
+            except fwu.FwuError as e:
+                state = f"not read: {e}"
+        return state
 
     def fault_count(self) -> int:
         self._backup_registers_on()

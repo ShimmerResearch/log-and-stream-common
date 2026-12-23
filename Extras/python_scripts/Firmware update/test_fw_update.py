@@ -1015,6 +1015,8 @@ class G1BootStage(BenchCase):
         try:
             for what, good, place in tries:
                 with self.subTest(what=what):
+                    if any(not p.blank for p in b.read_records().pages if p.addr != page.addr):
+                        b.erase_records()           # the try before left the other page in use
                     b.write_page(page.addr, fb.damage(good, place))
                     self.assertTrue(b.wait_usb(True), f"{what}: the unit did not come back")
                     out = b.wait_settled(want.version)
@@ -1027,6 +1029,7 @@ class G1BootStage(BenchCase):
                     types = lambda r: [(x.type, x.loc, x.crc) for x in r.records if x.type != fb.ATTEMPT]
                     self.assertEqual(types(now), types(rec), f"{what}: the records changed")
         finally:
+            b.erase_records()
             b.write_page(page.addr, raw)
             b.wait_usb(True)
             b.wait_settled()
@@ -1068,10 +1071,8 @@ class G1BootStage(BenchCase):
                             fwu.send_image(fwu.FwuLink(d), img, fb.BLOCK_USB)
                 except (fwu.FwuError, fwu.DockError, OSError):
                     pass                         # the unit reset inside the command: no reply
-                end = time.monotonic() + b.timeouts["port_gone"] + b.timeouts["back"]
-                while b.fault_state() == "armed" and time.monotonic() < end:
-                    time.sleep(1.0)
-                self.assertEqual(b.fault_state(), "struck", "the write was never reached: nothing was tested")
+                self.assertEqual(b.wait_struck(b.timeouts["port_gone"] + b.timeouts["back"]), "struck",
+                                 "the write was never reached: nothing was tested")
                 self.assertTrue(b.wait_usb(True), "the unit did not come back")
                 out = b.wait_settled()
                 rec = b.read_records()
@@ -1633,6 +1634,13 @@ class G3UsbUpdate(BenchCase):
         self._fault_build()
         b.wait_healthy()
         self._bt_ready().close()             # advertising has started: the count of restarts is 0
+        # The firmware already running pulses the module too, as soon as the fault is armed. Let it,
+        # then set the count back to 0 (it pulses once per start), so that only new starts count.
+        b.arm_fault(fb.FAULT_BT_EVERY_START)
+        end = time.monotonic() + 8
+        while b.fault_count() == 0 and time.monotonic() < end:
+            time.sleep(0.2)
+        self.assertEqual(b.fault_count(), 1, "the running firmware did not pulse the module once")
         b.arm_fault(fb.FAULT_BT_EVERY_START)
         b.hard_reset()
         want = BT_REBOOT_LIMIT + 1           # one pulse per start: the first, and one per restart
@@ -1694,11 +1702,29 @@ class G3UsbUpdate(BenchCase):
         b = self.bench
         self._fault_build()
         self.pin_reset_settled()
+        code = fwu.FLASH_ERROR if b.cfg.layout == fwu.LAYOUT_AB else fwu.RECORDS_FULL
+        # With the drive idle the unit may restart soon after the refusal: the answer must still
+        # arrive. It was lost on unit E, option 1 fw 7a380696 (23 Dec 2026).
+        for n in range(3):
+            b.wait_healthy()
+            self.send_no_end(self.newer())
+            time.sleep(12.0)                 # the unit takes 10 s without an access as idle
+            b.arm_fault(fb.FAULT_RECORD, block=2)
+            with self.subTest(drive="idle", n=n + 1), b.usb() as d:
+                self.assert_result(fwu.FwuLink(d).end(), code, "End whose record will not write, the drive idle")
+            self.assertEqual(b.wait_struck(30), "struck", "no record was written: nothing was tested")
+            self.assertTrue(b.wait_usb(False, b.timeouts["bt_reboot"]) or b.usb_present(), "no restart")
+            self.assertTrue(b.wait_usb(True), "the unit did not come back")
+            self.assertEqual(b.wait_settled().status.version, self.st0.version, "not the firmware it had")
         b.wait_healthy()
         img = self.newer()
         self.send_no_end(img)
         b.arm_fault(fb.FAULT_RECORD, block=2)
-        code = fwu.FLASH_ERROR if b.cfg.layout == fwu.LAYOUT_AB else fwu.RECORDS_FULL
+        drive = b.drive()
+        if drive is not None:                # holds the restart for 10 s: time for the checks below
+            path = drive / "FWUTEST.BIN"
+            self._write_through(path, bytes(65536))
+            path.unlink(missing_ok=True)
         with b.usb() as d:
             fl = fwu.FwuLink(d)
             st = fl.end()
@@ -1729,7 +1755,7 @@ class G3UsbUpdate(BenchCase):
             b.arm_fault(fb.FAULT_RECORD, block=1)
             self.end_usb()                       # one good copy is enough: End says ok
             t_end = time.monotonic()
-            self.assertEqual(b.fault_state(), "struck", "no record was written: nothing was tested")
+            self.assertEqual(b.wait_struck(30), "struck", "no record was written: nothing was tested")
             out = b.wait_settled(img.version, t_end)
         else:
             _, out = self.update_usb(self.newer(b.capability()))
