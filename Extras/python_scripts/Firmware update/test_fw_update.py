@@ -353,6 +353,13 @@ class BenchCase(unittest.TestCase):
         self.check(h.valid and bool(h.reset_cause & fb.PIN_FLAG) and not h.reset_cause & fb.SOFTWARE_FLAG,
                    f"{what}: the unit reset (it must carry on): {h.text()}")
 
+    def _abort_answered(self) -> None:
+        """Abort with a reboot held by the session: the answer must arrive before the reboot. It was
+        lost on unit E, option 2 fw 406b0bae (23 Dec 2026). A failure here does not end the case:
+        the reboot itself is still checked."""
+        with self.subTest(step="the answer to Abort"), self.bench.usb() as d:
+            self.assert_result(fwu.FwuLink(d).abort(), fwu.OK, "Abort with a reboot held")
+
     def _wait_software_reset(self, timeout_s: float) -> float | None:
         """Seconds until the hand-off shows a software reset (none since the pin reset), or None."""
         t0 = time.monotonic()
@@ -1589,8 +1596,7 @@ class G3UsbUpdate(BenchCase):
                 self.assertIsNone(self._wait_software_reset(took + 10.0), "the unit reset in an open session")
                 if how == "abort":
                     self.assertEqual(b.status().session, fwu.SESSION_RECEIVING, "the session closed by itself")
-                    with b.usb() as d:
-                        fwu.FwuLink(d).abort()
+                    self._abort_answered()
                     limit = b.timeouts["bt_reboot"]
                 else:
                     limit = b.timeouts["session_idle"] + b.timeouts["bt_reboot"]
@@ -1623,8 +1629,7 @@ class G3UsbUpdate(BenchCase):
         module_restart(session=True)
         self.assertIsNone(self._wait_software_reset(took + 10.0), "the unit reset in an open session")
         self.assertEqual(b.status().session, fwu.SESSION_RECEIVING, "the session closed by itself")
-        with b.usb() as d:
-            fwu.FwuLink(d).abort()
+        self._abort_answered()
         self.assertIsNotNone(self._wait_software_reset(b.timeouts["bt_reboot"]),
                              "the restart was dropped: Bluetooth stays unusable until the unit restarts")
         b.wait_settled()
