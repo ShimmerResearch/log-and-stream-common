@@ -371,22 +371,41 @@ interrupted update no longer boots, so it cannot be sent to DFU.
 - **Serial settings.** 8 data bits, even parity. The bootloader measures the
   baud rate from the `0x7F` sync byte and answers `0x79`.
   - 115200 has been checked on the bench, through a single dock and a Base6
-    slot. A 340 KB image takes about 3 minutes. Consensys uses 460800.
+    slot. A 340 KB image takes about 3 minutes. 460800, which Consensys uses,
+    has been checked through a Base6 slot and saves about 45 s.
   - The STM32U5A5 reports bootloader protocol 3.1 and product ID `0x481`.
-- **Erasing.** A mass erase loses no settings: a Shimmer3R keeps its
-  configuration and calibration in the external EEPROM, and internal flash
-  holds only code.
+- **Erasing.** Don't mass erase a unit whose settings matter. A Shimmer3R keeps
+  its configuration, calibration and factory-test data in the last four 8 KB
+  pages of internal flash, pages 508-511, `0x083F8000`-`0x083FFFFF`
+  ([configuration](SHIMMER3_CONFIGURATION_INFOMEM.md) §1.3), not in the external
+  EEPROM.
+  - After a mass erase the unit starts on firmware defaults, and the next undock
+    writes those over the card's `sdlog.cfg`.
+  - Erase pages 0-507 instead: Extended Erase (`0x44`) with a list of page
+    numbers. That clears any older image, and the settings stay.
+  - A NACK after the page list means the list arrived damaged. Nothing was
+    erased, so send the same command again. An ACK means only that the erase was
+    attempted: a failed one is ACKed too, so read the image back.
+  - On Windows, leave the port's settings alone between a command and its
+    answer. Changing them garbles what is still being sent, and pyserial does it
+    whenever `timeout` is set (DEV-1871).
 
 The HIL rig does this in `Test/hil/rig/s3r_uart_bsl.py`, the steps being:
 
-1. mass erase;
-2. write in 256-byte blocks, padded to the STM32U5's 16-byte quad-word;
-3. read every block back;
-4. reset through the pins;
-5. confirm the version over the dock UART.
+1. read the settings area;
+2. erase pages 0-507, sending a refused command up to 3 times in all;
+3. read the settings area again, and stop if it changed;
+4. write in 256-byte blocks, padded to the STM32U5's 16-byte quad-word;
+5. read every block back;
+6. reset through the pins;
+7. confirm the version over the dock UART.
 
-STM32CubeProgrammer can do the same after the entry pulse:
-`-c port=COMn br=115200 P=EVEN noinit=1`.
+`--mass-erase` erases everything instead, for a unit that is meant to lose its
+settings.
+
+STM32CubeProgrammer can write a unit the same way after the entry pulse:
+`-c port=COMn br=115200 P=EVEN noinit=1`. Give it a page list to erase
+(`-e "[0 507]"`), not `-e all`.
 
 #### Sometimes the new image doesn't start after a USB DFU write (DEV-1316)
 
