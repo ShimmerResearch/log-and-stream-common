@@ -830,6 +830,11 @@ bool ShimFwu_resetMustWait(void)
   return s.state != FWU_SESSION_IDLE || (s.runningOnTrial && !s.healthy);
 }
 
+bool ShimFwu_updateCommandRecent(void)
+{
+  return s.sinceCommandS < FWU_RESTART_QUIET_S;
+}
+
 void ShimFwu_sessionHealthy(void)
 {
   fwu_image_header_t running;

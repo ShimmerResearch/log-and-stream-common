@@ -1028,6 +1028,42 @@ static void test_reset_must_wait(void)
   expectFalse("healthy: no wait", ShimFwu_resetMustWait());
 }
 
+/* Bench, bt_reboot and bt_module_restart: a Bluetooth reboot held by a session
+ * ran on the first main loop pass after Abort, before Abort's reply had gone.
+ * The other planned resets also wait FWU_RESTART_QUIET_S after an update
+ * command, as the restart for the records does; Status does not count, and
+ * nothing waits at start-up or after a session times out. */
+static void test_update_command_recent(void)
+{
+  testCase("test_update_command_recent");
+  freshUnit();
+  expectFalse("start-up, no command: no wait", ShimFwu_updateCommandRecent());
+  uint8_t st[FWU_STATUS_REPLY_LEN];
+  ShimFwu_sessionStatus(FWU_LINK_USB, st);
+  expectFalse("Status is not a command", ShimFwu_updateCommandRecent());
+
+  expectU("download open", backupThenStart(), FWU_OK);
+  ShimFwu_sessionAbort(FWU_LINK_USB);
+  expectFalse("after Abort the session is closed", ShimFwu_resetMustWait());
+  expectTrue("but Abort's reply may still be going: wait", ShimFwu_updateCommandRecent());
+  ticks(FWU_RESTART_QUIET_S - 1U);
+  expectTrue("still within the quiet time", ShimFwu_updateCommandRecent());
+  ticks(1U);
+  expectFalse("quiet time over: no wait", ShimFwu_updateCommandRecent());
+
+  /* a command refused outside a session counts as well: its reply is owed */
+  ShimFwu_sessionAbort(FWU_LINK_USB);
+  expectTrue("an Abort with nothing open: wait", ShimFwu_updateCommandRecent());
+  ticks(FWU_RESTART_QUIET_S);
+  expectFalse("then no wait", ShimFwu_updateCommandRecent());
+
+  /* a session that times out: no reply is owed, nothing waits */
+  expectU("download open again", backupThenStart(), FWU_OK);
+  ticks(FWU_SESSION_TIMEOUT_S);
+  expectFalse("timed out: the session is closed", ShimFwu_resetMustWait());
+  expectFalse("and no wait for a reply", ShimFwu_updateCommandRecent());
+}
+
 /* Round 2, item 20: a rollback to the same version reads as a rollback (byte 6
  * = 2), whatever the version says */
 static void test_same_version_rollback_status(void)
@@ -1365,6 +1401,7 @@ int main(void)
   test_bad_download_area();
   test_install_lands_but_reports_failure();
   test_reset_must_wait();
+  test_update_command_recent();
   test_same_version_rollback_status();
   test_host_follows_the_doc();
   test_pins_session();

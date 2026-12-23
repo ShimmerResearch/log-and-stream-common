@@ -34,7 +34,8 @@
   2U /* after a successful End, time for the reply to go */
 /* The firmware's own restarts (the one after End, the one so the boot stage
  * compacts the records) wait for a quiet unit: this long since the last update
- * command, so its reply has gone (the restart for the records only) ... */
+ * command, so its reply has gone (the restart for the records, and the
+ * firmware's other planned resets: ShimFwu_updateCommandRecent()) ... */
 #define FWU_RESTART_QUIET_S         5U
 /* ... and this long since external power came or went, so a host that has just
  * found the unit (and opens its drive) is not cut off */
@@ -195,6 +196,11 @@ bool ShimFwu_sessionActive(void);
  * counts, so a reset could roll back a good update). The firmware's other
  * planned resets (the Bluetooth reboots) wait while this is true. */
 bool ShimFwu_resetMustWait(void);
+/* An update command (any but Status) came less than FWU_RESTART_QUIET_S ago,
+ * so its reply may not have gone yet: the firmware's other planned resets (the
+ * Bluetooth reboots) wait until this is false too. False at start-up, and long
+ * before a session times out. */
+bool ShimFwu_updateCommandRecent(void);
 /* When the firmware reaches its healthy point: confirms a trial of this image */
 void ShimFwu_sessionHealthy(void);
 

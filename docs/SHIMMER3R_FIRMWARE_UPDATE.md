@@ -520,10 +520,12 @@ Results, with what the host does next:
   reboots wait for it as long as it takes, so on a dock that owns the card
   they wait until the unit is undocked (by decision: the dock's PC may be
   writing the card, which the MCU cannot see). The restart for a compaction
-  also waits 5 s after the last update command other than Status
-  (`FWU_RESTART_QUIET_S`), so the reply that said 14 has gone (a host polling
-  Status does not hold it off), and does not happen at all if the boot stage
-  could not compact at this start (start then answers 18).
+  and the Bluetooth reboots also wait 5 s after the last update command other
+  than Status (`FWU_RESTART_QUIET_S`), so its reply has gone (the reply that
+  said 14, or an Abort's; a host polling Status does not hold them off). A
+  session that timed out owes no reply, and nothing waits for it. The restart
+  for a compaction does not happen at all if the boot stage could not compact
+  at this start (start then answers 18).
 - A unit that resets during a download starts again from offset 0.
 
 ### 7.4 The host's side
@@ -619,9 +621,10 @@ does it. An update over USB never erases infomem.
   reboot when Bluetooth advertising will not start, a reboot on disconnect, the
   restart for a compaction - are marked in the hand-off block, so they are not
   failed starts. The Bluetooth reboots (`platform_resetPlannedWhenAllowed()`)
-  wait while an update session is open, while the running image is on trial
-  and not yet healthy (a reset would use up one of its two starts), and while a
-  host uses the SD card; then they run, once no Bluetooth host is connected
+  wait while an update session is open, for 5 s after the last update command
+  other than Status (so its reply, an Abort's say, goes out first), while the
+  running image is on trial and not yet healthy (a reset would use up one of
+  its two starts), and while a host uses the SD card; then they run, once no Bluetooth host is connected
   (one that reconnected meanwhile keeps its link). The module-restart reboot
   and the reboot on disconnect are dropped if sensing has started meanwhile;
   the reboot when advertising will not start waits for the recording to end,
