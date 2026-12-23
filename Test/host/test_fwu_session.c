@@ -888,7 +888,10 @@ static void test_records_latch(void)
   ShimFwu_sessionTick1s();
   expectU("no restart while sensing", restarts, 0);
   sensing = false;
-  ShimFwu_sessionTick1s();
+  for (uint32_t i = 0U; i < FWU_RESTART_QUIET_S; i++) /* the reply's quiet time */
+  {
+    ShimFwu_sessionTick1s();
+  }
   expectTrue("a restart once nothing runs", restarts >= 1);
   expectTrue("and the compaction asked for", compactRequests >= 1);
 }
@@ -1125,7 +1128,10 @@ static void test_reboot_when_idle(void)
   ShimFwu_sessionTick1s();
   expectU("nor while the host is using the USB drive", resets, 0);
   usbDriveIdle = true;
-  ShimFwu_sessionTick1s();
+  for (uint32_t i = 0U; i < FWU_RESTART_QUIET_S; i++) /* the reply's quiet time */
+  {
+    ShimFwu_sessionTick1s();
+  }
   expectU("once it has ended and the drive is idle", resets, 1);
   ShimFwu_sessionTick1s();
   expectU("once only", resets, 1);
@@ -1138,7 +1144,10 @@ static void test_reboot_when_idle(void)
   ShimFwu_sessionTick1s();
   expectU("no restart while the drive is in use", restarts, 0);
   usbDriveIdle = true;
-  ShimFwu_sessionTick1s();
+  for (uint32_t i = 0U; i < FWU_RESTART_QUIET_S; i++) /* the reply's quiet time */
+  {
+    ShimFwu_sessionTick1s();
+  }
   expectTrue("a restart once it is idle", restarts >= 1);
 }
 
@@ -1301,6 +1310,76 @@ static void test_reset_waits_for_dock_card(void)
   expectU("reset once the dock gives it back", resets, 1);
 }
 
+/* Neither waiting restart runs until FWU_RESTART_QUIET_S after the last update
+ * command, so its reply goes out first (bench, end_record_failed: End's 11 was
+ * lost to the restart for the records) */
+static void tickN(uint32_t n)
+{
+  for (uint32_t i = 0U; i < n; i++)
+  {
+    ShimFwu_sessionTick1s();
+  }
+}
+
+static void test_restart_waits_for_reply(void)
+{
+  testCase("test_restart_waits_for_reply");
+
+  /* End: the install record will not write (both copies) */
+  freshUnit();
+  expectU("Start", startWith(FWU_LINK_USB, crcNew), FWU_OK);
+  expectU("data", sendBlocks(FWU_LINK_USB, imgNew), FWU_OK);
+  jamNextEntry();
+  expectU("End: 11", ShimFwu_sessionEnd(FWU_LINK_USB), FWU_FLASH_ERROR);
+  tickN(FWU_RESTART_QUIET_S - 1U);
+  expectU("End: no restart before the quiet time", restarts, 0);
+  tickN(1U);
+  expectU("then the restart for the records", restarts, 1);
+
+  /* Start answering 11: a record will not write */
+  freshUnit();
+  jamNextEntry();
+  expectU("Start: 11", startNew(FWU_LINK_USB), FWU_FLASH_ERROR);
+  tickN(FWU_RESTART_QUIET_S - 1U);
+  expectU("Start: no restart before the quiet time", restarts, 0);
+  tickN(1U);
+  expectU("then the restart", restarts, 1);
+
+  /* Abort, with a reboot held by the session */
+  freshUnit();
+  expectU("Start", startNew(FWU_LINK_USB), FWU_OK);
+  ShimFwu_sessionRebootWhenIdle();
+  expectU("Abort", ShimFwu_sessionAbort(FWU_LINK_USB), FWU_OK);
+  tickN(FWU_RESTART_QUIET_S - 1U);
+  expectU("Abort: no reboot before the quiet time", resets, 0);
+  tickN(1U);
+  expectU("then the held reboot", resets, 1);
+
+  /* a refused command counts too: an Abort with no session */
+  freshUnit();
+  ShimFwu_sessionRebootWhenIdle();
+  expectU("Abort with no session: 12", ShimFwu_sessionAbort(FWU_LINK_USB), FWU_NO_SESSION);
+  tickN(FWU_RESTART_QUIET_S - 1U);
+  expectU("its reply is waited for too", resets, 0);
+  tickN(1U);
+  expectU("then the reboot", resets, 1);
+
+  /* a held reboot after a session timeout is not delayed further */
+  freshUnit();
+  expectU("Start", startNew(FWU_LINK_USB), FWU_OK);
+  ShimFwu_sessionRebootWhenIdle();
+  tickN(FWU_SESSION_TIMEOUT_S - 1U);
+  expectU("no reboot while the session is open", resets, 0);
+  tickN(1U);
+  expectU("the timeout ends it, and the reboot follows at once", resets, 1);
+
+  /* nor one with no update command before it */
+  freshUnit();
+  ShimFwu_sessionRebootWhenIdle();
+  tickN(1U);
+  expectU("no command: the reboot at the next tick", resets, 1);
+}
+
 int main(void)
 {
   mem = malloc(FLASH_BYTES);
@@ -1334,6 +1413,7 @@ int main(void)
   test_end_checks();
   test_major_version();
   test_reboot_when_idle();
+  test_restart_waits_for_reply();
   test_update_after_last_resort();
   test_reset_waits_for_drive();
   test_end_record_reads_back();

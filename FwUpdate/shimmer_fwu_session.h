@@ -34,6 +34,9 @@
  * alone (or the dock to give back the SD card), so a PC that keeps touching
  * it cannot hold the update for ever */
 #define FWU_RESET_DRIVE_WAIT_S      60U
+/* the restart for the records and a held reboot wait this long after the last
+ * update command, so the reply to it goes out first (the main loop sends it) */
+#define FWU_RESTART_QUIET_S         5U
 /* Install refused below this charge (percent) unless on external power.
  * Changeable at run time with ShimFwu_sessionSetMinBatteryPercent(). */
 #define FWU_MIN_BATTERY_PERCENT     40U

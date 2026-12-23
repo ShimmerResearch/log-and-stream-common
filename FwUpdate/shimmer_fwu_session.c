@@ -50,6 +50,9 @@ static struct
   uint32_t quietS;
   uint32_t resetInS;
   uint32_t driveWaitS; /* seconds the reset after End has waited for the drive */
+  /* seconds since the last Start, Data, End or Abort, accepted or refused, up
+   * to FWU_RESTART_QUIET_S */
+  uint32_t sinceCommandS;
   bool allowOlder;
   bool headerChecked; /* the image header has arrived and passed its checks */
   /* a record would not write: until the next reset, Start answers 11 before it
@@ -233,6 +236,7 @@ void ShimFwu_sessionInit(const fwu_session_platform_t *platform)
 {
   plat = platform;
   memset(&s, 0, sizeof(s));
+  s.sinceCommandS = FWU_RESTART_QUIET_S; /* no command yet: nothing to wait for */
   rebootWhenIdle = false;
   ShimFwu_sessionSetMinBatteryPercent(FWU_MIN_BATTERY_PERCENT);
   ShimFwu_scan(plat->flash, &store, &rec);
@@ -240,6 +244,7 @@ void ShimFwu_sessionInit(const fwu_session_platform_t *platform)
 
 fwu_result_code_t ShimFwu_sessionStart(fwu_link_t link, const uint8_t *args)
 {
+  s.sinceCommandS = 0U;
   fwu_image_header_t running;
   fwu_slot_t here = plat->runningSlot();
   uint32_t length = getU32(&args[0]);
@@ -352,6 +357,7 @@ fwu_result_code_t ShimFwu_sessionStart(fwu_link_t link, const uint8_t *args)
 
 fwu_result_code_t ShimFwu_sessionData(fwu_link_t link, const uint8_t *args, uint16_t argsLen)
 {
+  s.sinceCommandS = 0U;
   if (s.state != FWU_SESSION_RECEIVING || s.owner != link)
   {
     return done(FWU_NO_SESSION);
@@ -447,6 +453,7 @@ fwu_result_code_t ShimFwu_sessionData(fwu_link_t link, const uint8_t *args, uint
 
 fwu_result_code_t ShimFwu_sessionEnd(fwu_link_t link)
 {
+  s.sinceCommandS = 0U;
   fwu_image_header_t hdr;
   fwu_result_code_t verdict;
   uint32_t crc;
@@ -507,6 +514,7 @@ fwu_result_code_t ShimFwu_sessionEnd(fwu_link_t link)
 
 fwu_result_code_t ShimFwu_sessionAbort(fwu_link_t link)
 {
+  s.sinceCommandS = 0U;
   if (s.state == FWU_SESSION_IDLE || s.owner != link)
   {
     return done(FWU_NO_SESSION);
@@ -582,6 +590,10 @@ uint16_t ShimFwu_sessionCapability(uint8_t *dst, uint16_t maxBlock)
 
 void ShimFwu_sessionTick1s(void)
 {
+  if (s.sinceCommandS < FWU_RESTART_QUIET_S)
+  {
+    s.sinceCommandS++;
+  }
   if (s.state == FWU_SESSION_VERIFIED)
   {
     if (s.resetInS != 0U)
@@ -623,8 +635,10 @@ void ShimFwu_sessionTick1s(void)
     }
   }
   /* neither the reboot nor the restart while the host may be writing the USB
-   * drive: a reset would cut its write */
-  if (s.state == FWU_SESSION_IDLE && !plat->isSensing() && plat->usbDriveIdle())
+   * drive: a reset would cut its write. Nor until FWU_RESTART_QUIET_S after the
+   * last update command: the main loop has its reply still to send */
+  if (s.state == FWU_SESSION_IDLE && !plat->isSensing() && plat->usbDriveIdle()
+      && s.sinceCommandS >= FWU_RESTART_QUIET_S)
   {
     if (rebootWhenIdle)
     {

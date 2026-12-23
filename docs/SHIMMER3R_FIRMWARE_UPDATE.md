@@ -243,9 +243,10 @@ rather than half recorded, and:
   not write, which the boot stage writes after the compaction. A trial that
   proved healthy is so confirmed without another counted start;
 - once no session is open, nothing is sensing, the host has left the USB
-  drive alone for 10 s (so no write of its is cut) and the dock does not have
+  drive alone for 10 s (so no write of its is cut), the dock does not have
   the SD card (start-up would take it back from a PC writing it through the
-  dock), the firmware restarts itself (a reset keeps the hand-off block, which
+  dock) and 5 s have passed since the last update command (so its reply, an
+  11, goes out first: the main loop sends it), the firmware restarts itself (a reset keeps the hand-off block, which
   a switch-off may not), and the boot stage compacts. A Bluetooth SD file
   transfer is not waited for: the restart ends it, as a disconnect does. It does not restart again if a compaction asked for before
   its start was not done: the boot stage could not, and a restart would only
@@ -603,7 +604,8 @@ loop until the watchdog reset it.
   with the running firmware (a trial on record for the other slot, or the
   running slot or image not the confirmed one). The unit asks its boot stage
   to compact the records, and once no session is open and nothing is sensing
-  it restarts itself to have that done (section 4.4): its port goes, and comes
+  it restarts itself to have that done, 5 s or more after the command, so the
+  11 reaches the host first (section 4.4): its port goes, and comes
   back about 30 to 40 s later. Wait until it answers capability again, then
   start again. Until that restart, start keeps answering 11, without erasing
   anything. If start still answers 11 after the restart, the compaction did
@@ -667,9 +669,12 @@ such a file to a unit that has a boot stage, but must not refuse it:
   for an error a read has just dealt with is ignored.
 - The Bluetooth reboots (on disconnect, after a module restart, and after a
   failed advertising start, DEV-1824) wait while an update session is open,
-  and happen once it ends, nothing is sensing and the host has left the USB
-  drive alone for 10 s (`ShimFwu_sessionRebootWhenIdle()`), so they cut
-  neither a flash write nor a write to the drive, and are not lost. While
+  and happen once it ends, nothing is sensing, the host has left the USB
+  drive alone for 10 s and 5 s have passed since the last update command
+  (`ShimFwu_sessionRebootWhenIdle()`), so they cut neither a flash write, a
+  write to the drive nor the reply to that command, and are not lost. One held
+  through a session timeout, or asked for with no update command before it, is
+  not delayed further. While
   sensing they are skipped, as before. One that falls due while an installed
   update waits for a charge (section 7.3) waits with it, until the unit is
   charged, plugged in or restarted. DEV-1824's limit on advertising reboots
