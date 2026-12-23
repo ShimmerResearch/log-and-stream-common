@@ -132,7 +132,7 @@ The test starts the ADXL371's own self-test, which pushes the sensing element
 with an electrostatic force for about 0.26 s, and compares the z-axis over the
 first and last 50 ms. It passes if the two averages differ by more than 5 LSB
 (ADXL371 datasheet Rev. A, "Self Test Procedure", p. 26-27). Two good sensors
-moved it by 25 to 34 LSB. When the self-test doesn't run properly, a second line
+moved it by 28 to 34 LSB. When the self-test doesn't run properly, a second line
 gives the reason:
 
 ```
