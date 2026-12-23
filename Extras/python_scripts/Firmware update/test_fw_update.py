@@ -93,8 +93,9 @@ OPTION1 = {
     "fwu.g5.cmd_0x09", "fwu.g5.no_image", "fwu.g5.button", "fwu.g5.battery_no_dfu", "fwu.g5.boot_loop",
     "fwu.g5.consensys", "fwu.g5.dock_regression",
 }
-# Option 2 (copy-install) runs the same 52, and the three cases only its layout has: 55.
-OPTION2 = OPTION1 | {"fwu.g3.busy_backup", "fwu.g1.reset_mid_copy", "fwu.g3.bt_reconnect"}
+# Option 2 (copy-install) runs the same 52, and the four cases only its layout has: 56.
+OPTION2 = OPTION1 | {"fwu.g3.busy_backup", "fwu.g1.reset_mid_copy", "fwu.g3.bt_reconnect",
+                     "fwu.g3.held_reset_logging"}
 
 # Bluetooth commands outside the update (BT_COMMUNICATION_PROTOCOL)
 GET_FW_VERSION, FW_VERSION_RESPONSE = 0x2E, 0x2F
@@ -1820,6 +1821,50 @@ class G3UsbUpdate(BenchCase):
         self.assertIsNotNone(took, "the held reboot was dropped: none after the host disconnected")
         b.say(f"rebooted {took:.0f} s after the host disconnected")
         b.wait_settled()
+
+    @case("fwu.g3.held_reset_logging", how="P", layouts=(2,), needs=("battery",))
+    def test_held_reset_logging(self):
+        """A restart that must still run waits for a recording to end and does not cut it; one
+        that must not cut a recording is dropped."""
+        # The restart is the one for Bluetooth advertising that will not start. It is made due by
+        # writing hal_FwUpdate.c's deferredReset through the ST-Link: 2 must still run, 1 is
+        # dropped while sensing. A real module failure is not tested.
+        b = self.bench
+        root = self._drive_or_skip()
+        due = b.symbol("deferredReset")
+        files = lambda: {p: p.stat().st_size for p in root.rglob("*") if p.is_file()}
+        for kind, runs in ((2, True), (1, False)):
+            with self.subTest(kind=kind):
+                self.pin_reset_settled()
+                b.wait_healthy()
+                had = files()
+                b.prompt("Unplug USB-C, then start logging with the button.")
+                self.assertTrue(b.ask_yes("Do the LEDs show that it is logging?"), "not logging: nothing was tested")
+                self.assert_no_reset_since_pin("before the restart was made due")
+                self.assertEqual(b.read(due, 1), b"\0", "a restart is already held")
+                b.write_byte(due, kind)
+                self.assertIsNone(self._wait_software_reset(30.0), "the restart cut the recording")
+                if runs:
+                    self.assertEqual(b.read(due, 1), bytes([kind]), "the restart is no longer held")
+                b.prompt("Stop logging with the button. Leave USB-C out.")
+                took = self._wait_software_reset(b.timeouts["bt_reboot"] if runs else 40.0)
+                if runs:
+                    self.assertIsNotNone(took, "the restart never came after the recording ended")
+                    b.say(f"restarted {took:.0f} s after logging stopped")
+                    time.sleep(15.0)
+                    self.assertEqual(b.handoff().failed_starts, 0, "the start counts as a failed one")
+                else:
+                    self.assertIsNone(took, "a restart that should have been dropped came")
+                b.prompt("Plug USB-C back in.")
+                self.assertTrue(b.wait_usb(True), "the unit did not come back on USB")
+                b.wait_settled(self.st0.version)
+                end = time.monotonic() + 30.0
+                while b.drive() is None and time.monotonic() < end:
+                    time.sleep(1.0)
+                new = {str(p): n for p, n in files().items() if p not in had or n > had[p]}
+                b.ev.log("recording", kind=kind, files=new)
+                self.assertTrue(any(new.values()), "no recording on the card")
+                b.say(f"recorded: {new}")
 
     @case("fwu.g3.cdc_stall")
     def test_cdc_stall(self):

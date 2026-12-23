@@ -65,6 +65,31 @@ def img(loc, crc, layout=AB, version=(1, 1, 30), valid=True):
                          crc if valid else None, f"sha{crc:x}" if valid else "")
 
 
+class ElfSymbol(unittest.TestCase):
+
+    def elf(self, *symbols):
+        names = b"\0" + b"".join(n + b"\0" for n, _ in symbols)
+        table, at = b"\0" * 16, 1
+        for n, value in symbols:
+            table += struct.pack("<IIIBBH", at, value, 1, 1, 0, 5)
+            at += len(n) + 1
+        body = b"\x7fELF\x01\x01".ljust(32, b"\0") + struct.pack("<I", 52 + len(names) + len(table)) + bytes(10)
+        body += struct.pack("<HHH", 40, 3, 0)
+        sec = lambda *v: struct.pack("<10I", *v)
+        return body + names + table + bytes(40) + sec(0, 3, 0, 0, 52, len(names), 0, 0, 0, 0) \
+            + sec(0, 2, 0, 0, 52 + len(names), len(table), 1, 0, 4, 16)
+
+    def test_address_by_name(self):
+        e = self.elf((b"deferredReset", 0x200CA57C), (b"deferredResetX", 0x20000000))
+        self.assertEqual(fb.elf_symbol(e, "deferredReset"), 0x200CA57C)
+        with self.assertRaises(fwu.FwuError):
+            fb.elf_symbol(e, "missing")
+        with self.assertRaises(fwu.FwuError):
+            fb.elf_symbol(self.elf((b"a", 1), (b"a", 2)), "a")
+        with self.assertRaises(fwu.FwuError):
+            fb.elf_symbol(b"no", "a")
+
+
 class Pages(unittest.TestCase):
 
     def test_header_records_and_free(self):
@@ -732,7 +757,7 @@ class SuiteShape(unittest.TestCase):
         names = [fn.item for cls, fn in self.items() if cls is not suite.G4BluetoothBle]
         self.assertEqual(len(names), len(set(names)), "an item twice")
         per = {g: sum(1 for n in names if n.startswith(f"fwu.{g}.")) for g in ("g1", "g3", "g4", "g5")}
-        self.assertEqual(per, {"g1": 26, "g3": 24, "g4": 24, "g5": 8})
+        self.assertEqual(per, {"g1": 26, "g3": 25, "g4": 24, "g5": 8})
         ble = [fn.item for cls, fn in self.items() if cls is suite.G4BluetoothBle]
         self.assertEqual(sorted(ble), sorted(n for n in names if n.startswith("fwu.g4.")))
 
@@ -751,7 +776,7 @@ class SuiteShape(unittest.TestCase):
         self.assertEqual(run("verdicts"), {"fwu.g1.vos", "fwu.g1.torn_record"})
         self.assertFalse(run("automated") & run("attended"))
         self.assertTrue(all(i.startswith(("fwu.g1.", "fwu.g3.", "fwu.g5.")) for i in run("automated") | run("attended")))
-        self.assertEqual(len(run("all")), 82 + 24)
+        self.assertEqual(len(run("all")), 83 + 24)
 
     def test_option1_run_is_the_52(self):
         names = {fn.item for _cls, fn in self.items()}
@@ -768,11 +793,11 @@ class SuiteShape(unittest.TestCase):
         self.assertEqual(len(attended), 14)
         self.assertEqual(attended | unattended, suite.OPTION1)
 
-    def test_option2_run_is_the_same_52_and_its_own_three(self):
+    def test_option2_run_is_the_same_52_and_its_own_four(self):
         run = lambda name: {cls.item_name(fn) for cls, fn in self.items() if suite.selected(name, cls, fn)}
         self.assertEqual(run("option2"), suite.OPTION1 | {"fwu.g3.busy_backup", "fwu.g1.reset_mid_copy",
-                                                           "fwu.g3.bt_reconnect", "fwu.g3.cdc_stall"})
-        self.assertEqual((len(run("option2-unattended")), len(run("option2-attended"))), (41, 14))
+                                                           "fwu.g3.bt_reconnect", "fwu.g3.held_reset_logging"})
+        self.assertEqual((len(run("option2-unattended")), len(run("option2-attended"))), (41, 15))
         self.assertEqual(run("option2-unattended") | run("option2-attended"), run("option2"))
         by_item = {fn.item: fn for _cls, fn in self.items()}
         self.assertTrue(all(2 in by_item[i].layouts for i in suite.OPTION2), "an option 2 item that layout 2 skips")
@@ -793,7 +818,7 @@ class SuiteShape(unittest.TestCase):
     def test_list(self):
         text = suite.list_cases()
         self.assertIn("fwu.g4.padding@ble", text)
-        self.assertEqual(len(text.splitlines()), 1 + 82 + 24)
+        self.assertEqual(len(text.splitlines()), 1 + 83 + 24)
 
 
 if __name__ == "__main__":

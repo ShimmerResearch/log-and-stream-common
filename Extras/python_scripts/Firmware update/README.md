@@ -82,7 +82,7 @@ python test_fw_update.py --list
 | `automated` | Every G1, G3 and G5 item that needs no operator |
 | `attended` | Every G1, G3 and G5 item that prompts the operator |
 | `option1` | The 52 items that verify option 1's own code (`option1-unattended`: the 38 with no operator; `option1-attended`: the 14 with one) |
-| `option2` | The same 52 and the three only copy-install has (`busy_backup`, `reset_mid_copy`, `bt_reconnect`), 55 items, on an option 2 build with `layout` 2 (`option2-unattended`: 41; `option2-attended`: 14) |
+| `option2` | The same 52 and the four only copy-install has (`busy_backup`, `reset_mid_copy`, `bt_reconnect`, `held_reset_logging`), 56 items, on an option 2 build with `layout` 2 (`option2-unattended`: 41; `option2-attended`: 15) |
 | `verdicts` | `fwu.g1.vos` and `fwu.g1.torn_record` |
 | `bluetooth` | The G4 items, over Classic and over BLE, and the G3 first-pass items again: on an option N + Bluetooth build |
 | `all` | Everything |
@@ -132,9 +132,9 @@ TAMP_BKP17R counts the settings reads that failed the flash error check (in mode
 
 The Bluetooth cases need an option N + Bluetooth build, which doesn't exist yet.
 
-## Two checks with an operator, not yet cases
+## Two checks with an operator
 
-Written from the code, not tried on a unit. Whoever runs the suite watches the unit through the ST-Link and says when to act.
+Written from the code, not tried on a unit. The first is not a case yet; the second is `held_reset_logging`. Whoever runs the suite watches the unit through the ST-Link and says when to act.
 
 **1. Option 1: the reset after End waits while the dock has the SD card.** Needs a unit with a working battery below 40 %, an SD card, USB-C, the ST-Link and the dock.
 
@@ -147,9 +147,11 @@ Written from the code, not tried on a unit. Whoever runs the suite watches the u
 
 Above 40 % the unit restarts as soon as USB-C is out, and nothing is tested: check the battery first.
 
-**2. Option 2: the restart for Bluetooth advertising that will not start waits for the USB drive, then for a recording.** Needs a unit with a working battery, an SD card and logging by button turned on. How to make advertising fail on purpose is still open (a test build, or a unit whose Bluetooth module is dead), and has to be settled first.
+**2. Option 2: a restart that must still run waits for a recording to end** (`held_reset_logging`). Needs a unit with a working battery, an SD card, the ST-Link, and logging by button turned on. The suite makes the restart due by writing one variable of the running firmware, so a real Bluetooth module failure is not tested.
 
-1. Plug USB-C in, wait for "ready". The suite uses the USB drive and causes the restart to be due.
-2. Part A: at "UNPLUG", pull USB-C. Expected: one restart about 10 s after the last use of the drive.
-3. Part B: the same, but after unplugging start logging with the button straight away, before those 10 s are up. Expected: no restart while it logs.
-4. At "STOP", stop logging with the button. Expected: one restart then, and the recording on the card is complete.
+1. Plug USB-C in, wait for the prompt.
+2. Unplug USB-C and start logging with the button. Say whether the LEDs show logging.
+3. Wait about 30 s. Expected: no restart.
+4. At the prompt, stop logging with the button and leave USB-C out. Expected: one restart soon after.
+5. At the prompt, plug USB-C back in. The suite checks that the recording is on the card.
+6. The same once more with the kind of restart that is dropped. Expected: no restart at all.

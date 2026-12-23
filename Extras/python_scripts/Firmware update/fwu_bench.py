@@ -864,6 +864,28 @@ def check_invariants(before: Snapshot, after: Snapshot, status: fwu.Status | Non
     return bad
 
 
+def elf_symbol(elf: bytes, name: str) -> int:
+    """The address of a symbol in a 32-bit little-endian ELF. Refuses a name found twice."""
+    if elf[:6] != b"\x7fELF\x01\x01":
+        raise fwu.FwuError("not a 32-bit little-endian ELF")
+    shoff, = struct.unpack_from("<I", elf, 32)
+    size, count = struct.unpack_from("<HH", elf, 46)
+    sections = [struct.unpack_from("<10I", elf, shoff + i * size) for i in range(count)]
+    found = set()
+    for sec in sections:
+        if sec[1] != 2:                      # SHT_SYMTAB
+            continue
+        strings = sections[sec[6]][4]
+        for at in range(sec[4], sec[4] + sec[5], 16):
+            st_name, value, _size, _info, _other, shndx = struct.unpack_from("<IIIBBH", elf, at)
+            begin = strings + st_name
+            if shndx and elf[begin:elf.index(b"\0", begin)] == name.encode():
+                found.add(value)
+    if len(found) != 1:
+        raise fwu.FwuError(f"{name}: found {len(found)} times in the ELF")
+    return found.pop()
+
+
 # --- the bench --------------------------------------------------------------------
 
 DEFAULT_BENCH_FILE = Path(r"C:\hil\fwu-bench.json")
@@ -1311,6 +1333,17 @@ class Bench:
         if len(data) != length:
             raise fwu.FwuError(f"read {len(data)} of {length} bytes at {addr:#010x}")
         return data
+
+    def symbol(self, name: str) -> int:
+        """The address of a byte variable of the build under test, from the ELF beside its hex."""
+        elf = Path(str(self.cfg.release_hex).replace("_combined.hex", ".elf"))
+        if elf.suffix != ".elf" or not elf.exists():
+            raise fwu.FwuError(f"no ELF beside {self.cfg.release_hex}: {name} cannot be found")
+        return elf_symbol(elf.read_bytes(), name)
+
+    def write_byte(self, addr: int, value: int) -> None:
+        """One byte of RAM, without stopping the unit."""
+        self._cli([*self._swd(), "-w8", f"{addr:#010x}", f"{value:#04x}"])
 
     def hard_reset(self) -> None:
         self._cli([*self._swd(), "-hardRst"])
