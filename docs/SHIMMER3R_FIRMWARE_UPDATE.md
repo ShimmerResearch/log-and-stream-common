@@ -742,12 +742,13 @@ sequence (`BootStage/boot_main.c`: change the two together) and of the
 firmware's platform hooks, and a host that updates as section 7.4 says. From
 each start state (updates, a failed update, an update confirmed after a
 two-start trial, abandoned and unfinished downloads, ST's bootloader with and
-without a flash, a page filled to the tidy-up point) it repeats one more step
+without a flash, the same image flashed twice through ST's bootloader, a
+page filled to the tidy-up point) it repeats one more step
 once for every single fault at every write, erase and hand-off step: a power
 cut or failed write of each kind, a reset, or one copy of a record or one image
 word becoming unreadable. It then checks that the unit ends on the newest good
 firmware, never starts a failed or older image, reports the truth, and takes
-the next update. CI runs bases up to length 1 (about 309,000 runs, about 2
+the next update. CI runs bases up to length 1 (about 352,000 runs, about 2
 minutes); `test_fwu_model 2` runs more history locally.
 
 ## 9. Decisions and pending items

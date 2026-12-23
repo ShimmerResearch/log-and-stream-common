@@ -24,7 +24,7 @@
  *
  * In CI (no arguments) it runs every base up to length 1 from an empty page,
  * and every act from a page filled to about the tidy-up point (place 448, the
- * "N" operation): about 309,000 runs, about 2 minutes. Longer bases (more
+ * "N" operation): about 352,000 runs, about 2 minutes. Longer bases (more
  * history before the fault) take much longer: "test_fwu_model 2" runs one
  * step more of each, and "test_fwu_model <len> <part> <parts>" splits a run
  * across processes. Environment: ACTS and ALPHA pick the acts and base
@@ -1198,6 +1198,44 @@ static void op(char c)
       }
       runFor(30);
       break;
+    case 'H': /* a new image flashed through ST's bootloader into the slot
+               * not running (the good firmware stays in the other), then
+               * the same image flashed again the same way: it must start
+               * whatever fault hit the first (no allowance) */
+    {
+      fwu_slot_t to = (runSlot == FWU_SLOT_A) ? FWU_SLOT_B : FWU_SLOT_A;
+      enterSt();
+      if (dev == D_ST)
+      {
+        v = nextV++;
+        putImage(v, false, to);
+        if (v > W.newestHealthy)
+        {
+          W.newestHealthy = v;
+        }
+        runFor(1);
+        reset(1);
+      }
+      runFor(30);
+      if (dev == D_RUN)
+      {
+        enterSt();
+      }
+      else
+      {
+        button = true;
+        reset(1);
+        runFor(1);
+      }
+      if (dev == D_ST)
+      {
+        putImage(nextV - 1, false, to); /* the same image */
+        runFor(1);
+        reset(1);
+      }
+      runFor(30);
+      break;
+    }
     case 'N': /* abandoned downloads until the page is nearly full */
       for (int g = 0; g < 400; g++)
       {
@@ -1461,7 +1499,7 @@ int main(int argc, char **argv)
   /* model <maxBaseLen> <fillTo> | model -v base act kind step quad keep */
   statusChk = getenv("STATUS") != 0;
   setvbuf(stdout, 0, _IOLBF, 1 << 16);
-  const char *acts = getenv("ACTS") ? getenv("ACTS") : "UXACSPIEQDYW";
+  const char *acts = getenv("ACTS") ? getenv("ACTS") : "UXACSPIEQDYWH";
   const char *alpha = getenv("ALPHA") ? getenv("ALPHA") : "UXACDR";
   /* without PREFIX: every base from an empty page, and again from a page
    * filled to about the tidy-up point (the "N" operation) */
