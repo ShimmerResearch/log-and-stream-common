@@ -35,8 +35,9 @@ static uint8_t *written; /* per 16-byte write unit */
 static uint32_t writes;
 static uint32_t erases;
 static uint32_t failWriteOnceAt; /* a write here fails once, leaving it erased */
-static uint32_t lieWriteOnceAt; /* a write here lands but reports a failure, once */
-static uint32_t failEraseAt; /* an erase of this page fails */
+static uint32_t lieWriteOnceAt;  /* a write here, and the next entry's, land but
+                                  * report a failure, once (both copies of a  record)  */
+static uint32_t failEraseAt;     /* an erase of this page fails */
 
 static bool inFlash(uint32_t addr, uint32_t len)
 {
@@ -69,9 +70,12 @@ static bool simWrite16(uint32_t addr, const void *src)
   written[off / 16U] = 1U;
   memcpy(&mem[off], src, 16U);
   writes++;
-  if (addr == lieWriteOnceAt)
+  if (lieWriteOnceAt != 0U && addr == lieWriteOnceAt)
   {
-    lieWriteOnceAt = 0U;
+    static int lies;
+    /* this entry, then the next one (the record's second copy) */
+    lieWriteOnceAt = (++lies < 2) ? addr + 16U : 0U;
+    lies = (lieWriteOnceAt == 0U) ? 0 : lies;
     return false;
   }
   return true;
@@ -262,7 +266,9 @@ static void jamNextEntry(void)
   fwu_state_t st;
 
   ShimFwu_scan(&flashOps, &store, &st);
+  /* both copies of the next record: one alone would still be written */
   written[(store.page + (uint32_t) store.nextEntry * 16U - FLASH_BASE_ADDR) / 16U] = 1U;
+  written[(store.page + (uint32_t) store.nextEntry * 16U - FLASH_BASE_ADDR) / 16U + 1U] = 1U;
 }
 
 /* Status byte n */
@@ -746,9 +752,11 @@ static void test_record_write_failure(void)
   testCase("test_record_write_failure");
   freshUnit();
   ShimFwu_scan(&flashOps, &store, &st);
-  /* the next entry reads as erased but will not program (a torn write) */
+  /* the next record's two entries read as erased but will not program (a
+   * torn write on both copies) */
   uint32_t entry = store.page + (uint32_t) store.nextEntry * 16U;
   written[(entry - FLASH_BASE_ADDR) / 16U] = 1U;
+  written[(entry - FLASH_BASE_ADDR) / 16U + 1U] = 1U;
   expectU("Start: the record will not write", startNew(FWU_LINK_USB), FWU_FLASH_ERROR);
   expectU("the boot stage is asked to compact", compactRequests, 1);
   freshUnit();
@@ -1218,7 +1226,7 @@ static void test_end_record_reads_back(void)
   freshUnit();
   expectU("Start", startWith(FWU_LINK_USB, crcNew), FWU_OK);
   expectU("data", sendBlocks(FWU_LINK_USB, imgNew), FWU_OK);
-  lieWriteOnceAt = nextEntryAddr();
+  lieWriteOnceAt = nextEntryAddr(); /* both copies */
   expectU("End: the INSTALL landed though the flash said not",
       ShimFwu_sessionEnd(FWU_LINK_USB), FWU_OK);
   readState(&st);

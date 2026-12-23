@@ -51,9 +51,9 @@ never sees that. In practice:
 
 - **A settings save** already runs with interrupts off (`InfoMem_update`), so
   nothing else runs during it from either slot: slot B adds nothing.
-- **The update records** are a handful of 16-byte writes per update (download
-  start, install, confirm, result). From slot B each holds off interrupts for
-  one write. Updates are refused while logging or streaming, so no sample is
+- **The update records** are a handful per update (download start, install,
+  confirm, result), each two 16-byte writes with a read-back after each
+  (section 4.1). From slot B each write holds off interrupts for one write. Updates are refused while logging or streaming, so no sample is
   at stake.
 - **The download itself** goes into the other slot, in the other bank, so it
   never stalls the running firmware.
@@ -105,22 +105,25 @@ fixed, new types take new values, and a record of an unknown type is skipped.
 ### 4.1 Pages and entries
 
 Each 8 KB page is 512 entries of 16 bytes, the unit the flash is written in.
-Entry 0 is the page header:
+**Everything on a page is stored twice**, in two flash writes side by side:
+the page header in entries 0 and 1, then each record in a pair of entries
+(2 and 3, 4 and 5, and so on). The header:
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 4 | magic `"FWU1"` (`0x31555746`) |
-| 4 | 2 | format, 1 |
+| 4 | 2 | format, 2 |
 | 6 | 2 | reserved, `0xFFFF` |
 | 8 | 4 | sequence number |
 | 12 | 4 | CRC-32 of bytes 0 to 11 |
 
-Entries 1 to 511 hold records, appended to the first erased entry:
+Entries 2 to 511 hold up to 255 records, each appended to the first pair with
+both entries erased:
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 1 | type |
-| 1 | 1 | format, 1 |
+| 1 | 1 | format, 2 |
 | 2 | 1 | slot: 0 none, 1 slot A, 2 slot B |
 | 3 | 1 | count: start attempts, or a result |
 | 4 | 4 | image CRC-32 |
@@ -129,6 +132,23 @@ Entries 1 to 511 hold records, appended to the first erased entry:
 
 Of two pages with a valid header, the one with the higher sequence number is
 current. An entry is written once between erases.
+
+**The two copies.** Each copy is read back as soon as it is written (from the
+flash: the firmware invalidates the instruction cache, which also serves data
+reads of flash, before a read that follows a write; the boot stage runs with
+no cache), and a write has worked when at least one copy reads back right,
+whatever the write itself reported. If neither does, the write fails as any
+failed write does (section 4.4). A reader uses whichever copy checks out (the
+chip's error check, then the format and the CRC) and skips a pair with
+neither; the list ends at the first pair with both entries erased. So one copy
+torn by a power cut, or damaged later, loses nothing. **Both copies of one
+record damaged** loses that record: known and accepted.
+
+**Format 2** is the paired layout. Pages written by development builds before
+it (format 1) read as invalid: no records, so the boot stage adopts the
+firmware it finds. Load the combined image onto such a unit (without a mass
+erase: the dock is not needed, and its mass erase also clears calibration and
+settings).
 
 ### 4.2 Record types
 
@@ -189,8 +209,10 @@ slot is **named** when the records say that slot holds that CRC.
 ### 4.4 Power cuts
 
 A write cut short by a power cut either fails the chip's error check on every
-later read, or reads back with a wrong CRC. Either way the entry is skipped and
-the record before it stands.
+later read, or reads back with a wrong CRC. A cut during a record's first copy
+means the second is never written: the pair is skipped and the record before
+it stands. A cut during the second copy leaves the first, which carries the
+record.
 
 **The order at Start: the erase, then the record.** Start erases the
 destination slot's first page (its vectors and header), and only then writes
@@ -206,8 +228,9 @@ order.
 
 A cut write might also leave an entry that reads back as erased, if only some of
 its error-check cells were programmed; whether the STM32U5 can do this is not
-confirmed. The scan then stops there, and the next write to that entry may be
-refused. The boot stage copes with any record that will not write: it compacts
+confirmed. With both copies so, the pair reads as blank: the scan stops there,
+the next write to that pair may be refused, and nothing is ever written past
+it (a failed pair that is not blank is stepped over instead). The boot stage copes with any record that will not write: it compacts
 once onto the other page and tries again, and if that fails too it writes
 nothing more at this reset and starts the best valid image (section 5). The
 firmware's own record writes then fail, so an update is refused (result 11)
@@ -230,16 +253,18 @@ rather than half recorded, and:
 
 ### 4.5 Compaction
 
-Only the boot stage compacts: when fewer than 32 entries are left, so the
-firmware always has room for a whole update, and when the firmware asked for it
+Only the boot stage compacts: when fewer than 64 entries (32 records) are
+left, so the firmware always has room for a whole update (Start answers 14
+with fewer than 16 entries, 8 records, left), and when the firmware asked for it
 after a record would not write. The request stays until a compaction has
 worked, so one cut short is tried again at the next reset. Both are skipped
 while the firmware is failing to get healthy (2 or more failed starts in a
 row), so a bad page is not erased at every start of a start loop. With neither
 page valid, the records start on page 1, or on page 2 if page 1 will not erase
 or take its header. A compaction erases the other page,
-writes the current state there as records, writes that page's header with the
-next sequence number (this is the commit), and then erases the old page. A
+writes the current state there as records (in pairs), writes that page's header
+with the next sequence number (this is the commit: its first copy is enough),
+and then erases the old page. A
 power cut before the header is written leaves the old page current; a cut
 after it leaves the new one current.
 
@@ -268,39 +293,19 @@ row the firmware has started without reaching the healthy point. In order:
    A new image starts with a clean count of failed starts: the count so far
    was the previous firmware's (often the crash loop the flash is meant to
    end), so the start limit below does not apply to the adoption.
-   **Unless a record could not be read.** A record written correctly can go
-   unreadable later (flash damage, not a power cut, which only tears the
-   record being written). An image the records do not name may then be one
-   they did name: the previous firmware, whose `ADOPT` was lost, or an image
-   that failed its trial, whose `REJECT` was lost. So when an entry was
-   skipped and the confirmed slot still holds its image, an unnamed image in
-   the other slot is kept as the fallback (`KNOWN`) and the confirmed
-   firmware starts, instead of a silent downgrade or a failed image coming
-   back. An image flashed through ST's bootloader (`0x09`, the button hold,
-   the start limit) is new whatever was lost, because the hand-off's marker
-   says so, and is adopted as before. One flashed into one slot with a debug
-   probe after a torn entry is kept as the fallback and not started: flash
-   both slots (the combined image) or erase the status pages too. The dock's
-   route mass-erases, so the records are gone and this does not arise.
 5. **The confirmed firmware:** start its slot if the image there is valid.
 6. **The fallback:** if the confirmed firmware is damaged, adopt and start the
    fallback.
 7. **Last resort:** a valid image the records reject is adopted (with no
    route: it is not an update) and started rather than nothing, so the
    records name a confirmed slot again and the unit can still be updated. A
-   good image is rejected only when a record about it could not be read; one
+   good image is rejected only when both copies of a record about it could
+   not be read; one
    that really fails keeps failing, and with external power the start limit
    then sends the unit to ST's bootloader. An image still downloading is
    never started this way.
 8. **Nothing valid:** ST's bootloader with external power; otherwise Stop mode
    until USB power, the dock or the button wakes the chip.
-
-**A page whose header went bad.** When neither status page has a valid
-header but one whose header was written still holds records that check out,
-those records are read. It cannot be an unfinished compaction, which leaves
-the old page valid, so it is a header that went unreadable later; without
-this every record would be lost, and an image that failed its trial could
-come back as new.
 
 **A record that will not write.** Steps 2, 3, 4 and 6 each write a record.
 If one will not write, the boot stage compacts once onto the other page and
@@ -725,8 +730,25 @@ never confirms and is rolled back, an abandoned download, a full flash from
 outside, a trial whose start cannot be recorded, 120 updates in a row through
 several compactions, a new image after a crash loop, `KNOWN` on the confirmed
 slot, a faulty page 1, a compaction request kept until it works, the records
-handed over, two valid pages, and a `TRIAL` or `CONFIRM` that cannot be read
-(with the other slot good, and erased).
+handed over, two valid pages, and a `TRIAL` or `CONFIRM` whose both copies
+cannot be read (with the other slot good, and erased). It also checks the
+pairs: either copy of every record and of the header lost, a cut between the
+two writes, a pair that will not program, and a format 1 page.
+
+[`Test/host/test_fwu_model.c`](../Test/host/test_fwu_model.c) is a fault
+simulator. It runs the real records, boot loop, image checks and session on a
+simulated flash and hand-off block, with a copy of the boot stage's start-up
+sequence (`BootStage/boot_main.c`: change the two together) and of the
+firmware's platform hooks, and a host that updates as section 7.4 says. From
+each start state (updates, a failed update, an update confirmed after a
+two-start trial, abandoned and unfinished downloads, ST's bootloader with and
+without a flash, a page filled to the tidy-up point) it repeats one more step
+once for every single fault at every write, erase and hand-off step: a power
+cut or failed write of each kind, a reset, or one copy of a record or one image
+word becoming unreadable. It then checks that the unit ends on the newest good
+firmware, never starts a failed or older image, reports the truth, and takes
+the next update. CI runs bases up to length 1 (about 309,000 runs, about 2
+minutes); `test_fwu_model 2` runs more history locally.
 
 ## 9. Decisions and pending items
 

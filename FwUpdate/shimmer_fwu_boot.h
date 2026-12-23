@@ -50,9 +50,6 @@ typedef struct
    * known. A trial on record for that slot was confirmed, even if its CONFIRM
    * cannot be read. */
   fwu_slot_t healthyTrialSlot;
-  /* the last reset came back from ST's bootloader (the hand-off's marker): an
-   * image the records do not name was flashed there, whatever they lost */
-  bool fromStBootloader;
 } fwu_boot_inputs_t;
 
 typedef enum

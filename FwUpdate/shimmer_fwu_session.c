@@ -315,7 +315,9 @@ fwu_result_code_t ShimFwu_sessionStart(fwu_link_t link, const uint8_t *args)
   {
     return done(FWU_REFUSED_BATTERY);
   }
-  if (store.nextEntry > FWU_ENTRIES_PER_PAGE - 8U)
+  /* room for a whole update's records before the next compaction: 8 records,
+   * each a pair of entries */
+  if (store.nextEntry > FWU_ENTRIES_PER_PAGE - 16U)
   {
     return done(FWU_RECORDS_FULL); /* the boot stage compacts at the next reset */
   }

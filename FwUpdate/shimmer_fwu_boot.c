@@ -163,22 +163,7 @@ fwu_boot_decision_t ShimFwu_decide(const fwu_state_t *state, const fwu_boot_inpu
   /* 4: a new image starts with a clean count. The failed starts so far were
    * the previous firmware's (a crash loop that the outside flash is meant to
    * end), so the loop limit is not applied here, and the boot stage clears the
-   * count before it starts the new image.
-   * Unless a record could not be read: an image they do not name may then be
-   * one they named (the previous firmware, or one that failed its trial), so
-   * beside a good confirmed image it is kept as the fallback, not started.
-   * One flashed through ST's bootloader is new, whatever was lost, and is
-   * adopted as before. */
-  if (state->entrySkipped && !in->fromStBootloader && state->confirmedSlot != FWU_SLOT_NONE)
-  {
-    fwu_slot_t confirmed = (fwu_slot_t) state->confirmedSlot;
-    fwu_slot_t other = ShimFwu_otherSlot(confirmed);
-
-    if (holdsNamed(state, in, confirmed) && holdsUnnamed(state, in, other))
-    {
-      return make(FWU_BOOT_KEEP_AS_FALLBACK, other, 0U);
-    }
-  }
+   * count before it starts the new image. */
   if (holdsUnnamed(state, in, FWU_SLOT_A))
   {
     if (holdsUnnamed(state, in, FWU_SLOT_B))
@@ -360,7 +345,6 @@ fwu_boot_decision_t ShimFwu_bootRun(const fwu_flash_ops_t *ops,
     in.trialBlocked = trialBlocked;
     in.recordsBlocked = recordsBlocked;
     in.healthyTrialSlot = run->healthyTrialSlot;
-    in.fromStBootloader = (run->outsideRoute == FWU_ROUTE_ST_BOOTLOADER);
 
     fwu_boot_decision_t d = ShimFwu_decide(state, &in);
     bool recordFailed = false;

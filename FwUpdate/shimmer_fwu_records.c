@@ -54,7 +54,57 @@ static fwu_slot_state_t *slotFor(fwu_state_t *state, uint8_t slot)
   return NULL;
 }
 
-static page_kind_t readHeader(const fwu_flash_ops_t *ops, uint32_t addr, uint32_t *sequence)
+/* Everything on a status page is stored twice, in two flash writes side by
+ * side. Each copy is read back: what reads back is what counts, whatever the
+ * write reported. The pair has been written when either copy is right. */
+static bool writePair(const fwu_flash_ops_t *ops, uint32_t addr, const void *src)
+{
+  bool good = false;
+
+  for (uint32_t i = 0U; i < 2U; i++)
+  {
+    uint8_t back[FWU_FLASH_WRITE_SIZE];
+    uint32_t at = addr + i * FWU_FLASH_WRITE_SIZE;
+
+    (void) ops->write16(at, src);
+    if (ops->read(at, back, sizeof(back)) && memcmp(back, src, sizeof(back)) == 0)
+    {
+      good = true;
+    }
+  }
+  return good;
+}
+
+typedef enum
+{
+  PAIR_BLANK, /* both entries erased: the end of the list */
+  PAIR_BAD,   /* written, and neither copy checks out: skipped */
+  PAIR_GOOD,  /* *rec holds the copy that checks out */
+} pair_kind_t;
+
+static pair_kind_t readPair(const fwu_flash_ops_t *ops, uint32_t addr, fwu_record_t *rec)
+{
+  pair_kind_t kind = PAIR_BLANK;
+
+  for (uint32_t i = 0U; i < 2U; i++)
+  {
+    bool readOk = ops->read(addr + i * FWU_FLASH_WRITE_SIZE, rec, sizeof(*rec));
+
+    if (readOk && isErased((const uint8_t *) rec, sizeof(*rec)))
+    {
+      continue;
+    }
+    if (readOk && rec->format == FWU_RECORD_FORMAT
+        && rec->recordCrc32 == ShimFwu_crc32(0U, (const uint8_t *) rec, RECORD_CRC_BYTES))
+    {
+      return PAIR_GOOD;
+    }
+    kind = PAIR_BAD; /* torn, damaged, or a format this code does not know */
+  }
+  return kind;
+}
+
+static page_kind_t readHeaderCopy(const fwu_flash_ops_t *ops, uint32_t addr, uint32_t *sequence)
 {
   fwu_page_header_t hdr;
 
@@ -75,21 +125,18 @@ static page_kind_t readHeader(const fwu_flash_ops_t *ops, uint32_t addr, uint32_
   return PAGE_VALID;
 }
 
-/* A page whose header is not valid still holds a record that checks out */
-static bool holdsGoodRecord(const fwu_flash_ops_t *ops, uint32_t page)
+/* The page header, from whichever copy checks out. Blank only if both are. */
+static page_kind_t readHeader(const fwu_flash_ops_t *ops, uint32_t addr, uint32_t *sequence)
 {
-  for (uint32_t entry = 1U; entry < FWU_ENTRIES_PER_PAGE; entry++)
-  {
-    fwu_record_t rec;
+  page_kind_t first = readHeaderCopy(ops, addr, sequence);
 
-    if (ops->read(page + entry * FWU_FLASH_WRITE_SIZE, &rec, sizeof(rec))
-        && rec.format == FWU_RECORD_FORMAT
-        && rec.recordCrc32 == ShimFwu_crc32(0U, (const uint8_t *) &rec, RECORD_CRC_BYTES))
-    {
-      return true;
-    }
+  if (first == PAGE_VALID)
+  {
+    return first;
   }
-  return false;
+  page_kind_t second = readHeaderCopy(ops, addr + FWU_FLASH_WRITE_SIZE, sequence);
+
+  return (second == PAGE_VALID || first == PAGE_BLANK) ? second : first;
 }
 
 static bool writeHeader(const fwu_flash_ops_t *ops, uint32_t addr, uint32_t sequence)
@@ -101,7 +148,7 @@ static bool writeHeader(const fwu_flash_ops_t *ops, uint32_t addr, uint32_t sequ
   hdr.reserved = 0xFFFFU;
   hdr.sequence = sequence;
   hdr.headerCrc32 = ShimFwu_crc32(0U, (const uint8_t *) &hdr, RECORD_CRC_BYTES);
-  return ops->write16(addr, &hdr);
+  return writePair(ops, addr, &hdr);
 }
 
 static void makeRecord(fwu_record_t *rec,
@@ -340,7 +387,7 @@ void ShimFwu_scan(const fwu_flash_ops_t *ops, fwu_store_t *store, fwu_state_t *s
   ShimFwu_stateInit(state);
   store->page = 0U;
   store->sequence = 0U;
-  store->nextEntry = 1U;
+  store->nextEntry = FWU_FIRST_RECORD_ENTRY;
 
   for (int i = 0; i < 2; i++)
   {
@@ -348,19 +395,6 @@ void ShimFwu_scan(const fwu_flash_ops_t *ops, fwu_store_t *store, fwu_state_t *s
     if (kind[i] == PAGE_VALID && (current < 0 || seq[i] > seq[current]))
     {
       current = i;
-    }
-  }
-  /* No valid page, but one whose header went bad after it was written still
-   * holds good records: read them, rather than lose every record (an
-   * unfinished compaction leaves the old page valid, so it is not this). With
-   * two such pages, which cannot happen without two faults, page 1's. */
-  for (int i = 0; i < 2 && current < 0; i++)
-  {
-    if (kind[i] == PAGE_INVALID && holdsGoodRecord(ops, pageAddr[i]))
-    {
-      current = i;
-      seq[i] = 1U;
-      state->entrySkipped = true;
     }
   }
   if (current < 0)
@@ -372,27 +406,20 @@ void ShimFwu_scan(const fwu_flash_ops_t *ops, fwu_store_t *store, fwu_state_t *s
   store->sequence = seq[current];
 
   uint16_t entry;
-  for (entry = 1U; entry < FWU_ENTRIES_PER_PAGE; entry++)
+  for (entry = FWU_FIRST_RECORD_ENTRY; entry < FWU_ENTRIES_PER_PAGE; entry += 2U)
   {
     fwu_record_t rec;
-    uint32_t addr = store->page + (uint32_t) entry * FWU_FLASH_WRITE_SIZE;
+    pair_kind_t pair
+        = readPair(ops, store->page + (uint32_t) entry * FWU_FLASH_WRITE_SIZE, &rec);
 
-    if (!ops->read(addr, &rec, sizeof(rec)))
-    {
-      state->entrySkipped = true;
-      continue; /* torn: the chip's error check failed */
-    }
-    if (isErased((const uint8_t *) &rec, sizeof(rec)))
+    if (pair == PAIR_BLANK)
     {
       break;
     }
-    if (rec.format != FWU_RECORD_FORMAT
-        || rec.recordCrc32 != ShimFwu_crc32(0U, (const uint8_t *) &rec, RECORD_CRC_BYTES))
+    if (pair == PAIR_GOOD)
     {
-      state->entrySkipped = true;
-      continue; /* torn, or a format this code does not know */
+      ShimFwu_apply(state, &rec);
     }
-    ShimFwu_apply(state, &rec);
   }
   store->nextEntry = entry;
 }
@@ -427,7 +454,7 @@ bool ShimFwu_append(const fwu_flash_ops_t *ops,
     }
     store->page = first;
     store->sequence = 1U;
-    store->nextEntry = 1U;
+    store->nextEntry = FWU_FIRST_RECORD_ENTRY;
   }
   if (store->nextEntry >= FWU_ENTRIES_PER_PAGE)
   {
@@ -436,8 +463,19 @@ bool ShimFwu_append(const fwu_flash_ops_t *ops,
 
   makeRecord(&rec, type, slot, count, imageCrc, imageLength);
   uint32_t addr = store->page + (uint32_t) store->nextEntry * FWU_FLASH_WRITE_SIZE;
-  store->nextEntry++;
-  return ops->write16(addr, &rec);
+  if (writePair(ops, addr, &rec))
+  {
+    store->nextEntry += 2U;
+    return true;
+  }
+  /* neither copy is right. A pair that is not blank is stepped over (the
+   * reader skips it); a blank one, which will not program, stays where it is:
+   * the reader stops at it, so nothing may be written past it */
+  if (readPair(ops, addr, &rec) != PAIR_BLANK)
+  {
+    store->nextEntry += 2U;
+  }
+  return false;
 }
 
 /* Writes one record of a compaction at *entry */
@@ -453,8 +491,8 @@ static bool putRecord(const fwu_flash_ops_t *ops,
   fwu_record_t rec;
 
   makeRecord(&rec, type, slot, count, crc, length);
-  bool ok = ops->write16(page + (uint32_t) (*entry) * FWU_FLASH_WRITE_SIZE, &rec);
-  (*entry)++;
+  bool ok = writePair(ops, page + (uint32_t) (*entry) * FWU_FLASH_WRITE_SIZE, &rec);
+  (*entry) += 2U;
   return ok;
 }
 
@@ -479,7 +517,7 @@ static bool
 compactInto(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_state_t *state, uint32_t target)
 {
   uint32_t oldPage = store->page;
-  uint16_t entry = 1U;
+  uint16_t entry = FWU_FIRST_RECORD_ENTRY;
   bool ok;
 
   ok = ops->erasePage(target);

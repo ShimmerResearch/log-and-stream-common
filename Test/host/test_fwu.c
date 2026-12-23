@@ -45,6 +45,7 @@ static int simOpsLeft = -1; /* ops before the power cut; -1 = never */
 static bool simPowerOff;
 static bool simWritesFail; /* every write reports an error and changes nothing */
 static uint32_t simEraseFailAt; /* an erase of this page fails and changes nothing */
+static uint32_t simLiesLeft; /* the next writes land but report a failure */
 static tear_mode_t simTear = TEAR_ECC;
 static uint32_t simOps;
 
@@ -57,6 +58,7 @@ static void simReset(void)
   simPowerOff = false;
   simWritesFail = false;
   simEraseFailAt = 0U;
+  simLiesLeft = 0U;
   simOps = 0U;
 }
 
@@ -124,6 +126,11 @@ static bool simWrite16(uint32_t addr, const void *src)
     return false;
   }
   memcpy(&simMem[off], src, FWU_FLASH_WRITE_SIZE);
+  if (simLiesLeft != 0U)
+  {
+    simLiesLeft--;
+    return false;
+  }
   return true;
 }
 
@@ -419,7 +426,7 @@ static void test_update_replays(void)
   expectU("slot A (the old firmware) is the fallback", state.slot[0].status, FWU_SLOT_FALLBACK);
   expectX("with the old image", state.slot[0].crc, CRC_OLD);
   expectU("result", state.lastResult, FWU_RESULT_SUCCESS);
-  expectU("next entry after 7 records", store.nextEntry, 8U);
+  expectU("next entry after 7 records", store.nextEntry, FWU_FIRST_RECORD_ENTRY + 2U * 7U);
 }
 
 static void test_records_name_images(void)
@@ -488,7 +495,10 @@ static void test_torn_record_write(void)
 
       ShimFwu_scan(ops, &store, &state);
       expectTrue("torn record ignored, the ones before stand", statesEqual(&state, &before));
-      expectU("next write goes after the torn entry", store.nextEntry, k + 2U);
+      /* the cut lands on the first copy, so neither is written: the pair is
+       * skipped */
+      expectU("next write goes after the torn pair", store.nextEntry,
+          FWU_FIRST_RECORD_ENTRY + 2U * (k + 1U));
 
       expectTrue("append after a torn entry", appendStep(&store, &updateSteps[k]));
       applyStep(&before, &updateSteps[k]);
@@ -530,11 +540,12 @@ static void test_page_full_refuses(void)
   testCase("test_page_full_refuses");
   simReset();
   ShimFwu_scan(ops, &store, &state);
-  for (uint32_t i = 1U; i < FWU_ENTRIES_PER_PAGE; i++)
+  /* 255 records, each a pair of entries after the header's two */
+  for (uint32_t i = FWU_FIRST_RECORD_ENTRY; i < FWU_ENTRIES_PER_PAGE; i += 2U)
   {
     if (!ShimFwu_append(ops, &store, FWU_REC_RESULT, FWU_SLOT_NONE, FWU_RESULT_NONE, 0U, 0U))
     {
-      expectU("only the last entry may fail", i, FWU_ENTRIES_PER_PAGE);
+      expectU("no record before the page is full may fail", i, FWU_ENTRIES_PER_PAGE);
     }
   }
   expectFalse("a full page refuses",
@@ -1516,12 +1527,14 @@ static void test_two_valid_pages(void)
   expectTrue("the old page erased", erased);
 }
 
-/* The entry last appended becomes unreadable (its error check fails) */
+/* The record last appended becomes unreadable: both of its copies fail the
+ * error check (one copy alone loses nothing) */
 static void loseLastRecord(const fwu_store_t *store)
 {
-  uint32_t addr = store->page + (uint32_t) (store->nextEntry - 1U) * FWU_FLASH_WRITE_SIZE;
+  uint32_t addr = store->page + (uint32_t) (store->nextEntry - 2U) * FWU_FLASH_WRITE_SIZE;
 
   simEccBad[(addr - SIM_BASE) / FWU_FLASH_WRITE_SIZE] = true;
+  simEccBad[(addr - SIM_BASE) / FWU_FLASH_WRITE_SIZE + 1U] = true;
 }
 
 /* One unreadable TRIAL or CONFIRM must not stop good firmware starting
@@ -1727,113 +1740,104 @@ static void test_lost_record_conditions(void)
   expectU("A still confirmed", s.confirmedSlot, FWU_SLOT_A);
 }
 
-/* Entry `entry` of the current page becomes unreadable (0 = its header) */
-static void loseEntry(const fwu_store_t *store, uint32_t entry)
-{
-  uint32_t addr = store->page + entry * FWU_FLASH_WRITE_SIZE;
-
-  simEccBad[(addr - SIM_BASE) / FWU_FLASH_WRITE_SIZE] = true;
-}
-
-/* A record written correctly that later goes unreadable must not make an
- * image the records named look new: it is kept as the fallback beside the
- * confirmed firmware, not adopted and started (review of the frozen code,
- * 22 December 2026). One flashed through ST's bootloader is still adopted. */
-static void test_lost_record_keeps_fallback(void)
+/* Every record and the page header are stored twice, side by side: one copy
+ * damaged or torn loses nothing (the record design of 23 December 2026) */
+static void test_record_pairs(void)
 {
   fwu_store_t store;
-  fwu_state_t s;
+  fwu_state_t state;
+  fwu_state_t expect;
 
-  testCase("test_lost_record_keeps_fallback");
-  bootCompactRequested = false;
-  bootPendingRecord = 0U;
-  bootHealthyTrialSlot = FWU_SLOT_NONE;
-  adoptRoute = FWU_ROUTE_DOCK;
+  testCase("test_record_pairs");
 
-  /* the previous firmware's ADOPT lost after an update: no silent downgrade */
-  simReset();
-  ShimFwu_scan(ops, &store, &s);
-  for (uint32_t i = 0U; i < UPDATE_STEPS; i++)
-  {
-    appendStep(&store, &updateSteps[i]);
-  }
-  loseEntry(&store, 2U); /* updateSteps[1], the ADOPT of A */
-  slotImage[0] = CRC_OLD;
-  slotImage[1] = CRC_NEW;
-  expectU("ADOPT lost: the confirmed B starts", bootOnce(&store, false, 0U), FWU_BOOT_START);
-  expectU("B, not the previous firmware", running, FWU_SLOT_B);
-  ShimFwu_scan(ops, &store, &s);
-  expectU("A kept as the fallback", s.slot[0].status, FWU_SLOT_FALLBACK);
-  expectU("B still confirmed", s.confirmedSlot, FWU_SLOT_B);
-
-  /* after a compaction the page holds the ADOPT of A and the REJECT of the
-   * image that failed its trial in B: the REJECT lost */
-  for (int power = 0; power < 2; power++)
+  /* either copy of every record, and of the header, unreadable */
+  for (uint32_t copy = 0U; copy < 2U; copy++)
   {
     simReset();
-    ShimFwu_scan(ops, &store, &s);
-    ShimFwu_append(ops, &store, FWU_REC_ADOPT, FWU_SLOT_A, 0U, CRC_OLD, LEN_OLD);
-    ShimFwu_append(ops, &store, FWU_REC_REJECT, FWU_SLOT_B, 0U, CRC_NEW, LEN_NEW);
-    loseLastRecord(&store);
-    slotImage[0] = CRC_OLD;
-    slotImage[1] = CRC_NEW;
-    expectU("REJECT lost: the confirmed A starts",
-        bootOnce(&store, power != 0, 0U), FWU_BOOT_START);
-    expectU("A, not the image that failed its trial", running, FWU_SLOT_A);
+    ShimFwu_scan(ops, &store, &state);
+    ShimFwu_stateInit(&expect);
+    for (uint32_t i = 0U; i < UPDATE_STEPS; i++)
+    {
+      appendStep(&store, &updateSteps[i]);
+      applyStep(&expect, &updateSteps[i]);
+    }
+    uint32_t page = store.page, next = store.nextEntry;
+    for (uint32_t e = copy; e < next; e += 2U)
+    {
+      simEccBad[(page + e * FWU_FLASH_WRITE_SIZE - SIM_BASE) / FWU_FLASH_WRITE_SIZE] = true;
+    }
+    ShimFwu_scan(ops, &store, &state);
+    expectU(copy ? "second copies lost: the page stands" : "first copies lost: the page stands",
+        store.page, page);
+    expectTrue("every record stands", statesEqual(&state, &expect));
+    expectU("and the next record goes after them", store.nextEntry, next);
   }
 
-  /* the page's header lost: its records are still read */
+  /* a power cut between the two writes: the first copy carries the record */
   simReset();
-  ShimFwu_scan(ops, &store, &s);
-  ShimFwu_append(ops, &store, FWU_REC_REJECT, FWU_SLOT_A, 0U, CRC_OLD, LEN_OLD);
-  ShimFwu_append(ops, &store, FWU_REC_ADOPT, FWU_SLOT_B, 0U, CRC_NEW, LEN_NEW);
-  loseEntry(&store, 0U);
-  slotImage[0] = CRC_OLD;
-  slotImage[1] = CRC_NEW;
-  ShimFwu_scan(ops, &store, &s);
-  expectU("header lost: the records still read", s.confirmedSlot, FWU_SLOT_B);
-  expectU("A still rejected", s.slot[0].status, FWU_SLOT_REJECTED);
-  expectU("the confirmed B starts", bootOnce(&store, false, 0U), FWU_BOOT_START);
-  expectU("B, not the rejected A", running, FWU_SLOT_B);
+  ShimFwu_scan(ops, &store, &state);
+  ShimFwu_stateInit(&expect);
+  appendStep(&store, &updateSteps[0]);
+  applyStep(&expect, &updateSteps[0]);
+  simOpsLeft = 1; /* the second copy's write is cut */
+  expectTrue("cut after the first copy: written", appendStep(&store, &updateSteps[1]));
+  applyStep(&expect, &updateSteps[1]);
+  simPowerOn();
+  ShimFwu_scan(ops, &store, &state);
+  expectTrue("and it replays", statesEqual(&state, &expect));
+  expectU("after two pairs", store.nextEntry, FWU_FIRST_RECORD_ENTRY + 4U);
 
-  /* a torn entry left by a power cut, then a new image flashed into A only */
-  for (int viaSt = 0; viaSt < 2; viaSt++)
+  /* both copies land but the flash reports a failure: what reads back counts */
+  simReset();
+  ShimFwu_scan(ops, &store, &state);
+  ShimFwu_stateInit(&expect);
+  appendStep(&store, &updateSteps[0]);
+  applyStep(&expect, &updateSteps[0]);
+  simLiesLeft = 2U;
+  expectTrue("both writes report failure, both read back: written",
+      appendStep(&store, &updateSteps[1]));
+  applyStep(&expect, &updateSteps[1]);
+  ShimFwu_scan(ops, &store, &state);
+  expectTrue("and it replays", statesEqual(&state, &expect));
+
+  /* a pair that will not program at all stays where it is: the reader stops
+   * at a blank pair, so nothing may be written past it */
+  simReset();
+  ShimFwu_scan(ops, &store, &state);
+  appendStep(&store, &updateSteps[0]);
+  uint32_t q = (store.page + (uint32_t) store.nextEntry * FWU_FLASH_WRITE_SIZE - SIM_BASE)
+      / FWU_FLASH_WRITE_SIZE;
+  simWritten[q] = true;
+  simWritten[q + 1U] = true;
+  expectFalse("a pair that will not program", appendStep(&store, &updateSteps[1]));
+  expectU("is not stepped over", store.nextEntry, FWU_FIRST_RECORD_ENTRY + 2U);
+  ShimFwu_scan(ops, &store, &state);
+  expectU("the reader stops there too", store.nextEntry, FWU_FIRST_RECORD_ENTRY + 2U);
+
+  /* a page of format 1 (development builds before the pairs) reads as no
+   * records, so the firmware found is adopted */
+  simReset();
   {
-    simReset();
-    ShimFwu_scan(ops, &store, &s);
-    ShimFwu_append(ops, &store, FWU_REC_KNOWN, FWU_SLOT_A, 0U, CRC_OLD, LEN_OLD);
-    ShimFwu_append(ops, &store, FWU_REC_ADOPT, FWU_SLOT_B, 0U, CRC_NEW, LEN_NEW);
-    ShimFwu_append(ops, &store, FWU_REC_RESULT, FWU_SLOT_NONE, 1U, 0U, 0U);
-    loseLastRecord(&store);
-    slotImage[0] = 0x99999999UL;
-    slotImage[1] = CRC_NEW;
-    adoptRoute = viaSt ? FWU_ROUTE_ST_BOOTLOADER : FWU_ROUTE_DOCK;
-    if (viaSt)
-    {
-      expectU("through ST's bootloader: the new image is adopted",
-          bootOnce(&store, false, 0U), FWU_BOOT_ADOPT_AND_START);
-      expectU("A", running, FWU_SLOT_A);
-    }
-    else
-    {
-      expectU("without the marker: kept as the fallback, B starts",
-          bootOnce(&store, false, 0U), FWU_BOOT_START);
-      expectU("B", running, FWU_SLOT_B);
-    }
+    fwu_page_header_t hdr;
+    hdr.magic = FWU_PAGE_MAGIC;
+    hdr.format = 1U;
+    hdr.reserved = 0xFFFFU;
+    hdr.sequence = 1U;
+    hdr.headerCrc32 = ShimFwu_crc32(0U, (const uint8_t *) &hdr, 12U);
+    simWrite16(FWU_STATUS_PAGE1_ADDR, &hdr);
+    fwu_record_t r;
+    r.type = FWU_REC_ADOPT;
+    r.format = 1U;
+    r.slot = FWU_SLOT_A;
+    r.count = 0U;
+    r.imageCrc32 = CRC_OLD;
+    r.imageLength = LEN_OLD;
+    r.recordCrc32 = ShimFwu_crc32(0U, (const uint8_t *) &r, 12U);
+    simWrite16(FWU_STATUS_PAGE1_ADDR + FWU_FLASH_WRITE_SIZE, &r);
   }
-  adoptRoute = FWU_ROUTE_DOCK;
-
-  /* with no record lost, an image flashed from outside without the marker is
-   * still adopted (the debug-probe flash of one slot) */
-  simReset();
-  ShimFwu_scan(ops, &store, &s);
-  ShimFwu_append(ops, &store, FWU_REC_KNOWN, FWU_SLOT_A, 0U, CRC_OLD, LEN_OLD);
-  ShimFwu_append(ops, &store, FWU_REC_ADOPT, FWU_SLOT_B, 0U, CRC_NEW, LEN_NEW);
-  slotImage[0] = 0x99999999UL;
-  slotImage[1] = CRC_NEW;
-  expectU("clean records: the new image is adopted",
-      bootOnce(&store, false, 0U), FWU_BOOT_ADOPT_AND_START);
-  expectU("A", running, FWU_SLOT_A);
+  ShimFwu_scan(ops, &store, &state);
+  expectU("a format 1 page is not current", store.page, 0U);
+  expectU("no record read", state.confirmedSlot, FWU_SLOT_NONE);
 }
 
 int main(void)
@@ -1845,6 +1849,7 @@ int main(void)
   test_layout();
   test_blank_flash();
   test_update_replays();
+  test_record_pairs();
   test_records_name_images();
   test_torn_record_write();
   test_first_page_creation_cut();
@@ -1868,7 +1873,6 @@ int main(void)
   test_two_valid_pages();
   test_lost_record();
   test_lost_record_conditions();
-  test_lost_record_keeps_fallback();
   return hostTestReport("fwu");
 }
 
