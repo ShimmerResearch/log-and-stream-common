@@ -79,7 +79,7 @@ BOOT_LOOP_LIMIT = 10        # starts in a row without getting healthy, then ST's
 # --- records (section 4) --------------------------------------------------------
 
 PAGE_MAGIC = 0x31555746     # "FWU1"
-RECORD_FORMAT = 2           # PROVISIONAL until the firmware with paired records is committed
+RECORD_FORMAT = 2           # 2: header and records stored in pairs (1 was single entries)
 ENTRY = 16
 ENTRIES = fwu.PAGE_SIZE // ENTRY    # places of 16 bytes; the header and every record take two
 FIRST_RECORD = 2

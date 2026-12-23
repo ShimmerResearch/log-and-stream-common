@@ -112,7 +112,7 @@ If none of these brings the unit back, the run stops and reports it out of servi
 
 TAMP_BKP17R counts the settings reads that failed the flash error check (in modes 3 and 5, the pulses), so `settings_cut` also shows whether a reset can tear a write. `settings_bad_block`, `settings_cut`, `bt_reboot` and `bt_module_restart` cover two faults found by review on 22 Dec 2026. `settings_cut` also covers a page written only part-way: the blocks after the cut read blank, with no flash error. Both options write blocks 1 to 31 and then block 0, so a cut leaves the defaults or the whole new settings.
 
-**The boot model** (`replay` and `predict` in `fwu_bench.py`) follows the approved record design of 23 Dec 2026 (every record stored twice; not yet compared with the committed firmware, and the record format number is provisional), one record and one decision at a time. The model before it was compared with both options' C code, built for the PC, on random record histories with records lost.
+**The boot model** (`replay` and `predict` in `fwu_bench.py`) follows the approved record design of 23 Dec 2026 (every record stored twice), one record and one decision at a time. It was compared with option 1's C code (common `15e4f59`; option 2's is not final yet), built for the PC, on random record histories with records lost.
 
 **What the suite does not test:** a very slow SD card, a flash error interrupt that arrives late (unless `settings_cut`'s sweep provokes one), a power loss within microseconds of a trial start, and the option bytes (watchdog and write protection), which it never changes.
 

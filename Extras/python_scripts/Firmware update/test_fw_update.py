@@ -873,7 +873,8 @@ class G1BootStage(BenchCase):
         rec = b.read_records()
         seq0 = rec.current.seq if rec.current else None
         n = 0
-        while rec.current is not None and rec.current.free >= fb.COMPACT_BELOW + 16 and n < 90:
+        # an update writes two records (4 places) before the reset, at which the boot stage compacts
+        while rec.current is not None and rec.current.free >= fb.COMPACT_BELOW + 4 and n < 90:
             cap = b.capability()
             img = self.newer(cap) if n % 2 == 0 else b.release_for(cap)
             _, out = self.update_usb(img, allow_older=n % 2 == 1)
@@ -881,6 +882,7 @@ class G1BootStage(BenchCase):
             rec = b.read_records()
             n += 1
         b.say(f"{n} updates; {rec.current.free if rec.current else '?'} places left in the current page")
+        seq1 = rec.current.seq if rec.current else 0
         cap = b.capability()
         img = self.newer(cap) if n % 2 == 0 else b.release_for(cap)
         self.send_no_end(img, allow_older=n % 2 == 1)
@@ -896,6 +898,7 @@ class G1BootStage(BenchCase):
         rec = b.read_records()
         b.say(rec.text(b.cfg.layout))
         self.assertIsNotNone(rec.current, "no current page after the compaction")
+        self.assertGreater(rec.current.seq, seq1, "the records were not compacted: nothing was tested")
         b.ev.log("compaction", seq_before=seq0, seq_after=rec.current.seq, updates=n)
         self.assert_invariants(out.status, changed={1, 2, 3})
 

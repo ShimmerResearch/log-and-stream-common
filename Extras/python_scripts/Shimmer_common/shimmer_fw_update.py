@@ -83,7 +83,7 @@ ROUTE_NONE, ROUTE_USB, ROUTE_BT, ROUTE_ST_BOOTLOADER, ROUTE_DOCK = range(5)
 RUNNING_CONFIRMED, RUNNING_TRIAL, RUNNING_UNKNOWN = 0, 1, 2
 
 # The floor per layout, as shimmer_fwu_session.h has it (FWU_MIN_IMAGE_VERSION): v1.01.031 for
-# both, decided 22 Dec 2026 (option 1 common b9016c5, option 2 common 4154781).
+# both, decided 22 Dec 2026 (option 1 common 15e4f59, option 2 common 4154781).
 FLOORS = {LAYOUT_AB: (1, 1, 31), LAYOUT_COPY_INSTALL: (1, 1, 31)}
 FLOOR = FLOORS[LAYOUT_AB]
 
