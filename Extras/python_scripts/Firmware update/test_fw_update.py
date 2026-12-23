@@ -2553,6 +2553,7 @@ class G5Recovery(BenchCase):
     def test_dock_regression(self):
         """Dock update (mass erase), then config restore: the unit runs; config and calibration back."""
         b = self.bench
+        b.ev.save("infomem_saved.bin", b.infomem_to_write())   # the dock route erases it
         b.prompt(f"Dock the unit and run a dock firmware update in Consensys with {b.cfg.release_hex}, "
                  "then restore its configuration and calibration. Undock, plug USB-C in, press Enter.")
         self.assertTrue(b.wait_usb(True))
