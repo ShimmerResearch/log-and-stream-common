@@ -459,6 +459,15 @@ checks, in order:
 > MCU's own reading, so a fault in the MCU's battery path or reference fails
 > `0015` as well, with a good ADS7028.
 
+> **Disconnect the ADC test rig, the one that drives the expansion inputs,
+> before running this test.** On a board whose AVDD pin is open, the rig's
+> signals seem to power the chip in part, so its readings and the failure
+> reported change from run to run. In ten runs on two such boards, all with
+> the rig connected, two runs did not detect the chip and the other eight read
+> from 46 % low to 24 % high. All ten failed, but the closest was 16 % out, and
+> a run could land inside the 5 % limit and pass. This is not the rig that
+> `S3R_TEST_0024` looks for (§5.2), which that test needs.
+
 > **Before DEV-1867 this test read `SYSTEM_STATUS` once and printed only
 > `PASS: ADS7028`.** A board with the ADS7028's AVDD pin open passed, because
 > the chip was powered through its other pins. On the unit that showed this it
