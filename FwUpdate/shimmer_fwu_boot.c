@@ -324,8 +324,16 @@ static bool writePendingRecord(const fwu_flash_ops_t *ops,
     if (in->appValid && in->appCrc == state->trialCrc
         && (state->trialCrc & 0xFFFFU) == (pending & 0xFFFFU))
     {
-      return record(ops, store, FWU_REC_CONFIRM, FWU_LOC_APP, 0U,
+      /* written twice, as the firmware does (shimmer_fwu_session.c): the
+       * repeat is a spare, and its failure changes nothing */
+      if (!record(ops, store, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, state->trialCrc,
+              state->trialLength))
+      {
+        return false;
+      }
+      (void) record(ops, store, FWU_REC_CONFIRM, FWU_LOC_APP, 0U,
           state->trialCrc, state->trialLength);
+      return true;
     }
   }
   else if (tag == FWU_PENDING_RESULT)

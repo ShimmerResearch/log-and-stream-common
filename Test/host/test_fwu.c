@@ -1578,7 +1578,7 @@ static void test_lost_records(void)
   }
 
   /* the ADOPT of a rolled-back unit unreadable: the image in the app slot is
-   * taken back as the confirmed firmware, and the records say so again */
+   * still the confirmed firmware (its backup's BACKUP_START names it) */
   {
     fwu_store_t store;
     fwu_state_t s;
@@ -1586,7 +1586,9 @@ static void test_lost_records(void)
     buildRolledBack(&store, false);
     ShimFwu_scan(ops, &store, &s);
     simEccBad[(store.page - SIM_BASE) / FWU_FLASH_WRITE_SIZE + 1U] = true; /* the ADOPT */
-    expectU("taken back", bootOnce(&store, false, 0U), FWU_BOOT_ADOPT_AND_START);
+    /* the backup's BACKUP_START names the image that was confirmed when it
+     * was made, so the records still confirm it: a plain start */
+    expectU("still confirmed by its backup", bootOnce(&store, false, 0U), FWU_BOOT_START);
     ShimFwu_scan(ops, &store, &s);
     expectTrue("confirmed again", s.confirmedValid && s.confirmedCrc == CRC_OLD);
     expectU("then a plain start", bootOnce(&store, false, 0U), FWU_BOOT_START);
@@ -1796,6 +1798,147 @@ static void test_lost_record_extra(void)
   ShimFwu_scan(ops, &store, &s);
   expectFalse("B: F is not confirmed", s.confirmedValid && s.confirmedCrc == CRC_F);
   expectFalse("B: NEW is not confirmed", s.confirmedValid && s.confirmedCrc == CRC_NEW);
+}
+
+/* Records of one type on the current page */
+static int countRecords(fwu_store_t *store, fwu_rec_type_t type)
+{
+  fwu_state_t s;
+  int n = 0;
+
+  ShimFwu_scan(ops, store, &s);
+  for (uint16_t slot = 1U; slot < store->nextSlot; slot++)
+  {
+    fwu_record_t r;
+    memcpy(&r, &simMem[store->page - SIM_BASE + (uint32_t) slot * FWU_FLASH_WRITE_SIZE],
+        sizeof(r));
+    if (r.type == (uint8_t) type)
+    {
+      n++;
+    }
+  }
+  return n;
+}
+
+/* Last review, four faults with one unreadable record word each (found by the
+ * fault simulator, test_fwu_model) */
+static void test_last_review_faults(void)
+{
+  fwu_store_t store;
+  fwu_state_t s;
+  fwu_state_t st;
+  fwu_boot_run_t run;
+  const uint32_t CRC_B = 0x44444444UL;
+
+  testCase("test_last_review_faults");
+
+  /* 1: an image flashed from outside and backed up, its ADOPT then lost: its
+   * BACKUP_START names it as the confirmed image, and the older firmware the
+   * records named before is not copied over it */
+  adoptedUnit(&store);
+  firmwareDownload(&store, CRC_NEW, true);
+  bootOnce(&store, false, 0U);
+  ShimFwu_append(ops, &store, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
+  bootOnce(&store, false, 0U);
+  appImage = CRC_B;
+  appLen = LEN_OLD;
+  expectU("1: B adopted", bootOnce(&store, false, 0U), FWU_BOOT_ADOPT_AND_START);
+  ShimFwu_append(ops, &store, FWU_REC_BACKUP_START, FWU_LOC_AREA1, 0U, CRC_B, LEN_OLD);
+  ShimFwu_append(ops, &store, FWU_REC_BACKUP_DONE, FWU_LOC_AREA1, 0U, CRC_B, LEN_OLD);
+  areaImage[0] = CRC_B;
+  expectTrue("1: B's ADOPT lost", loseRecord(&store, FWU_REC_ADOPT, CRC_B));
+  copies = 0;
+  expectU("1: B starts", bootOnce(&store, false, 0U), FWU_BOOT_START);
+  expectX("1: B still runs", appImage, CRC_B);
+  expectU("1: nothing copied over it", copies, 0);
+
+  /* 2: the status page's header unreadable while a bad image is on trial:
+   * the page is still used (its first record is valid), and the trial is
+   * rolled back */
+  adoptedUnit(&store);
+  firmwareDownload(&store, CRC_NEW, true);
+  bootOnce(&store, false, 0U); /* trial start 1 */
+  ShimFwu_scan(ops, &store, &s);
+  simEccBad[(store.page - SIM_BASE) / FWU_FLASH_WRITE_SIZE] = true; /* the header */
+  for (int reset = 0; reset < 4; reset++)
+  {
+    bootOnce(&store, false, 0U);
+  }
+  expectX("2: header lost: the old firmware back", appImage, CRC_OLD);
+  ShimFwu_scan(ops, &store, &s);
+  expectFalse("2: the bad image not confirmed", s.confirmedValid && s.confirmedCrc == CRC_NEW);
+
+  /* 3: a compaction during a trial writes INSTALL for the trial's source
+   * before TRIAL, so with the TRIAL later unreadable the CONFIRM still finds
+   * the area that becomes the copy */
+  adoptedUnit(&store);
+  firmwareDownload(&store, CRC_NEW, true);
+  bootOnce(&store, false, 0U); /* trial start 1 */
+  ShimFwu_scan(ops, &store, &s);
+  expectTrue("3: compacted during the trial", ShimFwu_compact(ops, &store, &s));
+  ShimFwu_append(ops, &store, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
+  ShimFwu_append(ops, &store, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
+  expectTrue("3: the TRIAL lost", loseRecord(&store, FWU_REC_TRIAL, CRC_NEW));
+  ShimFwu_scan(ops, &store, &s);
+  expectTrue("3: confirmed, with its copy",
+      s.confirmedCrc == CRC_NEW && ShimFwu_confirmedCopy(&s) == FWU_LOC_AREA2);
+
+  /* 4: CONFIRM written twice: either one lost, the image stays confirmed
+   * with its copy, and is not put back on trial */
+  for (int lose = 0; lose < 2; lose++)
+  {
+    adoptedUnit(&store);
+    firmwareDownload(&store, CRC_NEW, true);
+    bootOnce(&store, false, 0U);
+    ShimFwu_append(ops, &store, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
+    ShimFwu_scan(ops, &store, &s);
+    uint16_t first = (uint16_t) (store.nextSlot - 1U);
+    ShimFwu_append(ops, &store, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
+    simEccBad[(store.page - SIM_BASE) / FWU_FLASH_WRITE_SIZE + first + (uint16_t) lose]
+        = true;
+    expectU("4: a CONFIRM lost: plain start", bootOnce(&store, false, 0U), FWU_BOOT_START);
+    ShimFwu_scan(ops, &store, &s);
+    expectTrue("4: confirmed, with its copy",
+        !s.trialActive && s.confirmedCrc == CRC_NEW && ShimFwu_confirmedCopy(&s) == FWU_LOC_AREA2);
+  }
+
+  /* 4, the repeat: the second CONFIRM does not drop the copy the first made */
+  ShimFwu_stateInit(&st);
+  applyRec(&st, FWU_REC_ADOPT, FWU_LOC_APP, 0U, CRC_OLD, LEN_OLD);
+  applyRec(&st, FWU_REC_BACKUP_START, FWU_LOC_AREA1, 0U, CRC_OLD, LEN_OLD);
+  applyRec(&st, FWU_REC_BACKUP_DONE, FWU_LOC_AREA1, 0U, CRC_OLD, LEN_OLD);
+  applyRec(&st, FWU_REC_DL_START, FWU_LOC_AREA2, 0U, CRC_NEW, LEN_NEW);
+  applyRec(&st, FWU_REC_INSTALL, FWU_LOC_AREA2, 0U, CRC_NEW, LEN_NEW);
+  applyRec(&st, FWU_REC_TRIAL, FWU_LOC_AREA2, 0U, CRC_NEW, LEN_NEW);
+  applyRec(&st, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
+  applyRec(&st, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
+  expectU("4: the repeat keeps the copy", ShimFwu_confirmedCopy(&st), FWU_LOC_AREA2);
+
+  /* 4, the same image installed again with its TRIAL unreadable: that
+   * CONFIRM is not a repeat, and moves the copy to the area it came from */
+  ShimFwu_stateInit(&st);
+  applyRec(&st, FWU_REC_ADOPT, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
+  applyRec(&st, FWU_REC_BACKUP_START, FWU_LOC_AREA1, 0U, CRC_NEW, LEN_NEW);
+  applyRec(&st, FWU_REC_BACKUP_DONE, FWU_LOC_AREA1, 0U, CRC_NEW, LEN_NEW);
+  applyRec(&st, FWU_REC_DL_START, FWU_LOC_AREA2, 0U, CRC_NEW, LEN_NEW);
+  applyRec(&st, FWU_REC_INSTALL, FWU_LOC_AREA2, 0U, CRC_NEW, LEN_NEW);
+  /* TRIAL (area 2) unreadable */
+  applyRec(&st, FWU_REC_ATTEMPT, FWU_LOC_APP, 1U, CRC_NEW, 0U);
+  applyRec(&st, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
+  applyRec(&st, FWU_REC_CONFIRM, FWU_LOC_APP, 0U, CRC_NEW, LEN_NEW);
+  expectFalse("4: reinstalled, TRIAL lost: the install is done", st.installPending);
+  expectU("4: reinstalled, TRIAL lost: its copy moved",
+      ShimFwu_confirmedCopy(&st), FWU_LOC_AREA2);
+
+  /* the boot stage writes a pending CONFIRM twice too */
+  adoptedUnit(&store);
+  firmwareDownload(&store, CRC_NEW, true);
+  bootOnce(&store, false, 0U);
+  runFor(&run, false, 0U);
+  run.pendingRecord = FWU_PENDING_CONFIRM | (CRC_NEW & 0xFFFFU);
+  ShimFwu_bootRun(ops, &store, &s, &run);
+  expectU("the boot stage's CONFIRM: twice",
+      (uint32_t) countRecords(&store, FWU_REC_CONFIRM), 2U);
 }
 
 /* The reset after a copy that started the watchdog, made only to leave it
@@ -2209,6 +2352,7 @@ int main(void)
   test_lost_records();
   test_lost_records_during_trial();
   test_lost_record_extra();
+  test_last_review_faults();
   test_no_copy_reset();
   test_pins_records();
   test_pins_decide();

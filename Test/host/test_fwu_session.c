@@ -1335,6 +1335,44 @@ static void test_final_batch(void)
   expectTrue("reset after the cap, the card still in use", resets > 0);
 }
 
+/* Last review, fault 4: the firmware writes CONFIRM twice; a repeat that will
+ * not write changes nothing (no compaction asked for, nothing handed over) */
+static void test_confirm_twice(void)
+{
+  fwu_store_t store;
+  fwu_state_t st;
+
+  testCase("test_confirm_twice");
+  freshUnit();
+  expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  bootStageInstall();
+  ShimFwu_sessionInit(&platform);
+  ShimFwu_scan(&flashOps, &store, &st);
+  uint16_t before = store.nextSlot;
+  ShimFwu_sessionHealthy();
+  ShimFwu_scan(&flashOps, &store, &st);
+  expectU("two records written", (uint32_t) (store.nextSlot - before), 2U);
+  expectTrue("confirmed", !st.trialActive && st.confirmedCrc == crcNew);
+
+  /* the repeat will not write */
+  freshUnit();
+  expectU("update", sendWhole(FWU_LINK_USB, imgNew), FWU_OK);
+  bootStageInstall();
+  ShimFwu_sessionInit(&platform);
+  ShimFwu_scan(&flashOps, &store, &st);
+  failFrom = store.page + (uint32_t) (store.nextSlot + 1U) * FWU_FLASH_WRITE_SIZE;
+  failTo = failFrom + FWU_FLASH_WRITE_SIZE;
+  compactionsAsked = 0;
+  keptRecord = 0U;
+  ShimFwu_sessionHealthy();
+  ShimFwu_scan(&flashOps, &store, &st);
+  expectTrue("confirmed by the first", !st.trialActive && st.confirmedCrc == crcNew);
+  expectU("no compaction asked for", (uint32_t) compactionsAsked, 0U);
+  expectX("nothing handed over", keptRecord, 0U);
+  ticks(3U * FWU_RESTART_QUIET_S);
+  expectU("no restart", resets, 0);
+}
+
 int main(void)
 {
   mem = malloc(FLASH_BYTES);
@@ -1359,6 +1397,7 @@ int main(void)
   test_host_follows_the_doc();
   test_pins_session();
   test_final_batch();
+  test_confirm_twice();
   test_backup_failures();
   test_backup_sensing_and_timeout();
   test_abort_and_after_end();

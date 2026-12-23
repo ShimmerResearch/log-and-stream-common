@@ -164,6 +164,26 @@ static void confirmImage(fwu_state_t *state, uint32_t crc, uint32_t length, uint
   state->lastResult = FWU_RESULT_SUCCESS;
 }
 
+/* CONFIRM is written twice. The second one, for the image already confirmed and
+ * with no area still waiting to become its copy, changes nothing: taking it
+ * again would drop the copy. The same image installed again does have one. */
+static bool isRepeatedConfirm(const fwu_state_t *state, const fwu_record_t *rec)
+{
+  if (!state->confirmedValid || state->confirmedCrc != rec->imageCrc32)
+  {
+    return false;
+  }
+  for (uint8_t i = 0U; i < 2U; i++)
+  {
+    if ((state->area[i].status == FWU_AREA_READY || state->area[i].status == FWU_AREA_TRIAL_SOURCE)
+        && state->area[i].crc == rec->imageCrc32)
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
 void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
 {
   fwu_area_state_t *area = areaFor(state, rec->location);
@@ -248,7 +268,8 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
         confirmImage(state, state->trialCrc, state->trialLength, state->trialSource);
         state->failedTrialValid = false;
       }
-      else if (!state->trialActive && rec->imageLength != 0U)
+      else if (!state->trialActive && rec->imageLength != 0U
+          && !isRepeatedConfirm(state, rec))
       {
         /* the TRIAL before it is not readable (or a compaction never saw
          * it): the record itself names the image, its CRC and length */
@@ -321,6 +342,13 @@ void ShimFwu_apply(fwu_state_t *state, const fwu_record_t *rec)
     case FWU_REC_BACKUP_START:
       if (area != NULL)
       {
+        if (!state->trialActive && rec->imageLength != 0U
+            && !(state->confirmedValid && state->confirmedCrc == rec->imageCrc32))
+        {
+          uint8_t last = state->lastResult;
+          confirmImage(state, rec->imageCrc32, rec->imageLength, FWU_LOC_NONE);
+          state->lastResult = last;
+        }
         area->status = FWU_AREA_BACKUP_PARTIAL;
         area->crc = rec->imageCrc32;
         area->length = rec->imageLength;
@@ -366,6 +394,17 @@ void ShimFwu_scan(const fwu_flash_ops_t *ops, fwu_store_t *store, fwu_state_t *s
     if (kind[i] == PAGE_VALID && (current < 0 || seq[i] > seq[current]))
     {
       current = i;
+    }
+  }
+  for (int i = 0; i < 2 && current < 0; i++)
+  {
+    fwu_record_t r;
+    if (kind[i] == PAGE_INVALID
+        && ops->read(pageAddr[i] + FWU_FLASH_WRITE_SIZE, &r, sizeof(r)) && r.format == FWU_RECORD_FORMAT
+        && r.recordCrc32 == ShimFwu_crc32(0U, (const uint8_t *) &r, RECORD_CRC_BYTES))
+    {
+      current = i;
+      seq[i] = 1U;
     }
   }
   if (current < 0)
@@ -520,8 +559,14 @@ compactInto(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_state_t *s
   }
   if (ok && state->trialActive)
   {
-    ok = putRecord(ops, target, &slot, FWU_REC_TRIAL,
-        (fwu_loc_t) state->trialSource, 0U, state->trialCrc, state->trialLength);
+    if (state->trialSource != FWU_LOC_NONE)
+    {
+      ok = putRecord(ops, target, &slot, FWU_REC_INSTALL,
+          (fwu_loc_t) state->trialSource, 0U, state->trialCrc, state->trialLength);
+    }
+    ok = ok
+        && putRecord(ops, target, &slot, FWU_REC_TRIAL,
+            (fwu_loc_t) state->trialSource, 0U, state->trialCrc, state->trialLength);
     if (ok && state->attempts != 0U)
     {
       ok = putRecord(ops, target, &slot, FWU_REC_ATTEMPT, FWU_LOC_APP,

@@ -67,7 +67,7 @@ STANDALONE_SUITES := test_swcrc test_packet_ring test_util test_sd_pressure_id \
                      test_event_record test_button_gesture test_button_log_mode \
                      test_audio_mode test_audio_file test_audio_level \
                      test_bt_stale_str test_exg_regs test_fwu test_fwu_session \
-                     test_config_load test_config_load_s3
+                     test_config_load test_config_load_s3 test_fwu_model
 
 # Suites built once per SD write-buffer count. That count is a compile-time
 # constant because the buffers are a fixed array, so covering more than one
@@ -104,6 +104,12 @@ SRC_test_fwu         := test_fwu.c $(REPO)/FwUpdate/shimmer_fwu_image.c \
                         $(REPO)/FwUpdate/shimmer_fwu_records.c \
                         $(REPO)/FwUpdate/shimmer_fwu_boot.c
 SRC_test_fwu_session := test_fwu_session.c $(REPO)/FwUpdate/shimmer_fwu_image.c \
+                        $(REPO)/FwUpdate/shimmer_fwu_records.c \
+                        $(REPO)/FwUpdate/shimmer_fwu_boot.c \
+                        $(REPO)/FwUpdate/shimmer_fwu_session.c
+# The update fault simulator: CI runs its quick set (about 1-2 minutes);
+# "out/test_fwu_model full" runs every state (see the file's header)
+SRC_test_fwu_model   := test_fwu_model.c $(REPO)/FwUpdate/shimmer_fwu_image.c \
                         $(REPO)/FwUpdate/shimmer_fwu_records.c \
                         $(REPO)/FwUpdate/shimmer_fwu_boot.c \
                         $(REPO)/FwUpdate/shimmer_fwu_session.c
@@ -215,6 +221,7 @@ INC_test_cat24c16    := -I . -I $(REPO)
 INC_test_fwu         := -I . -I $(REPO)
 INC_test_fwu_session := -I . -I $(REPO)
 INC_test_config_load := -I . -I $(REPO)
+INC_test_fwu_model   := -I . -I $(REPO)
 INC_test_config_load_s3 := -I . -I $(REPO) -DSHIMMER3
 
 ALL_SUITES := $(STANDALONE_SUITES) $(SINGLE_PLATFORM_SUITES) \

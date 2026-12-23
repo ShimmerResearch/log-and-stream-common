@@ -153,6 +153,18 @@ losing any one of them leaves a good image to start:
   without one); into the other area, it was confirmed.
 - A `BACKUP_DONE` names the copy's CRC and length, so it stands without the
   `BACKUP_START` before it.
+- A `BACKUP_START` names the image that was confirmed when the backup was
+  started (the firmware backs up only the confirmed image), so with no trial
+  on it makes that image the confirmed one if an earlier record (its `ADOPT`)
+  is unreadable.
+- `CONFIRM` is written twice, by the firmware and by the boot stage for a
+  handed-over one, so one of them unreadable does not put the confirmed image
+  back on trial. The repeat changes nothing, unless an area still waits to
+  become that image's copy (the same image installed again, its `TRIAL`
+  unreadable). If the repeat will not write, the first stands, and nothing
+  more is asked for.
+- A page whose header is unreadable is still used when the other page has no
+  valid header either and its first record is valid.
 - An area that still names a copy (a copy of firmware that was confirmed
   once, whatever the records confirm now, since the `ADOPT` that superseded an
   older firmware may be the record lost; or a backup of the confirmed firmware
@@ -174,7 +186,8 @@ sequence number (this is the commit), and then erases the old page. A power cut
 before the header is written leaves the old page current; a cut after it
 leaves the new one current, and if the old page's erase never happens either,
 the higher sequence number still wins (of two pages with the same sequence,
-page 1). A header that lands although its write reported a failure is found by
+page 1). During a trial it writes `INSTALL` for the trial's source area before
+`TRIAL`, so the area stays tied to the image if `TRIAL` becomes unreadable. A header that lands although its write reported a failure is found by
 reading the pages back, and that page is taken as current. With no current
 page, page 1 is used, or page 2 if page 1 will not take a header.
 
@@ -598,8 +611,10 @@ does it. An update over USB never erases infomem.
   wait while an update session is open, while the running image is on trial
   and not yet healthy (a reset would use up one of its two starts), and while a
   host uses the SD card; then they run, once no Bluetooth host is connected
-  (one that reconnected meanwhile keeps its link), unless sensing has started
-  meanwhile for those that must not cut a recording. Every Bluetooth reboot is counted
+  (one that reconnected meanwhile keeps its link). The module-restart reboot
+  and the reboot on disconnect are dropped if sensing has started meanwhile;
+  the reboot when advertising will not start waits for the recording to end,
+  and is never run while one is on. Every Bluetooth reboot is counted
   (backup register 18, kept across the backup-domain resets), and they stop
   after two in a row until advertising starts, since the boot stage does not
   count them.
@@ -681,6 +696,23 @@ page with any one of its 32 words unreadable gives the defaults.
 broken builds; `Test/hil/test_rig_offline.py` checks that a release run picks
 the image `build-info.json` names.
 
+[`Test/host/test_fwu_model.c`](../Test/host/test_fwu_model.c) is a fault
+simulator: the real records, boot loop and session on a simulated flash, with
+a copy of the boot stage's start-up and copy routine, and a host that follows
+section 7.4. From 30 start states it runs seven update sequences and repeats
+each for every single fault at every step (cuts and failed writes and erases
+of each kind, resets, the hand-off block lost, sensing, a silent host, power,
+an outside flash, a dead page, an unreadable word), and checks the unit ends on
+the newest good firmware, never starts a failed or older image, tells the host
+the truth and takes the next update. CI runs four states with the good and bad
+sequences (about 150,000 runs); `test_fwu_model full` runs all of them (about
+3.4 million). The outcomes it accepts are listed in the file, narrowly: the
+only copy unreadable while a bad image is on trial, an app slot word
+unreadable, a dead page, the "last update" byte after the same image is
+installed again, an outside flash while End waits for its restart (the waiting
+update is installed over it), and the "last update" byte after a rollback
+whose `TRIAL_FAILED` is unreadable (it reads 0, not 2).
+
 Mutation: of the second review's 150 changes to this code, 102 are caught and
 8 survive, all of them equivalent to the code (6), the step limit's value, or
 the step-over length of a faulting load (a target check); 35 no longer apply to
@@ -691,6 +723,20 @@ flash and fault handling run on the unit only: the bench checks in section 9
 cover them (DEV-1667).
 
 ## 9. Decisions and pending items
+
+Decided 23 December 2026, from the last review (found by the fault
+simulator, one unreadable record word each):
+
+- **A `BACKUP_START` names the confirmed image** when its `ADOPT` is lost, so
+  an image flashed from outside and backed up is not overwritten by an older
+  one (section 4.3).
+- **A page with an unreadable header is still used** when no page has a valid
+  one and its first record is valid, so a bad image on trial is rolled back.
+- **A compaction during a trial writes `INSTALL` for the trial's source.**
+- **`CONFIRM` is written twice**, and the repeat is ignored unless an area
+  still waits to become the copy.
+- **The reboot when advertising will not start never cuts a recording**: held,
+  it waits for the recording to end (section 7.5).
 
 Decided 22 December 2026, from round 2 of the second review (items in
 brackets), with every finding treated as real until testing shows otherwise:
