@@ -99,15 +99,16 @@ python test_fw_update.py --list
 
 If none of these brings the unit back, the run stops and reports it out of service.
 
-**The `fault_injection` test build** is the release with five faults the suite sets at run time, by writing `0xEC<mode:4><block:8><delay:12>` to TAMP_BKP16R through the ST-Link. When the fault strikes, the firmware changes the top byte to `0xED`; the suite requires that mark, because a word that reads 0 only shows that the backup registers were lost. It is never committed to the firmware.
+**The `fault_injection` test build** is the release with six faults the suite sets at run time, by writing `0xEC<mode:4><block:8><delay:12>` to TAMP_BKP16R through the ST-Link. When the fault strikes, the firmware changes the top byte to `0xED`; the suite requires that mark, because a word that reads 0 only shows that the backup registers were lost. It is never committed to the firmware.
 
 | Mode | What the firmware does | Used by |
 |---|---|---|
 | 1 | The flagged read of that 16-byte block of the settings page fails, until the page is erased | `settings_bad_block` |
 | 2 | Resets `delay` x 4 loop passes after a settings save starts programming that block (from RAM) | `settings_cut` |
 | 3 | Pulses the Bluetooth module's reset, so the module restarts unasked | `bt_module_restart` |
-| 4 | The next update record fails to write, once | `record_failed` |
+| 4 | The next `block` writes to a status page fail: 1 is one copy of a record, 2 is both | `record_failed`, `end_record_failed` |
 | 5 | Pulses the module's reset at every start, before it advertises; stays armed | `bt_module_limit` |
+| 6 | A reset `delay` x 4 loop passes into the firmware's write to a status page, after `block` others | `record_cut` |
 
 TAMP_BKP17R counts the settings reads that failed the flash error check (in modes 3 and 5, the pulses), so `settings_cut` also shows whether a reset can tear a write. `settings_bad_block`, `settings_cut`, `bt_reboot` and `bt_module_restart` cover two faults found by review on 22 Dec 2026. `settings_cut` also covers a page written only part-way: the blocks after the cut read blank, with no flash error. Both options write blocks 1 to 31 and then block 0, so a cut leaves the defaults or the whole new settings.
 
@@ -130,3 +131,25 @@ TAMP_BKP17R counts the settings reads that failed the flash error check (in mode
 - **`battery`** in the bench file says what cuts the power (`none`, `wired`, `removable`), and **`answer_file`** lets an operator's answers come from a file, so a person relaying through a chat can drive the attended cases.
 
 The Bluetooth cases need an option N + Bluetooth build, which doesn't exist yet.
+
+## Two checks with an operator, not yet cases
+
+Written from the code, not tried on a unit. Whoever runs the suite watches the unit through the ST-Link and says when to act.
+
+**1. Option 1: the reset after End waits while the dock has the SD card.** Needs a unit with a working battery below 40 %, an SD card, USB-C, the ST-Link and the dock.
+
+1. Take the unit out of the dock, plug USB-C in, wait for "ready".
+2. The suite sends an update and End, and keeps the USB drive busy for a few seconds so the unit does not restart yet.
+3. At "UNPLUG", pull USB-C within 10 s. The unit must stay on the old firmware: its battery is too low to start the new one.
+4. At "DOCK", put the unit in the dock and leave it there.
+5. Expected: no restart while the dock has the card, for at most 60 s; then one restart, and the new firmware runs and is confirmed. The seconds the drive was kept busy in step 2 count towards the 60.
+6. At "UNDOCK", take it out and plug USB-C in.
+
+Above 40 % the unit restarts as soon as USB-C is out, and nothing is tested: check the battery first.
+
+**2. Option 2: the restart for Bluetooth advertising that will not start waits for the USB drive, then for a recording.** Needs a unit with a working battery, an SD card and logging by button turned on. How to make advertising fail on purpose is still open (a test build, or a unit whose Bluetooth module is dead), and has to be settled first.
+
+1. Plug USB-C in, wait for "ready". The suite uses the USB drive and causes the restart to be due.
+2. Part A: at "UNPLUG", pull USB-C. Expected: one restart about 10 s after the last use of the drive.
+3. Part B: the same, but after unplugging start logging with the button straight away, before those 10 s are up. Expected: no restart while it logs.
+4. At "STOP", stop logging with the button. Expected: one restart then, and the recording on the card is complete.

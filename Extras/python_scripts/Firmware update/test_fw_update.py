@@ -1684,7 +1684,7 @@ class G3UsbUpdate(BenchCase):
     @case("fwu.g3.end_record_failed", needs=("test_build:fault_injection",), start_state=False)
     def test_end_record_failed(self):
         """End whose install record will not write (test build): End says so, the session is over,
-        the unit restarts on the firmware it had, and the next update works."""
+        the unit restarts on the firmware it had. With one copy written, End and the update work."""
         b = self.bench
         self._fault_build()
         self.pin_reset_settled()
@@ -1700,9 +1700,9 @@ class G3UsbUpdate(BenchCase):
             self.assert_result(st, code, "End whose record will not write")
             self.assert_result(fl.abort(), fwu.NO_SESSION, "Abort after it: the session is over")
             self.assert_result(fl.start(img), code, "Start before the unit has restarted")
-        self._restarts_and_updates(img)
+        self._restarts_and_updates(img, one_copy=True)
 
-    def _restarts_and_updates(self, img) -> None:
+    def _restarts_and_updates(self, img, one_copy: bool = False) -> None:
         """After a record that did not write: a restart on the firmware it had, then an update."""
         b = self.bench
         t0 = time.monotonic()
@@ -1718,7 +1718,15 @@ class G3UsbUpdate(BenchCase):
         rec = b.read_records()
         self.assertIsNotNone(rec.current, "no current status page after the restart")
         b.wait_healthy()
-        _, out = self.update_usb(self.newer(b.capability()))
+        if one_copy:
+            self.send_no_end(self.newer(b.capability()))
+            b.arm_fault(fb.FAULT_RECORD, block=1)
+            self.end_usb()                       # one good copy is enough: End says ok
+            t_end = time.monotonic()
+            self.assertEqual(b.fault_state(), "struck", "no record was written: nothing was tested")
+            out = b.wait_settled(img.version, t_end)
+        else:
+            _, out = self.update_usb(self.newer(b.capability()))
         self.assert_settled(out, img.version, fwu.LAST_OK)
 
     # --- the reset after End while the PC uses the unit's drive ----------------------------
