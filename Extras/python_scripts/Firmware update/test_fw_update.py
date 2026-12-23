@@ -873,8 +873,9 @@ class G1BootStage(BenchCase):
         rec = b.read_records()
         seq0 = rec.current.seq if rec.current else None
         n = 0
-        # an update writes two records (4 places) before the reset, at which the boot stage compacts
-        while rec.current is not None and rec.current.free >= fb.COMPACT_BELOW + 4 and n < 90:
+        # Stop when the next update is sure to compact at its restart: it writes DL_START and INSTALL
+        # before the restart and TRIAL at it, and the boot stage looks for a full page again after TRIAL
+        while rec.current is not None and rec.current.free >= fb.COMPACT_BELOW + 6 and n < 90:
             cap = b.capability()
             img = self.newer(cap) if n % 2 == 0 else b.release_for(cap)
             _, out = self.update_usb(img, allow_older=n % 2 == 1)
@@ -882,6 +883,7 @@ class G1BootStage(BenchCase):
             rec = b.read_records()
             n += 1
         b.say(f"{n} updates; {rec.current.free if rec.current else '?'} places left in the current page")
+        self.assertLess(n, 90, "the page never got close to full: nothing was tested")
         seq1 = rec.current.seq if rec.current else 0
         cap = b.capability()
         img = self.newer(cap) if n % 2 == 0 else b.release_for(cap)
