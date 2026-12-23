@@ -79,10 +79,11 @@ BOOT_LOOP_LIMIT = 10        # starts in a row without getting healthy, then ST's
 # --- records (section 4) --------------------------------------------------------
 
 PAGE_MAGIC = 0x31555746     # "FWU1"
-RECORD_FORMAT = 1
+RECORD_FORMAT = 2           # PROVISIONAL until the firmware with paired records is committed
 ENTRY = 16
-ENTRIES = fwu.PAGE_SIZE // ENTRY
-COMPACT_BELOW = 32          # the boot stage compacts when fewer entries are left
+ENTRIES = fwu.PAGE_SIZE // ENTRY    # places of 16 bytes; the header and every record take two
+FIRST_RECORD = 2
+COMPACT_BELOW = 64          # the boot stage compacts when fewer places are left
 
 DL_START, INSTALL, TRIAL, ATTEMPT, CONFIRM, TRIAL_FAILED, ADOPT = 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07
 REJECT = INVALIDATE = 0x08  # layout 1 calls it REJECT, layout 2 INVALIDATE
@@ -111,7 +112,7 @@ def record_crc(entry: bytes) -> int:
 
 @dataclass(frozen=True)
 class Record:
-    index: int              # entry number in its page, 1-511
+    index: int              # place of its first copy in the page, 2-510
     type: int
     fmt: int
     loc: int
@@ -128,12 +129,12 @@ class Record:
 @dataclass
 class Page:
     addr: int
-    seq: int | None                  # None: no valid header (erased, torn or foreign)
+    seq: int | None                  # None: neither header copy is valid (erased, torn or foreign)
     records: list[Record] = field(default_factory=list)
-    torn: list[int] = field(default_factory=list)        # entries written but failing their CRC
-    first_free: int = ENTRIES        # the first erased entry; ENTRIES when full
+    torn: list[int] = field(default_factory=list)        # pairs written with neither copy good
+    half: list[int] = field(default_factory=list)        # places of single bad copies: the other is good
+    first_free: int = ENTRIES        # the first pair with both copies erased; ENTRIES when full
     blank: bool = False
-    lost_header: bool = False        # written, but no longer valid: layout 1 still reads its records
 
     @property
     def free(self) -> int:
@@ -147,40 +148,54 @@ def make_entry(type_: int, loc: int = 0, count: int = 0, crc: int = 0, length: i
 
 
 def make_page(seq: int | None, entries: list[bytes] = ()) -> bytes:
-    """A whole 8 KB page: header (or erased), then the entries, then erased."""
+    """A whole 8 KB page: header (or erased), then the entries, each stored twice, then erased."""
     if seq is None:
         head = b"\xff" * ENTRY
     else:
         body = struct.pack("<IHHI", PAGE_MAGIC, RECORD_FORMAT, 0xFFFF, seq)
         head = body + struct.pack("<I", record_crc(body))
-    raw = head + b"".join(entries)
+    raw = b"".join(e * 2 for e in (head, *entries))
     return raw + b"\xff" * (fwu.PAGE_SIZE - len(raw))
+
+
+def damage(raw: bytes, place: int) -> bytes:
+    """The page with the 16 bytes at `place` no longer checking out."""
+    at = place * ENTRY
+    return raw[:at] + bytes(x ^ 0x5A for x in raw[at:at + ENTRY]) + raw[at + ENTRY:]
 
 
 def decode_page(addr: int, raw: bytes) -> Page:
     if len(raw) != fwu.PAGE_SIZE:
         raise ValueError(f"page at {addr:#010x}: {len(raw)} bytes, not {fwu.PAGE_SIZE}")
-    head = raw[:ENTRY]
+    blank = b"\xff" * ENTRY
+    place = lambda n: raw[n * ENTRY:(n + 1) * ENTRY]
     page = Page(addr, None, blank=raw == b"\xff" * fwu.PAGE_SIZE)
-    magic, fmt, _res, seq, crc = struct.unpack("<IHHII", head)
-    if magic != PAGE_MAGIC or fmt != RECORD_FORMAT or crc != record_crc(head):
-        page.first_free = 1 if head == b"\xff" * ENTRY else ENTRIES
-        if head == b"\xff" * ENTRY:
-            return page
-        page.lost_header = True
-    else:
-        page.seq = seq
-    page.first_free = ENTRIES
-    for i in range(1, ENTRIES):
-        e = raw[i * ENTRY:(i + 1) * ENTRY]
-        if e == b"\xff" * ENTRY:
+    for n in (0, 1):
+        magic, fmt, _res, seq, crc = struct.unpack("<IHHII", place(n))
+        if magic != PAGE_MAGIC or fmt != RECORD_FORMAT or crc != record_crc(place(n)):
+            page.half.append(n)
+        elif page.seq is None:
+            page.seq = seq
+    if page.seq is None:
+        page.half = []
+        page.first_free = FIRST_RECORD if place(0) == place(1) == blank else ENTRIES
+        return page
+    for i in range(FIRST_RECORD, ENTRIES, 2):
+        if place(i) == place(i + 1) == blank:
             page.first_free = i
             break
-        t, f, loc, count, icrc, length, rcrc = struct.unpack("<BBBBIII", e)
-        if rcrc != record_crc(e) or f != RECORD_FORMAT:
+        good = []
+        for n in (i, i + 1):
+            t, f, loc, count, icrc, length, rcrc = struct.unpack("<BBBBIII", place(n))
+            if rcrc == record_crc(place(n)) and f == RECORD_FORMAT:
+                good.append(Record(i, t, f, loc, count, icrc, length))
+            else:
+                page.half.append(n)
+        if good:
+            page.records.append(good[0])
+        else:
+            page.half = page.half[:-2]
             page.torn.append(i)
-            continue
-        page.records.append(Record(i, t, f, loc, count, icrc, length))
     return page
 
 
@@ -190,11 +205,6 @@ class Records:
     current: Page | None
 
     @property
-    def skipped(self) -> bool:
-        """An entry could not be read, so a record written correctly may be missing."""
-        return self.current is not None and bool(self.current.torn or self.current.lost_header)
-
-    @property
     def records(self) -> list[Record]:
         return self.current.records if self.current else []
 
@@ -202,28 +212,23 @@ class Records:
         out = []
         for p in self.pages:
             mark = " (current)" if p is self.current else ""
-            if p.seq is None and p is not self.current:
+            if p.seq is None:
                 out.append(f"page {p.addr:#010x}: {'erased' if p.blank else 'no valid header'}{mark}")
                 continue
             out.append(f"page {p.addr:#010x}: sequence {p.seq}, {len(p.records)} records, "
-                       f"{len(p.torn)} torn, {p.free} free{mark}")
+                       f"{len(p.torn)} torn, {len(p.half)} single bad copies, {p.free} places free{mark}")
             if p is self.current:
                 out += ["  " + r.text(layout) for r in p.records]
                 out += [f"  #{i:3d} torn" for i in p.torn]
         return "\n".join(out)
 
 
-def decode_records(raw1: bytes, raw2: bytes, layout: int = fwu.LAYOUT_COPY_INSTALL) -> Records:
-    """Of two pages with a valid header, the higher sequence number is current. Layout 1, with no
-    valid header (common b9016c5): the first page whose header went bad and that still holds a
-    record that checks out."""
+def decode_records(raw1: bytes, raw2: bytes) -> Records:
+    """Of two pages with a valid header, the higher sequence number is current."""
     p1 = decode_page(fwu.STATUS_PAGES[0], raw1)
     p2 = decode_page(fwu.STATUS_PAGES[1], raw2)
     valid = [p for p in (p1, p2) if p.seq is not None]
-    current = max(valid, key=lambda p: p.seq) if valid else None
-    if current is None and layout == fwu.LAYOUT_AB:
-        current = next((p for p in (p1, p2) if p.lost_header and p.records), None)
-    return Records((p1, p2), current)
+    return Records((p1, p2), max(valid, key=lambda p: p.seq) if valid else None)
 
 
 # --- what the records say (section 4.3), and the boot decision (section 5) --------
@@ -250,7 +255,6 @@ class Replay:
     failed_trial_crc: int | None = None               # layout 2: the last image that failed its trial
     pending_route: int = fwu.ROUTE_NONE               # layout 1: the route of the image installed or on trial
     last_route: int = fwu.ROUTE_NONE                  # layout 1: how the last successful update came
-    entry_skipped: bool = False                       # layout 1: a record may be missing (Records.skipped)
 
     def named(self, loc: int, crc: int) -> bool:
         if self.layout == fwu.LAYOUT_COPY_INSTALL:
@@ -457,9 +461,9 @@ def _apply(rp: Replay, r: Record) -> None:
         _apply_copy(rp, r)
 
 
-def replay(layout: int, records: list[Record], skipped: bool = False) -> Replay:
+def replay(layout: int, records: list[Record]) -> Replay:
     """Replay the records in order into what each slot or area holds."""
-    rp = Replay(layout, {n: Loc() for n in LOCATIONS[layout]}, entry_skipped=skipped)
+    rp = Replay(layout, {n: Loc() for n in LOCATIONS[layout]})
     for r in records:
         _apply(rp, r)
     return rp
@@ -495,13 +499,12 @@ class Decision:
 
 
 def predict(rp: Replay, images: dict[int, FlashImage], request_st: bool, external_power: bool,
-            failed_starts: int = 0, healthy_trial_loc: int | None = None, from_st: bool = False) -> Decision:
+            failed_starts: int = 0, healthy_trial_loc: int | None = None) -> Decision:
     """What the boot stage must do at the next reset (section 5 of the layout's doc), when the
     records can be written and a copy into the app slot works.
 
     `images` maps each record location to what is in flash there. `healthy_trial_loc`
     (layout 1, Handoff.healthy_trial_loc): the trial slot whose last start got healthy.
-    `from_st` (layout 1, Handoff.st_entered_marker): the unit was last in ST's bootloader.
     Like the boot stage's loop (ShimFwu_bootRun), each step may write a record and decide again."""
     if request_st and external_power:
         return Decision("st_bootloader", why="ST's bootloader asked for, with external power")
@@ -509,7 +512,7 @@ def predict(rp: Replay, images: dict[int, FlashImage], request_st: bool, externa
     crcs = {n: im.crc for n, im in images.items() if im is not None and im.valid}
     step = _step_ab if rp.layout == fwu.LAYOUT_AB else _step_copy
     for _ in range(16):
-        d = step(rp, crcs, healthy_trial_loc, from_st)
+        d = step(rp, crcs, healthy_trial_loc)
         if d is None:
             continue
         if d.action in ("start", "confirm", "adopt", "restore") and "clean count" not in d.why \
@@ -525,7 +528,7 @@ def _write(rp: Replay, rtype: int, loc: int, crc: int | None = None, count: int 
     _apply(rp, Record(0, rtype, 1, loc, count, crc or 0, length))
 
 
-def _step_ab(rp: Replay, crcs: dict[int, int], healthy: int | None, from_st: bool) -> Decision | None:
+def _step_ab(rp: Replay, crcs: dict[int, int], healthy: int | None) -> Decision | None:
     """One decision of layout 1 (ShimFwu_decide), or None after a record it writes first."""
     def holds(loc):
         return loc in crcs and rp.named(loc, crcs[loc])
@@ -551,9 +554,6 @@ def _step_ab(rp: Replay, crcs: dict[int, int], healthy: int | None, from_st: boo
     if len(new) == 2:
         _write(rp, KNOWN, 2, crcs[2])
         return None
-    if new and rp.entry_skipped and not from_st and rp.confirmed_loc not in (None, new[0]) and holds(rp.confirmed_loc):
-        _write(rp, KNOWN, new[0], crcs[new[0]])       # a lost record may have named it: kept, not started
-        return None
     if new:
         return Decision("adopt", new[0], crcs[new[0]], "a valid image no record names, with a clean count")
     if rp.confirmed_loc is not None and holds(rp.confirmed_loc):
@@ -566,7 +566,7 @@ def _step_ab(rp: Replay, crcs: dict[int, int], healthy: int | None, from_st: boo
     return Decision("nothing")
 
 
-def _step_copy(rp: Replay, crcs: dict[int, int], _healthy: int | None, _from_st: bool) -> Decision | None:
+def _step_copy(rp: Replay, crcs: dict[int, int], _healthy: int | None) -> Decision | None:
     """One decision of layout 2 (ShimFwu_decide and the copies), or None after a record."""
     app = crcs.get(1)
     confirmed = app is not None and app == rp.confirmed_crc
@@ -634,7 +634,7 @@ FLASH_OPTR_SWAP_BANK = 1 << 20
 # turns the top byte into 0xED. 0 means a backup-domain reset lost it, not that it struck.
 FAULT_ADDR = 0x46007D40         # TAMP_BKP16R: 0xEC<mode:4><block:8><delay:12>, delay in 4 loop passes
 FAULT_ECC_COUNT_ADDR = 0x46007D44   # TAMP_BKP17R: settings reads that failed, or module pulses
-FAULT_READ, FAULT_RESET, FAULT_BT_MODULE, FAULT_RECORD, FAULT_BT_EVERY_START = 1, 2, 3, 4, 5
+FAULT_READ, FAULT_RESET, FAULT_BT_MODULE, FAULT_RECORD, FAULT_BT_EVERY_START, FAULT_RECORD_CUT = 1, 2, 3, 4, 5, 6
 FAULT_ARMED, FAULT_STRUCK = 0xEC, 0xED
 HANDOFF_ARMED = 0xA5A5A5A5      # word 7 of the hand-off block, set by the suite before a DFU Go
 OTG_BASE = 0x42040000           # USB_OTG_HS (non-secure alias)
@@ -714,12 +714,11 @@ class Snapshot:
 
     @property
     def records(self) -> Records:
-        return decode_records(*self.pages, self.layout)
+        return decode_records(*self.pages)
 
     @property
     def replay(self) -> Replay:
-        rec = self.records
-        return replay(self.layout, rec.records, rec.skipped)
+        return replay(self.layout, self.records.records)
 
     def text(self) -> str:
         lines = [f"snapshot {self.tag}:"]
@@ -827,11 +826,11 @@ def check_invariants(before: Snapshot, after: Snapshot, status: fwu.Status | Non
             bad.append(f"I6: the confirmed image at {LOCATION_NAMES[lay][loc]} changed before a new one was confirmed")
 
     # I7 the pages decode, at most one torn entry, at the end of the current page
-    if (rec.current is None or rec.current.seq is None) and any(not p.blank for p in rec.pages):
+    if rec.current is None and any(not p.blank for p in rec.pages):
         bad.append("I7: neither status page has a valid header, and they are not both erased")
     if rec.current is not None:
         torn = rec.current.torn
-        last_written = rec.current.first_free - 1
+        last_written = rec.current.first_free - 2
         if len(torn) > 1:
             bad.append(f"I7: {len(torn)} torn entries in the current page: {torn}")
         elif torn and torn[0] != last_written:
@@ -1351,6 +1350,17 @@ class Bench:
         fwu.erase_update_state(self.cli, self.cfg.stlink_serial)
         self.erases["status pages"] = self.erases.get("status pages", 0) + 2
 
+    def write_page(self, addr: int, data: bytes) -> None:
+        """Rewrite one status page and reset, with the core held in reset meanwhile (the CLI
+        erases the page it writes)."""
+        if addr not in fwu.STATUS_PAGES or len(data) != fwu.PAGE_SIZE:
+            raise ValueError(f"not a whole status page: {addr:#010x}, {len(data)} bytes")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "page.bin"
+            p.write_bytes(data)
+            self._cli([*self._swd_under_reset(), "-w", str(p), f"{addr:#010x}", "-v", "-hardRst"], timeout_s=300)
+        self.erases["status pages"] = self.erases.get("status pages", 0) + 1
+
     def mass_erase(self) -> None:
         self._cli([*self._swd(), "-e", "all"], timeout_s=300)
         self.erases["mass"] = self.erases.get("mass", 0) + 1
@@ -1623,7 +1633,7 @@ class Bench:
 
     def read_records(self) -> Records:
         return decode_records(self.read(fwu.STATUS_PAGES[0], fwu.PAGE_SIZE),
-                              self.read(fwu.STATUS_PAGES[1], fwu.PAGE_SIZE), self.cfg.layout)
+                              self.read(fwu.STATUS_PAGES[1], fwu.PAGE_SIZE))
 
     def read_image(self, loc: int) -> FlashImage:
         addr = LOCATIONS[self.cfg.layout][loc]
@@ -1817,8 +1827,7 @@ def _main(argv: list[str]) -> int:
         print("status:", st.text() if st else f"none ({b.unit_state()})")
         rp = snap.replay
         print("next reset:", predict(rp, snap.images, snap.handoff.st_requested, b.usb_present(),
-                                     snap.handoff.failed_starts, snap.handoff.healthy_trial_loc,
-                                     snap.handoff.st_entered_marker).text())
+                                     snap.handoff.failed_starts, snap.handoff.healthy_trial_loc).text())
     elif a.command == "switch":
         if not a.hex or not a.layout:
             ap.error("switch needs HEX and --layout")

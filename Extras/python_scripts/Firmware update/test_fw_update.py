@@ -75,25 +75,26 @@ USB_REGRESSION = {"fwu.g3.capability", "fwu.g3.update_both_ways", "fwu.g3.refusa
 # Left out: Bluetooth OTA (G4, parked), and what does not test option 1's code (start-up time,
 # timings, DEV-1316, option 2's own cases).
 OPTION1 = {
-    # G1 boot stage and A/B slots, the settings page, the factory test (22)
+    # G1 boot stage and A/B slots, the settings page, the factory test (24)
     "fwu.g1.trial_ok", "fwu.g1.rollback_hang", "fwu.g1.rollback_reset", "fwu.g1.trial_reset_once",
     "fwu.g1.trial_reset_twice", "fwu.g1.outside_flash", "fwu.g1.compaction", "fwu.g1.migrate",
     "fwu.g1.cut_download", "fwu.g1.cut_after_end", "fwu.g1.cut_switch", "fwu.g1.cut_trial",
     "fwu.g1.torn_record", "fwu.g1.vos", "fwu.g1.wdg_hang", "fwu.g1.wdg_debug", "fwu.g1.wdg_idle",
-    "fwu.g1.settings_bad_block", "fwu.g1.settings_cut",
+    "fwu.g1.settings_bad_block", "fwu.g1.settings_cut", "fwu.g1.damaged_copy", "fwu.g1.record_cut",
     "fwu.g1.wdg_factory", "fwu.g1.factory_bt_drop", "fwu.g1.factory_cable",
-    # G3 USB update (19)
+    # G3 USB update (21)
     "fwu.g3.capability", "fwu.g3.update_both_ways", "fwu.g3.same_version", "fwu.g3.refusals",
     "fwu.g3.bad_images", "fwu.g3.resume", "fwu.g3.repeat_block", "fwu.g3.abort_timeout", "fwu.g3.on_trial",
     "fwu.g3.logging", "fwu.g3.stream_during_update", "fwu.g3.no_sd", "fwu.g3.dock_and_usb",
     "fwu.g3.no_sd_stream", "fwu.g3.bt_reboot", "fwu.g3.bt_module_restart",
     "fwu.g3.bt_module_limit", "fwu.g3.drive_busy", "fwu.g3.record_failed",
+    "fwu.g3.end_record_failed", "fwu.g3.cdc_stall",
     # G5 recovery (7)
     "fwu.g5.cmd_0x09", "fwu.g5.no_image", "fwu.g5.button", "fwu.g5.battery_no_dfu", "fwu.g5.boot_loop",
     "fwu.g5.consensys", "fwu.g5.dock_regression",
 }
-# Option 2 (copy-install) runs the same 48, and the four cases only its layout has: 52.
-OPTION2 = OPTION1 | {"fwu.g3.busy_backup", "fwu.g1.reset_mid_copy", "fwu.g3.bt_reconnect", "fwu.g3.cdc_stall"}
+# Option 2 (copy-install) runs the same 52, and the three cases only its layout has: 55.
+OPTION2 = OPTION1 | {"fwu.g3.busy_backup", "fwu.g1.reset_mid_copy", "fwu.g3.bt_reconnect"}
 
 # Bluetooth commands outside the update (BT_COMMUNICATION_PROTOCOL)
 GET_FW_VERSION, FW_VERSION_RESPONSE = 0x2E, 0x2F
@@ -428,7 +429,7 @@ class BenchCase(unittest.TestCase):
 
     def check_model(self, snap: fb.Snapshot, external_power: bool = True) -> fb.Decision:
         d = fb.predict(snap.replay, snap.images, snap.handoff.st_requested, external_power,
-                       snap.handoff.failed_starts, snap.handoff.healthy_trial_loc, snap.handoff.st_entered_marker)
+                       snap.handoff.failed_starts, snap.handoff.healthy_trial_loc)
         self.bench.ev.log("model", decision=d.text())
         self.bench.say(f"model: next reset -> {d.text()}")
         return d
@@ -871,14 +872,14 @@ class G1BootStage(BenchCase):
         rec = b.read_records()
         seq0 = rec.current.seq if rec.current else None
         n = 0
-        while rec.current is not None and rec.current.free >= fb.COMPACT_BELOW + 8 and n < 90:
+        while rec.current is not None and rec.current.free >= fb.COMPACT_BELOW + 16 and n < 90:
             cap = b.capability()
             img = self.newer(cap) if n % 2 == 0 else b.release_for(cap)
             _, out = self.update_usb(img, allow_older=n % 2 == 1)
             self.assert_settled(out, img.version, fwu.LAST_OK)
             rec = b.read_records()
             n += 1
-        b.say(f"{n} updates; {rec.current.free if rec.current else '?'} entries left in the current page")
+        b.say(f"{n} updates; {rec.current.free if rec.current else '?'} places left in the current page")
         cap = b.capability()
         img = self.newer(cap) if n % 2 == 0 else b.release_for(cap)
         self.send_no_end(img, allow_older=n % 2 == 1)
@@ -980,6 +981,107 @@ class G1BootStage(BenchCase):
             b.write_infomem(saved)
             b.wait_usb(True)
             b.wait_settled()
+
+    # --- every record and page header is stored twice ---------------------------------------
+    @case("fwu.g1.damaged_copy", start_state=False)
+    def test_damaged_copy(self):
+        """One copy of a record, or of the page header, damaged in flash: the unit behaves as if
+        nothing happened."""
+        b = self.bench
+        b.restore_release(clear_records=True)       # few records, so nothing is compacted meanwhile
+        self.start_state()
+        _, out = self.update_usb(self.newer())
+        self.assert_settled(out, self.newer().version, fwu.LAST_OK)
+        b.wait_healthy()
+        want, rec = b.status(), b.read_records()
+        page = rec.current
+        self.assertEqual((page.torn, page.half), ([], []), "the page is damaged before the test")
+        raw = b.read(page.addr, fwu.PAGE_SIZE)
+        b.ev.save("page_good.bin", raw)
+        last = {t: [r.index for r in rec.records if r.type == t][-1:] for t in (fb.ADOPT, fb.TRIAL, fb.CONFIRM)}
+        self.assertTrue(all(last.values()), f"a record type is missing: {rec.text(b.cfg.layout)}")
+        on_trial = raw[:last[fb.CONFIRM][0] * fb.ENTRY].ljust(fwu.PAGE_SIZE, b"\xff")   # as before its CONFIRM
+        names = fb.TYPE_NAMES[b.cfg.layout]
+        tries = [(f"{names[t]} copy {c + 1}", raw, last[t][0] + c) for t in last for c in (0, 1)]
+        tries += [(f"header copy {c + 1}", raw, c) for c in (0, 1)]
+        tries += [(f"{names[t]} copy {c + 1}, on trial", on_trial, last[t][0] + c)
+                  for t in (fb.ADOPT, fb.TRIAL) for c in (0, 1)]
+        try:
+            for what, good, place in tries:
+                with self.subTest(what=what):
+                    b.write_page(page.addr, fb.damage(good, place))
+                    self.assertTrue(b.wait_usb(True), f"{what}: the unit did not come back")
+                    out = b.wait_settled(want.version)
+                    self.assert_settled(out, want.version, want.last_update)
+                    self.assertEqual(out.status.route, want.route, f"{what}: the last route changed")
+                    now = b.read_records()
+                    b.ev.log("damaged_copy", what=what, records=now.text(b.cfg.layout))
+                    self.assertEqual(now.current.torn, [], f"{what}: a record was lost")
+                    self.assertEqual(now.current.addr, page.addr, f"{what}: the other page is in use")
+                    types = lambda r: [(x.type, x.loc, x.crc) for x in r.records if x.type != fb.ATTEMPT]
+                    self.assertEqual(types(now), types(rec), f"{what}: the records changed")
+        finally:
+            b.write_page(page.addr, raw)
+            b.wait_usb(True)
+            b.wait_settled()
+        b.wait_healthy()
+        _, out = self.update_usb(fwu.bumped(b.release_for(b.capability()), 2))
+        self.assert_settled(out, fwu.bumped(self.newer(), 1).version, fwu.LAST_OK)
+
+    @case("fwu.g1.record_cut", needs=("test_build:fault_injection",), start_state=False)
+    def test_record_cut(self):
+        """A reset part-way through writing either copy of the records of Start, End and the
+        confirmation (test build): the update finishes, or the last successful firmware runs."""
+        # The reset stands in for the power cut, as in settings_cut. The firmware's writes to the
+        # status pages in an update: 0 and 1 are Start's record, 2 and 3 End's, 4 and 5 the
+        # confirmation by the new image, so that image is the test build as well.
+        b = self.bench
+        self._fault_build()
+        mem = fwu.read_hex(b.cfg.test_builds["fault_injection"])
+        by, seen = 0, []
+        cuts = [(n, d) for n in (0, 1) for d in (0, 8, 32, 2000)] + [(n, d) for n in (2, 3, 4, 5) for d in (0, 16, 2000)]
+        for skip, delay in cuts:
+            with self.subTest(write=skip, delay=delay):
+                b.wait_healthy()
+                cap, old = b.capability(), b.status().version
+                by += 1
+                addr = fwu.APP_ADDR if cap.layout == fwu.LAYOUT_COPY_INSTALL else \
+                    (fwu.SLOT_B_ADDR if cap.running_slot == 1 else fwu.SLOT_A_ADDR)
+                img = fwu.bumped(fwu.image_at(mem, addr), by)
+                if cap.layout == fwu.LAYOUT_COPY_INSTALL:    # so that Start does not begin with a backup
+                    with b.usb() as d:
+                        fl = fwu.FwuLink(d)
+                        self.assert_result(fwu.start_session(fl, img), fwu.OK, "Start, so that a backup exists")
+                        fl.abort()
+                b.arm_fault(fb.FAULT_RECORD_CUT, skip, delay)
+                try:
+                    with b.usb() as d:
+                        if skip < 2:
+                            fwu.FwuLink(d).start(img)
+                        else:
+                            fwu.send_image(fwu.FwuLink(d), img, fb.BLOCK_USB)
+                except (fwu.FwuError, fwu.DockError, OSError):
+                    pass                         # the unit reset inside the command: no reply
+                end = time.monotonic() + b.timeouts["port_gone"] + b.timeouts["back"]
+                while b.fault_state() == "armed" and time.monotonic() < end:
+                    time.sleep(1.0)
+                self.assertEqual(b.fault_state(), "struck", "the write was never reached: nothing was tested")
+                self.assertTrue(b.wait_usb(True), "the unit did not come back")
+                out = b.wait_settled()
+                rec = b.read_records()
+                seen.append({"write": skip, "delay": delay, "torn": rec.current.torn if rec.current else None,
+                             "half": rec.current.half if rec.current else None,
+                             "ran": "new" if out.status.version == img.version else "old"})
+                b.ev.log("record_cut", **seen[-1], records=rec.text(b.cfg.layout))
+                self.assertTrue(out.confirmed, f"not settled: {out.status.text()}")
+                self.assertIn(out.status.version, (old, img.version), "neither the new firmware nor the last good one")
+                self.assertIsNotNone(rec.current, "no status page with a valid header")
+        b.ev.save("record_cut.json", json.dumps(seen, indent=2))
+        self.assertTrue(any(x["torn"] or x["half"] for x in seen), "no cut left a damaged copy: nothing was torn")
+        b.wait_healthy()
+        img = fwu.bumped(b.release_for(b.capability()), by + 1)
+        _, out = self.update_usb(img)
+        self.assert_settled(out, img.version, fwu.LAST_OK)
 
     @case("fwu.g1.outside_flash")
     def test_outside_flash(self):
@@ -1565,12 +1667,44 @@ class G3UsbUpdate(BenchCase):
                 fl = fwu.FwuLink(d)
                 self.assert_result(fwu.start_session(fl, img), fwu.OK, "Start, so that a backup exists")
                 fl.abort()
-        b.arm_fault(fb.FAULT_RECORD)
+        b.arm_fault(fb.FAULT_RECORD, block=1)
+        with b.usb() as d:
+            fl = fwu.FwuLink(d)
+            self.assert_result(fl.start(img), fwu.OK, "Start with one copy of its record not written")
+            self.assertEqual(b.fault_state(), "struck", "no record was written: nothing was tested")
+            fl.abort()
+        b.arm_fault(fb.FAULT_RECORD, block=2)
         with b.usb() as d:
             st = fwu.FwuLink(d).start(img)
         self.assertEqual(b.fault_state(), "struck", "no record was written: nothing was tested")
         self.assert_result(st, fwu.FLASH_ERROR if b.cfg.layout == fwu.LAYOUT_AB else fwu.RECORDS_FULL,
                            "Start whose record will not write")
+        self._restarts_and_updates(img)
+
+    @case("fwu.g3.end_record_failed", needs=("test_build:fault_injection",), start_state=False)
+    def test_end_record_failed(self):
+        """End whose install record will not write (test build): End says so, the session is over,
+        the unit restarts on the firmware it had, and the next update works."""
+        b = self.bench
+        self._fault_build()
+        self.pin_reset_settled()
+        b.wait_healthy()
+        img = self.newer()
+        self.send_no_end(img)
+        b.arm_fault(fb.FAULT_RECORD, block=2)
+        code = fwu.FLASH_ERROR if b.cfg.layout == fwu.LAYOUT_AB else fwu.RECORDS_FULL
+        with b.usb() as d:
+            fl = fwu.FwuLink(d)
+            st = fl.end()
+            self.assertEqual(b.fault_state(), "struck", "no record was written: nothing was tested")
+            self.assert_result(st, code, "End whose record will not write")
+            self.assert_result(fl.abort(), fwu.NO_SESSION, "Abort after it: the session is over")
+            self.assert_result(fl.start(img), code, "Start before the unit has restarted")
+        self._restarts_and_updates(img)
+
+    def _restarts_and_updates(self, img) -> None:
+        """After a record that did not write: a restart on the firmware it had, then an update."""
+        b = self.bench
         t0 = time.monotonic()
         while b.usb_present() and time.monotonic() - t0 < b.timeouts["bt_reboot"]:
             b.try_status()
@@ -1679,7 +1813,7 @@ class G3UsbUpdate(BenchCase):
         b.say(f"rebooted {took:.0f} s after the host disconnected")
         b.wait_settled()
 
-    @case("fwu.g3.cdc_stall", layouts=(2,))
+    @case("fwu.g3.cdc_stall")
     def test_cdc_stall(self):
         """A PC that sends commands and stops reading the replies: no watchdog reset, and whole
         replies again once it reads."""

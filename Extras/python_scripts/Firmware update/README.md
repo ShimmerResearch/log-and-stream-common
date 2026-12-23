@@ -81,8 +81,8 @@ python test_fw_update.py --list
 | `first-pass` | The ten items that show an option works at all |
 | `automated` | Every G1, G3 and G5 item that needs no operator |
 | `attended` | Every G1, G3 and G5 item that prompts the operator |
-| `option1` | The 48 items that verify option 1's own code (`option1-unattended`: the 34 with no operator; `option1-attended`: the 14 with one) |
-| `option2` | The same 48 and the four only copy-install has (`busy_backup`, `reset_mid_copy`, `bt_reconnect`, `cdc_stall`), 52 items, on an option 2 build with `layout` 2 (`option2-unattended`: 38; `option2-attended`: 14) |
+| `option1` | The 52 items that verify option 1's own code (`option1-unattended`: the 38 with no operator; `option1-attended`: the 14 with one) |
+| `option2` | The same 52 and the three only copy-install has (`busy_backup`, `reset_mid_copy`, `bt_reconnect`), 55 items, on an option 2 build with `layout` 2 (`option2-unattended`: 41; `option2-attended`: 14) |
 | `verdicts` | `fwu.g1.vos` and `fwu.g1.torn_record` |
 | `bluetooth` | The G4 items, over Classic and over BLE, and the G3 first-pass items again: on an option N + Bluetooth build |
 | `all` | Everything |
@@ -111,7 +111,7 @@ If none of these brings the unit back, the run stops and reports it out of servi
 
 TAMP_BKP17R counts the settings reads that failed the flash error check (in modes 3 and 5, the pulses), so `settings_cut` also shows whether a reset can tear a write. `settings_bad_block`, `settings_cut`, `bt_reboot` and `bt_module_restart` cover two faults found by review on 22 Dec 2026. `settings_cut` also covers a page written only part-way: the blocks after the cut read blank, with no flash error. Both options write blocks 1 to 31 and then block 0, so a cut leaves the defaults or the whole new settings.
 
-**The boot model** (`replay` and `predict` in `fwu_bench.py`) follows the frozen builds of 22 Dec 2026, option 1 common `b9016c5` and option 2 common `4154781`, one record and one decision at a time. It was compared with their C code, built for the PC, on random record histories with records lost.
+**The boot model** (`replay` and `predict` in `fwu_bench.py`) follows the approved record design of 23 Dec 2026 (every record stored twice; not yet compared with the committed firmware, and the record format number is provisional), one record and one decision at a time. The model before it was compared with both options' C code, built for the PC, on random record histories with records lost.
 
 **What the suite does not test:** a very slow SD card, a flash error interrupt that arrives late (unless `settings_cut`'s sweep provokes one), a power loss within microseconds of a trial start, and the option bytes (watchdog and write protection), which it never changes.
 
@@ -124,7 +124,7 @@ TAMP_BKP17R counts the settings reads that failed the flash error check (in mode
 - **The boot-loop limit.** Ten starts in a row that never reach healthy (about 42 s after a reset on unit C) send the unit to ST's bootloader, as designed. Every case therefore ends by waiting until the hand-off's `failedStarts` is 0.
 - **Flash is written with the core held in reset** (`mode=UR`). A hot-plug write races the running code, and some files (the Debug combined hex) failed every time with "failed to download Sector[0]".
 - **The dock's FTDI port is opened with DTR and RTS low** (`DockSerial(dock=True)`): they drive the unit's NRST and BOOT0. The USB-C CDC port must keep pyserial's default, DTR high, or the firmware does not answer.
-- **After a torn record entry, option 1 keeps an image it doesn't know as the fallback** and starts the confirmed one, unless it was flashed through ST's bootloader (common b9016c5). To flash a unit by ST-Link, write both slots (the combined hex, as the suite does) or erase the status pages too.
+- **Every record and the page header is stored twice**, and one good copy is enough. `damaged_copy` damages one copy at a time; `record_cut` resets the unit part-way through writing one. The boot stage's own record writes have no test build, so they are not cut.
 - **An image the records already name is never adopted again** (SHIMMER3R_FIRMWARE_UPDATE.md 4.2), so `outside_flash` takes the first version up whose CRC no record names.
 - **The firmware rewrites some infomem at its first start**: the Bluetooth baud default when it is 0, and the SD card's `sdlog.cfg` settings. The switch notes these rather than failing; the bench file's `infomem_master` should hold what the unit settles to.
 - **`battery`** in the bench file says what cuts the power (`none`, `wired`, `removable`), and **`answer_file`** lets an operator's answers come from a file, so a person relaying through a chat can drive the attended cases.

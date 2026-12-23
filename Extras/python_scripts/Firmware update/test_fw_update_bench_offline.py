@@ -72,8 +72,8 @@ class Pages(unittest.TestCase):
         self.assertEqual(p.seq, 7)
         self.assertEqual([r.type for r in p.records], [fb.ADOPT, fb.RESULT])
         self.assertEqual(p.records[0].crc, OLD)
-        self.assertEqual(p.first_free, 3)
-        self.assertEqual(p.free, fb.ENTRIES - 3)
+        self.assertEqual(p.first_free, 6)
+        self.assertEqual(p.free, fb.ENTRIES - 6)
         self.assertEqual(p.torn, [])
 
     def test_torn_entry_is_skipped_and_reported(self):
@@ -81,8 +81,23 @@ class Pages(unittest.TestCase):
         bad[13] ^= 0xFF
         p = fb.decode_page(fwu.STATUS_PAGES[0], fb.make_page(1, [E(fb.ADOPT, 1, 0, OLD), bytes(bad)]))
         self.assertEqual([r.type for r in p.records], [fb.ADOPT])
-        self.assertEqual(p.torn, [2])
-        self.assertEqual(p.first_free, 3)
+        self.assertEqual(p.torn, [4])
+        self.assertEqual(p.first_free, 6)
+
+    def test_one_bad_copy_changes_nothing(self):
+        good = fb.make_page(7, [E(fb.ADOPT, 1, 0, OLD), E(fb.TRIAL, 2, 0, NEW)])
+        want = fb.decode_page(fwu.STATUS_PAGES[0], good)
+        for n in range(6):
+            p = fb.decode_page(fwu.STATUS_PAGES[0], fb.damage(good, n))
+            self.assertEqual((p.seq, p.records, p.first_free, p.torn), (7, want.records, 6, []), n)
+            self.assertEqual(p.half, [n])
+        both = fb.decode_page(fwu.STATUS_PAGES[0], fb.damage(fb.damage(good, 2), 3))
+        self.assertEqual(([r.type for r in both.records], both.torn, both.half), ([fb.TRIAL], [2], []))
+        # a cut between the two copies: the first is enough, and the pair is used up
+        cut = good[:7 * fb.ENTRY] + b"\xff" * fb.ENTRY + good[8 * fb.ENTRY:]
+        cut = cut[:6 * fb.ENTRY] + E(fb.CONFIRM, 2, 0, NEW) + cut[7 * fb.ENTRY:]
+        p = fb.decode_page(fwu.STATUS_PAGES[0], cut)
+        self.assertEqual((p.records[-1].type, p.half, p.first_free), (fb.CONFIRM, [7], 8))
 
     def test_erased_and_foreign_pages(self):
         blank = fb.decode_page(fwu.STATUS_PAGES[0], fb.make_page(None))
@@ -90,6 +105,7 @@ class Pages(unittest.TestCase):
         self.assertTrue(blank.blank)
         foreign = bytearray(fb.make_page(3))
         foreign[0] ^= 1
+        foreign[fb.ENTRY] ^= 1
         p = fb.decode_page(fwu.STATUS_PAGES[1], bytes(foreign))
         self.assertIsNone(p.seq)
         self.assertFalse(p.blank)
@@ -293,23 +309,6 @@ class PredictAB(unittest.TestCase):
         imgs = {1: img(1, 0, valid=False), 2: img(2, NEW)}
         self.assertEqual((lambda d: (d.action, d.loc))(fb.predict(rp, imgs, False, True)), ("adopt", 2))
         self.assertEqual(fb.predict(rp, imgs, False, True, 10).action, "st_bootloader")
-
-    def test_a_lost_record_does_not_make_a_named_image_look_new(self):
-        # common b9016c5: beside a good confirmed image it is kept as the fallback
-        good = [E(fb.ADOPT, 1, 0, OLD), E(fb.KNOWN, 2, 0, OTHER)]
-        imgs = {1: img(1, OLD), 2: img(2, NEW)}
-        page = lambda *e: fb.make_page(1, list(e))
-        rep = lambda raw: (lambda r: fb.replay(AB, r.records, r.skipped))(fb.decode_records(raw, fb.make_page(None), AB))
-        act = lambda raw, i=imgs, **kw: (lambda d: (d.action, d.loc))(fb.predict(rep(raw), i, False, True, **kw))
-        torn = page(good[0], b"\x00" * 16)
-        self.assertEqual(act(page(*good)), ("adopt", 2), "clean records: new, adopted")
-        self.assertEqual(act(torn), ("start", 1), "a torn entry: kept, the confirmed one starts")
-        self.assertEqual(act(torn, from_st=True), ("adopt", 2), "flashed through ST's bootloader: new")
-        self.assertEqual(act(torn, {1: img(1, 0, valid=False), 2: img(2, NEW)}), ("adopt", 2), "no good confirmed image")
-        lost = b"\x00" * 16 + page(*good)[16:]
-        self.assertEqual(rep(lost).confirmed_crc, OLD, "a page whose header went bad is still read")
-        self.assertEqual(act(lost), ("start", 1))
-        self.assertIsNone(fb.decode_records(lost, fb.make_page(None), CI).current, "layout 1 only")
 
     def test_handoff_healthy_trial(self):
         self.assertEqual(fb.Handoff(True, 0, 0, 0, fb.STARTED_TRIAL | 2).healthy_trial_loc, 2)
@@ -733,7 +732,7 @@ class SuiteShape(unittest.TestCase):
         names = [fn.item for cls, fn in self.items() if cls is not suite.G4BluetoothBle]
         self.assertEqual(len(names), len(set(names)), "an item twice")
         per = {g: sum(1 for n in names if n.startswith(f"fwu.{g}.")) for g in ("g1", "g3", "g4", "g5")}
-        self.assertEqual(per, {"g1": 24, "g3": 23, "g4": 24, "g5": 8})
+        self.assertEqual(per, {"g1": 26, "g3": 24, "g4": 24, "g5": 8})
         ble = [fn.item for cls, fn in self.items() if cls is suite.G4BluetoothBle]
         self.assertEqual(sorted(ble), sorted(n for n in names if n.startswith("fwu.g4.")))
 
@@ -752,28 +751,28 @@ class SuiteShape(unittest.TestCase):
         self.assertEqual(run("verdicts"), {"fwu.g1.vos", "fwu.g1.torn_record"})
         self.assertFalse(run("automated") & run("attended"))
         self.assertTrue(all(i.startswith(("fwu.g1.", "fwu.g3.", "fwu.g5.")) for i in run("automated") | run("attended")))
-        self.assertEqual(len(run("all")), 79 + 24)
+        self.assertEqual(len(run("all")), 82 + 24)
 
-    def test_option1_run_is_the_48(self):
+    def test_option1_run_is_the_52(self):
         names = {fn.item for _cls, fn in self.items()}
-        self.assertEqual(len(suite.OPTION1), 48)
+        self.assertEqual(len(suite.OPTION1), 52)
         self.assertLessEqual(suite.OPTION1, names, "an OPTION1 item that is not a case")
         per = {g: sum(1 for n in suite.OPTION1 if n.startswith(f"fwu.{g}.")) for g in ("g1", "g3", "g4", "g5")}
-        self.assertEqual(per, {"g1": 22, "g3": 19, "g4": 0, "g5": 7})
+        self.assertEqual(per, {"g1": 24, "g3": 21, "g4": 0, "g5": 7})
         sel = {cls.item_name(fn) for cls, fn in self.items() if suite.selected("option1", cls, fn)}
         self.assertEqual(sel, suite.OPTION1)
         unattended = {cls.item_name(fn) for cls, fn in self.items() if suite.selected("option1-unattended", cls, fn)}
-        self.assertEqual(len(unattended), 34)
+        self.assertEqual(len(unattended), 38)
         self.assertTrue(all("P" not in fn.how for cls, fn in self.items() if cls.item_name(fn) in unattended))
         attended = {cls.item_name(fn) for cls, fn in self.items() if suite.selected("option1-attended", cls, fn)}
         self.assertEqual(len(attended), 14)
         self.assertEqual(attended | unattended, suite.OPTION1)
 
-    def test_option2_run_is_the_same_48_and_its_own_four(self):
+    def test_option2_run_is_the_same_52_and_its_own_three(self):
         run = lambda name: {cls.item_name(fn) for cls, fn in self.items() if suite.selected(name, cls, fn)}
         self.assertEqual(run("option2"), suite.OPTION1 | {"fwu.g3.busy_backup", "fwu.g1.reset_mid_copy",
                                                            "fwu.g3.bt_reconnect", "fwu.g3.cdc_stall"})
-        self.assertEqual((len(run("option2-unattended")), len(run("option2-attended"))), (38, 14))
+        self.assertEqual((len(run("option2-unattended")), len(run("option2-attended"))), (41, 14))
         self.assertEqual(run("option2-unattended") | run("option2-attended"), run("option2"))
         by_item = {fn.item: fn for _cls, fn in self.items()}
         self.assertTrue(all(2 in by_item[i].layouts for i in suite.OPTION2), "an option 2 item that layout 2 skips")
@@ -794,7 +793,7 @@ class SuiteShape(unittest.TestCase):
     def test_list(self):
         text = suite.list_cases()
         self.assertIn("fwu.g4.padding@ble", text)
-        self.assertEqual(len(text.splitlines()), 1 + 79 + 24)
+        self.assertEqual(len(text.splitlines()), 1 + 82 + 24)
 
 
 if __name__ == "__main__":
