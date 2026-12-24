@@ -25,6 +25,8 @@
 #define INFOMEM_SEG_A_ADDR 0x1980
 #define INFOMEM_SEG_SIZE   128
 
+void InfoMem_update(uint8_t *configBytePtr);
+
 #endif
 
 #endif /* HOST_TEST_STUB_HAL_INFOMEM_H */

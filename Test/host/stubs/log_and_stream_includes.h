@@ -103,8 +103,15 @@
  * use the hostStub_* setters in host_stubs.h.
  * -------------------------------------------------------------------------- */
 
-/* Comms/shimmer_bt_uart.h - needs firmware-side RN4X/RN4678.h */
+/* Comms/shimmer_bt_uart.h - needs firmware-side RN4X/RN4678.h. host_stubs.c
+ * defines the first; the others belong to the suite that links the modules
+ * calling them. */
 char *ShimBt_macIdStrPtrGet(void);
+uint8_t *ShimBt_macIdBytesPtrGet(void);
+uint8_t ShimBt_isBleCurrentlyEnabled(void);
+uint8_t ShimBt_isBtClassicCurrentlyEnabled(void);
+char *ShimBt_getBtVerStrPtr(void);
+uint8_t ShimBt_getBtVerStrLen(void);
 
 #if defined(SHIMMER3R)
 /* The Shimmer3R firmware's Shimmer_Driver/hal_pressure.h, and the HAL delay

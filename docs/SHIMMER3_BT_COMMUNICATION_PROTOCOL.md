@@ -2173,7 +2173,11 @@ Writing a chunk does considerably more than copy bytes. In order:
    is queued for rewrite. The blocks are InfoMem 34-117 and 133-174
    ([SHIMMER3_CONFIGURATION_INFOMEM.md](SHIMMER3_CONFIGURATION_INFOMEM.md) §7).
    A block that spans two chunks is copied after each, so the dump holds the
-   whole block once its last byte has arrived.
+   whole block once its last byte has arrived. On Shimmer3R the gyro range's
+   high bit is in byte 130, a later chunk than its block. If that bit changes the
+   range, the block moves to the new range and the range it was first filed under
+   gets its old record back (DEV-1879;
+   [SHIMMER3_CALIBRATION.md](SHIMMER3_CALIBRATION.md) §8.1).
 5. The corrected image, and on Shimmer3R the dump with it, is flushed to
    InfoMem in full (`LogAndStream_infomemUpdate()`).
 6. The SD header mirror is rebuilt and the SD configuration file is queued for
@@ -4519,6 +4523,12 @@ them.
   started at 0 or 128. The mixed gyro block this caused was seen on one
   Shimmer3R on LogAndStream v1.01.027 over BLE. **Move under Verified against**
   once the change is on `main` and the pin is bumped.
+- **A `SET_INFOMEM_COMMAND` that changes the gyro range's high bit** (Shimmer3R,
+  step 4 of [§7.5](#75-infomem)) is handled in a `log-and-stream-common` change
+  later than the `f3cf73e` pin (DEV-1879). At the pin, a new calibration for
+  ±2000 or ±4000 dps was filed under ±125 or ±250 dps and then replaced by the
+  dump's record. From source and `Test/host/test_calib_persist.c`, not seen on a
+  unit.
 - **`SET_RWC_COMMAND` waits for the end of sensing.** The deferral in
   [§7.7](#77-sd-logging-and-trial-configuration) (`ShimRtc_setRwc` and
   `ShimRtc_applyDeferredRwc` in `RTC/shimmer_rtc.c`, applied from

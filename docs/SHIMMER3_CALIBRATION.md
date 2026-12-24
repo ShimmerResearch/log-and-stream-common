@@ -101,7 +101,7 @@ keeps them synchronised:
 | Where | Shape | Purpose |
 |---|---|---|
 | Configuration bytes (InfoMem) | Bare 21-byte blocks at fixed offsets | The authoritative persistent copy; survives power loss |
-| Calibration dump in RAM | Self-describing blob, header + per-sensor records | What `GET`/`SET_CALIB_DUMP` page across; carries per-sensor timestamps and covers ranges that are not currently selected |
+| Calibration dump in RAM | Self-describing blob, header + per-sensor records | What `GET`/`SET_CALIB_DUMP` page across; carries per-sensor timestamps and covers ranges that are not currently selected. On Shimmer3R, every InfoMem write also stores it in flash (§8.5) |
 | SD-card file `/Calibration/calib_<mac4>` | Byte-identical copy of the RAM blob | Lets a logged trial be converted after the fact, and survives a configuration rewrite |
 | SD-card data-file header | Bare 21-byte blocks at `SDH_*` offsets, plus timestamps | Stamped into each logged file so the file is self-describing |
 
@@ -185,7 +185,10 @@ so the same sensor appears once per range for which a set exists.
 An all-zero timestamp means "never calibrated, this is a firmware default seed"
 — `ShimCalib_singleSensorToCalibDump` is called with `setCalibTsZero = 1` on the
 boot path and `0` when a genuine calibration is being recorded, in which case it
-stamps `RTC_getRwcTime()`.
+stamps `RTC_getRwcTime()`. So a zero timestamp can also be a real calibration
+that start-up took from the configuration bytes, which hold no time. On
+Shimmer3R a record in the flash copy keeps its timestamp across a restart, unless
+the configuration bytes hold a different block for that range (§8.5).
 
 ### 2.3 Sensor IDs
 
@@ -432,9 +435,9 @@ If a read fails partway, the file is shorter than the dump its own length field
 declares, that field declares a dump larger than the 1024-byte RAM or fewer than
 the 8 bytes of its own version header (the field is checked as the file has it,
 before it is clamped to the RAM), or (on Shimmer3R, which takes the file's size
-from `f_stat`) `f_stat` fails, the RAM is rebuilt from the configuration bytes
-(`ShimCalib_init` + `ShimCalib_initFromConfigBytesAll`, as at boot) instead of
-being left as read, and the function still returns 0. That matters because both
+from `f_stat`) `f_stat` fails, the RAM is rebuilt as at boot
+(`ShimCalib_initFromFlashOrDefaults` + `ShimCalib_initFromConfigBytesAll`, §8.5)
+instead of being left as read, and the function still returns 0. That matters because both
 callers answer a non-zero return by writing the RAM back to the card, which here
 would replace a file that may read cleanly next time.
 
@@ -514,7 +517,8 @@ the generic command and read the sensor ID.
 
 When no calibration is stored, the firmware seeds a default set for every
 sensor and every range it knows about. `ShimCalib_defaultAll` runs from
-`ShimCalib_init`.
+`ShimCalib_init`. On Shimmer3R it also runs after the flash copy is loaded, and
+then adds only the records the copy lacks (§8.5).
 
 That fixes the size of a factory-fresh blob, which is worth knowing because it
 is what a host sees on a device that has never been calibrated:
@@ -825,6 +829,13 @@ with the **currently configured range** for that sensor. Two wrappers drive it:
 | `ShimCalib_initFromConfigBytesAll` | Boot | Zeroed |
 | `ShimCalib_updateFromConfigBytesAll` | After a configuration change | `RTC_getRwcTime()` |
 
+A write to InfoMem copies only the blocks it touches, through
+`ShimCalib_configBytesWriteToCalibDump`, with `RTC_getRwcTime()`. Bluetooth's
+`SET_INFOMEM` does this, and so does the dock's SET of `UART_PROP_INFOMEM`
+(DEV-1879). Before DEV-1879 a dock write reached the configuration bytes only.
+An undock with no calibration file on the card then wrote the old calibration to
+a new one.
+
 Only blocks that pass the "not all `0xFF`" test are promoted (§3.3).
 
 Both wrappers cover all six blocks in §4.1: the first four from the first
@@ -832,8 +843,20 @@ Both wrappers cover all six blocks in §4.1: the first four from the first
 pair is covered only after LogAndStream v1.01.009 (DEV-996).
 
 Because the record is tagged with the *current* range, this direction cannot
-populate sets for ranges that are not selected. Only a `SET_CALIB_DUMP` or the
-firmware defaults can do that.
+populate sets for ranges that are not selected. Those come from a
+`SET_CALIB_DUMP`, the card's file, the Shimmer3R's flash copy (§8.5) or the
+firmware defaults.
+
+> **On Shimmer3R the gyro's range and its block can arrive in different
+> writes.** The range's low two bits are in byte 8, the block is at 55-75, and
+> the range's high bit is in byte 130, past the end of a 128-byte write
+> ([configuration](SHIMMER3_CONFIGURATION_INFOMEM.md) §4.1). So when a host
+> moves the gyro to or from ±2000 or ±4000 dps, the block arrives while the
+> range still reads as another one. The firmware files it there and keeps the
+> record it replaced. If the high bit then changes the range, that record goes
+> back and the block is filed under the new range. Firmware before DEV-1879 left
+> the block under the wrong range, and Bluetooth then copied the new range's old
+> record over it in the configuration bytes.
 
 ### 8.2 Calibration dump to configuration bytes and SD header
 
@@ -897,10 +920,10 @@ listed sensors, so neither path is reached today.
    blob wholesale and immediately pushes to configuration bytes, InfoMem and the
    SD header.
 2. **The configuration bytes are the persistent authority across a power
-   cycle.** The RAM blob is rebuilt from them at boot by
-   `ShimCalib_initFromConfigBytesAll`, so anything present only in the RAM blob
-   — most importantly, sets for non-selected ranges loaded from the SD file — is
-   lost on reset unless it was written back.
+   cycle, for the ranges in use.** At boot `ShimCalib_initFromConfigBytesAll`
+   puts their blocks in the RAM blob. Every other range comes from the
+   Shimmer3R's flash copy (§8.5). A Shimmer3 has no such copy, so there a range
+   not in use goes back to its default at reset, until the card's file is read.
 3. **The SD file is a snapshot, not a live copy.** It is read only by an
    explicit `ShimCalib_file2Ram` and written only by an explicit
    `ShimCalib_ram2File`; it does not track changes made over Bluetooth on its
@@ -909,7 +932,7 @@ listed sensors, so neither path is reached today.
    of what was in force when the file was created. Nothing ever reads
    calibration back out of it.
 
-### 8.4 Docked deferral
+### 8.4 Docked deferral and undock
 
 Writing the calibration file requires the SD card, which is not available to the
 firmware while the device is docked and the card is presented to the host. The
@@ -925,7 +948,16 @@ checks the flag:
 - **Set:** it writes the RAM image over the card's file and clears the flag.
   InfoMem is not rebuilt from the file; it took the calibration when Bluetooth
   wrote it.
-- **Clear:** it loads the file into RAM and rebuilds InfoMem from it.
+- **Clear:** it loads the file into RAM and rebuilds InfoMem from it. If the
+  card has no file, it creates one from the RAM image.
+
+**A calibration written from the dock does not set the flag** (DEV-1879). The
+SET of `UART_PROP_INFOMEM` puts it in the RAM image, so a file the undock creates
+holds it. But the host on the dock has the card too, and may have written the
+file itself. With the flag set, undocking would replace that file. So a host that
+writes InfoMem from the dock to a unit whose card already has a calibration file
+has to update the file as well, or undocking loads the old one over the new
+calibration.
 
 So while the unit is docked, a host that has the card reads a file that
 undocking is about to overwrite. The dock's `UART_PROP_CALIB_DUMP` (DEV-1826,
@@ -942,6 +974,57 @@ neither, is not docked by that test, though the PC has its card. A calibration w
 goes straight to the card's file, through the unit's own mount of the card,
 and the flag stays clear (DEV-1829). A Shimmer3R on USB-C showed this on the
 bench on 21 Dec 2026.
+
+### 8.5 Start-up, and the Shimmer3R's flash copy
+
+A Shimmer3R's flash holds the RAM image straight after the configuration bytes
+([configuration](SHIMMER3_CONFIGURATION_INFOMEM.md) §1.3), and every InfoMem
+write programs both. A Shimmer3 stores the configuration bytes only.
+
+`ShimConfig_loadSensorConfigAndCalib` fills the RAM image in this order. Each
+step has the last word over the one before:
+
+1. **The firmware's defaults**, for every sensor and range.
+2. **The flash copy**, on Shimmer3R, if it is valid (below).
+3. **The configuration bytes**, for the ranges in use.
+4. **The card's calibration file**, if the unit is not docked and the card has
+   one. If it has none, the file is created from the RAM image.
+
+The first two run before the configuration is read, because start-up can write
+InfoMem back while it reads or corrects the configuration, and on Shimmer3R that
+write would replace the flash copy.
+
+**Firmware before DEV-1879 never read the flash copy.** A Shimmer3R whose card
+had no calibration file lost the calibration of every range not in use at each
+restart, and the next undock wrote the defaults to the card in its place.
+
+**A flash copy is valid if both of these hold.** Otherwise it is not used, and
+the unit starts from the defaults and the configuration bytes:
+
+| Check | What it refuses |
+|---|---|
+| Its last 16 bytes are not all `0xFF` | Blank flash, and a write that power loss cut short: the pages are erased, then programmed in ascending order |
+| Its length field is 8 to 1022 | A damaged header, and a copy that is all zeros. It is the rule for the card's file and for `SET_CALIB_DUMP` |
+
+**A copy from older firmware is valid.** The version in its header is not
+compared, because a record means the same whichever firmware wrote it. The header
+then gets the running firmware's version, and a sensor or range the copy has no
+record for gets its default. A default an older firmware stored stays as it was,
+as it does in the card's file.
+
+**When the copy and the configuration bytes disagree about a range in use, the
+configuration bytes win.** They can be the newer of the two: a calibration set
+over Bluetooth is written there first, and firmware before DEV-1879 put a dock
+write only there. There are two exceptions, on Shimmer3R, where the record is
+kept:
+
+- the block equals the record, so the record keeps its timestamp;
+- the block equals the record of another range of the same sensor. A range
+  changed on its own, by a Bluetooth range command or an edited `sdlog.cfg`,
+  leaves the old range's block in the configuration bytes.
+
+`Test/host/test_calib_persist.c` runs these rules on both platforms: start-up,
+the dock's InfoMem write and the undock, comparing every record.
 
 ## 9. Host SDK mapping
 
@@ -1007,6 +1090,11 @@ Two divergences are worth knowing about:
   never seeded and never given a length. Whether these were ever populated by an
   older firmware, and therefore whether a legacy blob might contain them, is not
   determinable from the current source.
+- **The flash copy at start-up, and the dock write to the dump (§8.1, §8.4,
+  §8.5).** These are in a change later than the pin in **Verified against**
+  (DEV-1879). At the pin nothing read the flash copy, and the dock's SET of
+  `UART_PROP_INFOMEM` did not reach the dump. The host tests cover them; no unit
+  has run them yet.
 - ~~Shimmer3 `SC_SENSOR_BMP180_PRESSURE` (36)~~ — resolved: the firmware never
   creates one. The only reference in `Calibration/shimmer_calibration.c` is the
   `case` label that returns its length; there is no writer. A record with this

@@ -45,6 +45,11 @@ uint8_t shimmerCalib_ram[SHIMMER_CALIB_RAM_MAX], shimmerCalib_macId[5],
 uint16_t shimmerCalib_ramLen, shimmerCalib_ramTempLen, shimmerCalib_ramTempMax;
 /* ShimCalib_getRamChangeCount() */
 static uint8_t shimmerCalib_ramChangeCount;
+#if defined(SHIMMER3R)
+/* While set, a default is stored only where the store has no record
+ * (ShimCalib_defaultWrite) */
+static uint8_t shimmerCalib_seedMissingOnly;
+#endif
 
 uint8_t ShimCalib_getRamChangeCount(void)
 {
@@ -65,6 +70,75 @@ void ShimCalib_init(void)
   ShimCalib_initVer();
 
   ShimCalib_defaultAll();
+}
+
+#if defined(SHIMMER3R)
+/* Load the store from the copy that InfoMem_update() keeps in flash. Returns 0
+ * if it was loaded, 1 if there is no valid copy, in which case the store is
+ * left as it was.
+ *
+ * A copy is valid if both of these hold:
+ *   - its last quadword has been written. InfoMem_update() erases the pages and
+ *     then programs the copy in ascending order, so a last quadword that reads
+ *     as erased means blank flash, or a write that power loss cut short. It is
+ *     looked at first, so that nothing else of an unfinished copy is read;
+ *   - its length field covers at least the version header and fits the store:
+ *     the rule for the card's file and for a dump written over Bluetooth. That
+ *     also refuses a copy written before the store was first filled, which is
+ *     all zeros.
+ *
+ * The firmware version in the header is not looked at. A record means the same
+ * whichever firmware wrote it, so a copy from an older one is kept, and gets
+ * this firmware's default for any sensor and range it has no record for. */
+static uint8_t ShimCalib_flash2Ram(void)
+{
+  uint8_t lastQuadWord[QUAD_WORD_BYTE_SIZE];
+  uint16_t declaredLen = 0;
+  uint8_t i;
+
+  InfoMem_readCalib(lastQuadWord, SHIMMER_CALIB_RAM_MAX - sizeof(lastQuadWord),
+      sizeof(lastQuadWord));
+  for (i = 0; (i < sizeof(lastQuadWord)) && (lastQuadWord[i] == 0xFF); i++)
+  {
+  }
+  if (i == sizeof(lastQuadWord))
+  {
+    return 1;
+  }
+
+  InfoMem_readCalib((uint8_t *) &declaredLen, SC_OFFSET_LENGTH_L, sizeof(declaredLen));
+  if ((declaredLen < SC_OFFSET_FIRST_SENSOR - 2U)
+      || ((uint32_t) declaredLen + 2U > SHIMMER_CALIB_RAM_MAX))
+  {
+    return 1;
+  }
+
+  InfoMem_readCalib(shimmerCalib_ram, 0, SHIMMER_CALIB_RAM_MAX);
+  shimmerCalib_ramChangeCount++;
+  ShimCalib_checkRamLen();
+  ShimCalib_initVer();
+
+  shimmerCalib_seedMissingOnly = 1;
+  ShimCalib_defaultAll();
+  shimmerCalib_seedMissingOnly = 0;
+  return 0;
+}
+#endif
+
+/* Fill the store for start-up, or after a damaged card file has replaced it:
+ * from the flash copy on a Shimmer3R that holds a valid one, otherwise from the
+ * firmware's defaults. A Shimmer3 has no flash copy of the store. Either way
+ * the configuration's calibration is still to be applied on top
+ * (ShimCalib_initFromConfigBytesAll).
+ *
+ * At start-up this has to run before anything writes InfoMem: on a Shimmer3R
+ * every InfoMem write stores the RAM copy of the store too. */
+void ShimCalib_initFromFlashOrDefaults(void)
+{
+  ShimCalib_init();
+#if defined(SHIMMER3R)
+  ShimCalib_flash2Ram();
+#endif
 }
 
 void ShimCalib_initVer(void)
@@ -308,11 +382,12 @@ static uint8_t ShimCalib_file2RamFromCard(void)
     /* The RAM now holds part of the file, a file shorter than it declares,
      * one declaring more than the RAM holds, or one whose length field is
      * too short for its own version header, and the callers would apply it
-     * to the configuration. Rebuild it from the configuration instead, as
-     * the boot path does before reading the file. Report success all the
+     * to the configuration. Rebuild it instead, as the boot path does before
+     * reading the file: from the flash copy on Shimmer3R, so that the ranges
+     * not in use survive, and from the configuration. Report success all the
      * same: on failure the callers write the RAM back to the card, which
      * would replace a file that may read cleanly next time. */
-    ShimCalib_init();
+    ShimCalib_initFromFlashOrDefaults();
     ShimCalib_initFromConfigBytesAll();
   }
 #if defined(SHIMMER3)
@@ -1017,6 +1092,21 @@ uint8_t ShimCalib_repairLsm303MagDefaults(void)
 }
 
 #elif defined(SHIMMER3R)
+/* Store a default. While ShimCalib_flash2Ram() is filling the gaps in a copy it
+ * loaded, a sensor and range that has a record keeps it. */
+static void ShimCalib_defaultWrite(const sc_t *sc1Ptr)
+{
+  sc_t existing;
+
+  existing.id = sc1Ptr->id;
+  existing.range = sc1Ptr->range;
+  existing.data_len = sc1Ptr->data_len;
+  if (!shimmerCalib_seedMissingOnly || (ShimCalib_singleSensorRead(&existing) != 0))
+  {
+    ShimCalib_singleSensorWrite(sc1Ptr);
+  }
+}
+
 void ShimCalib_setDefaultLsm6dsvAccelCalib(sc_t *sc1Ptr)
 {
   uint16_t bias, sensitivity;
@@ -1058,7 +1148,7 @@ void ShimCalib_setDefaultLsm6dsvAccelCalib(sc_t *sc1Ptr)
     sc1Ptr->data.dd.align_zz = -100;
 
     ShimCalib_reverseBiasAndSensitivityByteOrder(sc1Ptr);
-    ShimCalib_singleSensorWrite(sc1Ptr);
+    ShimCalib_defaultWrite(sc1Ptr);
   }
 }
 
@@ -1117,7 +1207,7 @@ void ShimCalib_setDefaultLsm6dsvGyroCalib(sc_t *sc1Ptr)
     sc1Ptr->data.dd.align_zz = -100;
 
     ShimCalib_reverseBiasAndSensitivityByteOrder(sc1Ptr);
-    ShimCalib_singleSensorWrite(sc1Ptr);
+    ShimCalib_defaultWrite(sc1Ptr);
   }
 }
 
@@ -1148,7 +1238,7 @@ void ShimCalib_setDefaultAdxl371AccelCalib(sc_t *sc1Ptr)
   sc1Ptr->data.dd.align_zz = -100;
 
   ShimCalib_reverseBiasAndSensitivityByteOrder(sc1Ptr);
-  ShimCalib_singleSensorWrite(sc1Ptr);
+  ShimCalib_defaultWrite(sc1Ptr);
 }
 
 void ShimCalib_setDefaultLis2dw12AccelCalib(sc_t *sc1Ptr)
@@ -1192,7 +1282,7 @@ void ShimCalib_setDefaultLis2dw12AccelCalib(sc_t *sc1Ptr)
     sc1Ptr->data.dd.align_zz = -100;
 
     ShimCalib_reverseBiasAndSensitivityByteOrder(sc1Ptr);
-    ShimCalib_singleSensorWrite(sc1Ptr);
+    ShimCalib_defaultWrite(sc1Ptr);
   }
 }
 
@@ -1223,7 +1313,7 @@ void ShimCalib_setDefaultLis2mdlMagCalib(sc_t *sc1Ptr)
   sc1Ptr->data.dd.align_zz = -100;
 
   ShimCalib_reverseBiasAndSensitivityByteOrder(sc1Ptr);
-  ShimCalib_singleSensorWrite(sc1Ptr);
+  ShimCalib_defaultWrite(sc1Ptr);
 }
 
 void ShimCalib_setDefaultLis3mdlMagCalib(sc_t *sc1Ptr)
@@ -1267,7 +1357,7 @@ void ShimCalib_setDefaultLis3mdlMagCalib(sc_t *sc1Ptr)
     sc1Ptr->data.dd.align_zz = -100;
 
     ShimCalib_reverseBiasAndSensitivityByteOrder(sc1Ptr);
-    ShimCalib_singleSensorWrite(sc1Ptr);
+    ShimCalib_defaultWrite(sc1Ptr);
   }
 }
 #endif
@@ -1332,16 +1422,81 @@ void ShimCalib_configBytes128To255ToCalibDumpBytes(uint8_t setCalibTsZero)
 #endif
 }
 
+#if defined(SHIMMER3R)
+/* The gyro range is split across the configuration bytes. Its low two bits are
+ * in byte 8, ahead of the gyro's calibration block (bytes 55-75), but its high
+ * bit is in byte 130, after it. Hosts write the bytes in chunks of at most 128,
+ * so when a write changes the high bit (to or from 2000 or 4000 dps) the block
+ * arrives while the range still reads as another one, and is filed under it.
+ *
+ * So the record a block replaced is kept until the high bit arrives. If the
+ * range then turns out different, the record goes back and the block is filed
+ * under its own range. If the high bit never comes, the block is already under
+ * the range the configuration shows. */
+static struct
+{
+  /* A block has been filed and its chunk did not carry the high bit */
+  uint8_t isPending;
+  /* shimmerCalib_ramChangeCount after that. If it has moved, something else has
+   * written the store since and the kept record may be out of date. */
+  uint8_t changeCount;
+  sc_t replaced;
+} gyroSplit;
+
+/* Call before a chunk's blocks are filed. Returns 1 if it re-filed the gyro
+ * block. */
+static uint8_t ShimCalib_gyroSplitCheck(uint16_t offset, uint16_t length, uint8_t setCalibTsZero)
+{
+  uint8_t hasBlock = ShimUtil_rangesOverlap(
+      offset, length, NV_GYRO_CALIBRATION, SC_DATA_LEN_STD_IMU_CALIB);
+  uint8_t hasHighBit = ShimUtil_rangesOverlap(offset, length, NV_CONFIG_SETUP_BYTE4, 1);
+  uint8_t range = ShimConfig_gyroRangeGet();
+  uint8_t isRefiled = 0;
+
+  if (gyroSplit.changeCount != shimmerCalib_ramChangeCount)
+  {
+    gyroSplit.isPending = 0;
+  }
+
+  if (hasHighBit)
+  {
+    if (gyroSplit.isPending && (gyroSplit.replaced.range != range))
+    {
+      ShimCalib_singleSensorWrite(&gyroSplit.replaced);
+      if (!hasBlock)
+      {
+        ShimCalib_configBytesToCalibDump(SC_SENSOR_LSM6DSV_GYRO, setCalibTsZero);
+        isRefiled = 1;
+      }
+    }
+    gyroSplit.isPending = 0;
+  }
+  else if (hasBlock && !(gyroSplit.isPending && (gyroSplit.replaced.range == range)))
+  {
+    /* The first chunk with any of this block. Later ones find part of it
+     * filed already, and must not take that for the record it replaced. A
+     * range with no record reads as zeros, which is also how a missing record
+     * reads, so writing that back is as good as removing it. */
+    gyroSplit.replaced.id = SC_SENSOR_LSM6DSV_GYRO;
+    gyroSplit.replaced.range = range;
+    gyroSplit.replaced.data_len = SC_DATA_LEN_STD_IMU_CALIB;
+    ShimCalib_singleSensorRead(&gyroSplit.replaced);
+    gyroSplit.isPending = 1;
+  }
+  return isRefiled;
+}
+#endif
+
 /*
  * Copy into the calibration dump each calibration block of the config bytes
  * that the write [offset, offset + length) touched, under its sensor's current
  * range, as configBytesToCalibDump does for one sensor. Blocks the write did
  * not touch are left alone. Returns the number of blocks copied.
  *
- * SET_INFOMEM calls this for every chunk, whatever its offset and length
- * (DEV-1562). It used to sync only on a chunk that started at offset 0 (bytes
- * 0-127) or 128 (bytes 128-255), and every chunk then copies the dump back
- * over the config bytes (ShimSdHead_config2SdHead ->
+ * SET_INFOMEM and the dock's InfoMem write call this for every chunk, whatever
+ * its offset and length (DEV-1562, DEV-1879). SET_INFOMEM used to sync only on a
+ * chunk that started at offset 0 (bytes 0-127) or 128 (bytes 128-255), and every
+ * chunk then copies the dump back over the config bytes (ShimSdHead_config2SdHead ->
  * calibDumpToConfigBytesAndSdHeaderAll). So a host writing 64-byte chunks, as
  * Shimmer Capture web does over BLE, had the chunk at 64 overwritten from the
  * dump: the gyro block (55-75) kept its old bytes from 64 on, and the mag and
@@ -1379,6 +1534,10 @@ uint8_t ShimCalib_configBytesWriteToCalibDump(uint16_t offset, uint16_t length, 
   uint8_t i;
   uint8_t copied = 0;
 
+#if defined(SHIMMER3R)
+  copied += ShimCalib_gyroSplitCheck(offset, length, setCalibTsZero);
+#endif
+
   for (i = 0; i < sizeof(blocks) / sizeof(blocks[0]); i++)
   {
     if (ShimUtil_rangesOverlap(offset, length, blocks[i].infomemOffset, SC_DATA_LEN_STD_IMU_CALIB))
@@ -1387,6 +1546,10 @@ uint8_t ShimCalib_configBytesWriteToCalibDump(uint16_t offset, uint16_t length, 
       copied++;
     }
   }
+
+#if defined(SHIMMER3R)
+  gyroSplit.changeCount = shimmerCalib_ramChangeCount;
+#endif
   return copied;
 }
 
@@ -1471,6 +1634,56 @@ void ShimCalib_configBytesToCalibDump(uint8_t id, uint8_t setCalibTsZero)
 #endif
 }
 
+#if defined(SHIMMER3R)
+/* Whether start-up should leave the store's record for this sensor and range
+ * alone, rather than replace it with the configuration's block.
+ *
+ * The configuration has the say on the range in use, as it can be the newer of
+ * the two: a calibration set over Bluetooth reaches it first, and firmware that
+ * did not copy a dock write into the store left the write only there. But not
+ * when the block is:
+ *   - the same as the record. The record then keeps its timestamp;
+ *   - the same as the store's record for another range of the sensor. That is
+ *     what a range changed on its own leaves behind, by a Bluetooth range
+ *     command or an edited sdlog.cfg: the block still belongs to the old
+ *     range. */
+static uint8_t ShimCalib_isRecordKeptAtBoot(const sc_t *block)
+{
+  sc_t record;
+  uint16_t cnt = SC_OFFSET_FIRST_SENSOR;
+  uint16_t dumpEnd;
+
+  record.id = block->id;
+  record.range = block->range;
+  record.data_len = block->data_len;
+  if ((ShimCalib_singleSensorRead(&record) != 0) || (record.data_len != block->data_len))
+  {
+    return 0;
+  }
+  if (memcmp(record.data.raw, block->data.raw, block->data_len) == 0)
+  {
+    return 1;
+  }
+
+  //singleSensorRead() has just set shimmerCalib_ramLen
+  dumpEnd = shimmerCalib_ramLen + 2U;
+  while (cnt + SC_OFFSET_SENSOR_DATA + block->data_len <= dumpEnd)
+  {
+    memcpy((uint8_t *) &record, shimmerCalib_ram + cnt, SC_OFFSET_SENSOR_TIMESTAMP);
+    if ((record.id == block->id) && (record.range != block->range)
+        && (record.data_len == block->data_len)
+        && (memcmp(shimmerCalib_ram + cnt + SC_OFFSET_SENSOR_DATA,
+                block->data.raw, block->data_len)
+            == 0))
+    {
+      return 1;
+    }
+    cnt += SC_OFFSET_SENSOR_DATA + record.data_len;
+  }
+  return 0;
+}
+#endif
+
 void ShimCalib_singleSensorToCalibDump(uint16_t id,
     uint8_t range,
     uint8_t data_len,
@@ -1513,6 +1726,12 @@ void ShimCalib_singleSensorToCalibDump(uint16_t id,
     }
 
     memcpy(sc1.data.raw, configBytePtr, sc1.data_len);
+#if defined(SHIMMER3R)
+    if (setCalibTsZero && ShimCalib_isRecordKeptAtBoot(&sc1))
+    {
+      return;
+    }
+#endif
     ShimCalib_singleSensorWrite(&sc1);
   }
 }

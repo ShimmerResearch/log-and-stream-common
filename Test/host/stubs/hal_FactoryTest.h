@@ -7,12 +7,7 @@
 
 #include <stdint.h>
 
-typedef enum
-{
-  FACTORY_TEST_ALL = 0,
-  FACTORY_TEST_ALL_BUT_SD_AND_BT
-} factory_test_t;
-
-void run_factory_test(factory_test_t factoryTest);
+/* As both real headers do. The tests and targets are this repository's own. */
+#include "Test/shimmer_test.h"
 
 #endif /* HOST_TEST_STUB_HAL_FACTORYTEST_H */

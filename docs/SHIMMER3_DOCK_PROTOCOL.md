@@ -333,7 +333,8 @@ is 1024 bytes on both platforms. The reply's `LEN` is `length + 4`:
 The count moves when the image changes:
 
 - a record is written, as each of Bluetooth's per-sensor calibration writes
-  does;
+  does, and a SET of `UART_PROP_INFOMEM` that covers a calibration block
+  (DEV-1879);
 - a whole dump is committed (`SET_CALIB_DUMP`);
 - the card's file is loaded.
 
@@ -474,7 +475,7 @@ counts component + property + value. Multi-byte integers are little-endian.
 | Component | Property | Value bytes | Effect |
 |---|---|---|---|
 | `SHIMMER` | `RWC_CFG_TIME` `0x04` | 8 bytes, 64-bit ticks (`LEN` must be 10) | `RTC_setTimeFromTicksPtr`, clears `rtcSetByBt` through `ShimRtc_setRtcSetByBt(0)` (which writes InfoMem byte `NV_SD_TRIAL_CONFIG0` only if the bit was set; later than the pin, see [Still unverified](#still-unverified--not-found-in-code)), and updates the SD header. While the device is sensing, all of it waits until streaming and logging have both stopped, as Bluetooth's `SET_RWC_COMMAND` does ([BT protocol §7.7](SHIMMER3_BT_COMMUNICATION_PROTOCOL.md#77-sd-logging-and-trial-configuration)); still ACKed |
-| `SHIMMER` | `INFOMEM` `0x06` | `length` u8, `offset` u16, then `length` bytes (`LEN` must be 5 + length) — bounded by `STOREDCONFIG_SIZE` | `ShimConfig_storedConfigSet`, `ShimConfig_checkAndCorrectConfig`, flags the SD config file for rewrite, `LogAndStream_infomemUpdate` |
+| `SHIMMER` | `INFOMEM` `0x06` | `length` u8, `offset` u16, then `length` bytes (`LEN` must be 5 + length) — bounded by `STOREDCONFIG_SIZE` | `ShimConfig_storedConfigSet`, `ShimConfig_checkAndCorrectConfig`, flags the SD config file for rewrite, copies each calibration block the write covers into the calibration dump in RAM (`ShimCalib_configBytesWriteToCalibDump`, DEV-1879), `LogAndStream_infomemUpdate`. The RAM calibration flag (§4.5) is left as it is, so undocking still loads the card's calibration file if there is one ([calibration](SHIMMER3_CALIBRATION.md) §8.4) |
 | `SHIMMER` | `CALIB_DUMP` `0x0D` | 1 byte, `0` (`LEN` must be 3); any other value is `BAD_ARG` | `ShimConfig_setRamCalibFlag(0)`: undocking loads the card's file rather than writing the RAM image over it (§4.5) |
 | `SHIMMER` | `ENTER_BOOTLOADER` `0x09` (Shimmer3R only) | 1 byte: seconds until reboot; `0` cancels (`LEN` 3) | arms `RTC_setAlarmRebootToBootloader`, sets `bslRebootPending` |
 | `DAUGHTER_CARD` | `CARD_ID` `0x02` | `length` u8, `offset` u8, then `length` bytes (`LEN` 4 + length) — `length ≤ 16`, `offset ≤ 15`, sum `≤ 16` (earlier firmware did not check the sum, so a write could run past byte 15 into the daughter-card memory) | writes EEPROM bytes 0-15 and refreshes the in-RAM daughter-card ID |
@@ -506,6 +507,11 @@ otherwise to the dock UART; on Shimmer3 always to the dock UART.
 
 ## Still unverified / not found in code
 
+- **The INFOMEM SET's copy into the calibration dump.** It is in a change later
+  than the pin in **Verified against** (DEV-1879). At the pin the SET changed the
+  configuration bytes only. Covered by `test_dock_write_reaches_the_store` and
+  its neighbours (`Test/host/test_calib_persist.c`), which send whole packets to
+  the real handler. Not yet run on a unit.
 - **`CALIB_DUMP` (§4.5).** The property is in a change later than the pin in
   **Verified against**. At the pin, a GET of `0x0D` is answered `BAD_CMD`, and
   the handlers were compiled out. Covered by the host tests

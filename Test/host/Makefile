@@ -90,7 +90,7 @@ SINGLE_PLATFORM_SUITES := test_crc test_sd_data_file test_events \
 DUAL_PLATFORM_SUITES := test_rtc test_battery test_boards test_bt_reply \
                         test_calibration test_platform_seam test_dock_args \
                         test_leds test_sd_cfg_file test_channel_rules \
-                        test_sd_power
+                        test_sd_power test_calib_persist
 
 PLATFORMS := SHIMMER3 SHIMMER3R
 
@@ -175,6 +175,24 @@ SRC_test_calibration := test_calibration.c \
                         $(REPO)/SDCard/shimmer_sd_power.c \
                         $(REPO)/Boards/shimmer_boards.c \
                         $(REPO)/Util/shimmer_util.c
+# The start-up, the dock's InfoMem write and the calibration store together, as
+# the firmware has them. InfoMem and the card are modelled in the test file, so
+# host_stubs.c leaves out its own InfoMem and its stand-in configuration.
+SRC_test_calib_persist := test_calib_persist.c \
+                        $(REPO)/Configuration/shimmer_config.c \
+                        $(REPO)/Configuration/shimmer_channel_rules.c \
+                        $(REPO)/Configuration/shimmer_button_log_mode.c \
+                        $(REPO)/Configuration/shimmer_audio_mode.c \
+                        $(REPO)/Calibration/shimmer_calibration.c \
+                        $(REPO)/Comms/shimmer_dock_usart.c \
+                        $(REPO)/Comms/shimmer_dock_args.c \
+                        $(REPO)/SDCard/shimmer_sd_power.c \
+                        $(REPO)/Boards/shimmer_boards.c \
+                        $(REPO)/CRC/shimmer_swCrc.c \
+                        $(REPO)/Platform/platform_api.c \
+                        $(REPO)/Util/shimmer_util.c
+DEFS_test_calib_persist := -DHOST_TEST_LINKS_CONFIG -DHOST_TEST_MODELS_INFOMEM
+LIBS_test_calib_persist := -lm
 # The library's weak defaults come FIRST, ahead of the test file and of
 # host_stubs.c (which the rule appends). That is the link order in which a weak
 # override loses to the default - see test_platform_seam.c.
@@ -385,9 +403,9 @@ $(SD_WRBUF_SUITES): %: $(foreach n,$(SD_WRBUF_COUNTS),$(BUILD)/%.n$(n))
 #
 # ADDING TO THE LIST is the goal, not the exception. A module qualifies as soon
 # as it compiles for both without a new stub; the ones missing today
-# (Comms/, SDCard/, SDSync/, Sensing/shimmer_sensing.c, Configuration/,
-# TaskList/, GSR/, EEPROM/shimmer_eeprom.c) each need one or two more headers
-# under stubs/Shimmer_Driver - FileX, RN4X, ADXL371, gpio.h - or, for
+# (Comms/, SDCard/, SDSync/, Sensing/shimmer_sensing.c, TaskList/, GSR/,
+# EEPROM/shimmer_eeprom.c) each need one or two more headers
+# under stubs/Shimmer_Driver - FileX, RN4X, gpio.h - or, for
 # shimmer_eeprom.c, the BAUD_* enum out of Comms/shimmer_bt_uart.h. Each one added
 # brings its subsystem within reach of a host test as well.
 DUAL_COMPILE_MODULES := \
@@ -403,9 +421,11 @@ DUAL_COMPILE_MODULES := \
   Configuration/shimmer_button_log_mode.c \
   Configuration/shimmer_audio_mode.c \
   Configuration/shimmer_channel_rules.c \
+  Configuration/shimmer_config.c \
   Audio/shimmer_audio_file.c \
   Audio/shimmer_audio_level.c \
   Comms/shimmer_dock_args.c \
+  Comms/shimmer_dock_usart.c \
   EEPROM/cat24c16.c \
   LEDs/shimmer_leds.c \
   LEDs/shimmer_leds_phase.c \

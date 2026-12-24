@@ -21,8 +21,20 @@
 /* Hardware and firmware IDs, from each firmware's own shimmer_definitions.h.
  * Calibration/ writes them into the calibration dump header. */
 #if defined(SHIMMER3)
-#define DEVICE_VER    3
-#define FW_IDENTIFIER 3
+#define DEVICE_VER             3
+#define FW_IDENTIFIER          3
+
+/* The sensor settings Configuration/shimmer_config.c writes into a default
+ * configuration, and the limits it corrects one to, from the Shimmer3 header. */
+#define ACCEL_2G               0x00
+#define LSM303DLHC_ACCEL_100HZ 0x05
+#define LSM303DLHC_MAG_1_3G    0x01
+#define LSM303DLHC_MAG_75HZ    0x06
+#define LSM303DLHC_MAG_220HZ   0x07
+#define MPU9X50_GYRO_500DPS    0x01
+#define MPU9X50_GYRO_2000DPS   0x03
+#define BMPX80_OSS_1           0x00
+#define BMPX80_OSS_8           0x03
 #elif defined(SHIMMER3R)
 #define DEVICE_VER    10
 #define FW_IDENTIFIER 3
