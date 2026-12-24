@@ -1380,8 +1380,8 @@ file-creation time:
   reads or writes it. Treat it as reserved.
 - **What start-up does with the dump, and the dock write that copies blocks into
   it (§1.3, §7, §11).** These are in a change later than the pin in **Verified
-  against** (DEV-1879). `Test/host/test_calib_persist.c` covers them; no unit has
-  run them yet.
+  against** (DEV-1879). `Test/host/test_calib_persist.c` covers them, and a
+  Shimmer3R ran them on 24 Dec 2026. The dock write hasn't run on a Shimmer3.
 - **The three historical size constants.** `NV_NUM_SETTINGS_BYTES` (34),
   `NV_NUM_CALIBRATION_BYTES` (84) and `NV_NUM_SD_BYTES` (37) sum to 155 while
   `NV_TOTAL_NUM_CONFIG_BYTES` is 384, and the comment beside the latter claims

@@ -857,6 +857,12 @@ firmware defaults.
 > back and the block is filed under the new range. Firmware before DEV-1879 left
 > the block under the wrong range, and Bluetooth then copied the new range's old
 > record over it in the configuration bytes.
+>
+> Moving from ±2000 or ±4000 dps to ±500 or ±1000 dps leaves an extra gyro
+> record in the dump, for range 6 or 7. The range reads as that for a moment
+> between the two writes, and the gyro has no such range. The record holds zeros
+> and hosts can ignore it. Firmware before DEV-1879 left one after a Bluetooth
+> write as well, with the new calibration in it.
 
 ### 8.2 Calibration dump to configuration bytes and SD header
 
@@ -1024,6 +1030,8 @@ as it does in the card's file.
 seeds. Its sensitivity is zero, so it calibrates nothing. Firmware before DEV-1879
 stored one for each range in use when it first started on blank flash, and it
 stayed in the copy at any range the host's configuration then moved a sensor off.
+At a range in use the configuration bytes still have the last word, zeros
+included: a block of zeros there puts the zeros back, as on earlier firmware.
 
 **When the copy and the configuration bytes disagree about a range in use, the
 configuration bytes win.** They can be the newer of the two: a calibration set
@@ -1106,8 +1114,11 @@ Two divergences are worth knowing about:
 - **The flash copy at start-up, and the dock write to the dump (§8.1, §8.4,
   §8.5).** These are in a change later than the pin in **Verified against**
   (DEV-1879). At the pin nothing read the flash copy, and the dock's SET of
-  `UART_PROP_INFOMEM` did not reach the dump. The host tests cover them; no unit
-  has run them yet.
+  `UART_PROP_INFOMEM` did not reach the dump. The host tests cover them, and a
+  Shimmer3R on USB-C ran them on 24 Dec 2026: every record survived restarts,
+  undocks and dock writes with no calibration file on the card. Not run on a
+  unit: a flash copy that is refused, and the dock write on Shimmer3. **Move
+  under Verified against** once the change is on `main` and the pin is bumped.
 - ~~Shimmer3 `SC_SENSOR_BMP180_PRESSURE` (36)~~ — resolved: the firmware never
   creates one. The only reference in `Calibration/shimmer_calibration.c` is the
   `case` label that returns its length; there is no writer. A record with this

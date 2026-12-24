@@ -4527,8 +4527,10 @@ them.
   step 4 of [§7.5](#75-infomem)) is handled in a `log-and-stream-common` change
   later than the `f3cf73e` pin (DEV-1879). At the pin, a new calibration for
   ±2000 or ±4000 dps was filed under ±125 or ±250 dps and then replaced by the
-  dump's record. From source and `Test/host/test_calib_persist.c`, not seen on a
-  unit.
+  dump's record. That is from source. The change is covered by
+  `Test/host/test_calib_persist.c`, and by a Shimmer3R on 24 Dec 2026: a write in
+  128-byte pages that took the gyro from ±2000 to ±500 dps left every record of
+  the dump right.
 - **`SET_RWC_COMMAND` waits for the end of sensing.** The deferral in
   [§7.7](#77-sd-logging-and-trial-configuration) (`ShimRtc_setRwc` and
   `ShimRtc_applyDeferredRwc` in `RTC/shimmer_rtc.c`, applied from

@@ -511,7 +511,8 @@ otherwise to the dock UART; on Shimmer3 always to the dock UART.
   than the pin in **Verified against** (DEV-1879). At the pin the SET changed the
   configuration bytes only. Covered by `test_dock_write_reaches_the_store` and
   its neighbours (`Test/host/test_calib_persist.c`), which send whole packets to
-  the real handler. Not yet run on a unit.
+  the real handler, and run on a Shimmer3R over USB on 24 Dec 2026. Not yet run
+  on a Shimmer3.
 - **`CALIB_DUMP` (§4.5).** The property is in a change later than the pin in
   **Verified against**. At the pin, a GET of `0x0D` is answered `BAD_CMD`, and
   the handlers were compiled out. Covered by the host tests

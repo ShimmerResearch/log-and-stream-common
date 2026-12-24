@@ -1277,7 +1277,9 @@ static void test_dock_write_without_calibration(void)
 /* The Shimmer3R's gyro range is split across the configuration: two bits ahead
  * of the gyro's block, one after it, in the next 128-byte page. Every pair of
  * ranges, by both routes, at page size and at the 64 bytes some hosts use: the
- * block ends up under its own range and no other range changes. */
+ * block ends up under its own range and no other range changes. On the way the
+ * range can read as 6 or 7, which the gyro does not have. The record that makes
+ * may stay (seen on a unit), but only as zeros, not with the block in it. */
 static void test_gyro_range_change(void)
 {
   static uint8_t image[STOREDCONFIG_SIZE];
@@ -1287,6 +1289,7 @@ static void test_gyro_range_change(void)
   unsigned c, route;
   uint8_t from, to;
 #if defined(SHIMMER3R)
+  uint8_t none;
   const uint8_t count = GYRO_RANGE_CFG_COUNT;
 #else
   const uint8_t count = SC_SENSOR_RANGE_MAX_MPU9X50_ICM20948_GYRO;
@@ -1315,6 +1318,15 @@ static void test_gyro_range_change(void)
           expectStore(what, ShimCalib_getBytesPtr(), 2, 1);
           expectTrue(what,
               memcmp(config()->gyroCalib.rawBytes, calib(2, GYRO_SENSOR, to), IMU_LEN) == 0);
+#if defined(SHIMMER3R)
+          for (none = GYRO_RANGE_CFG_COUNT; none < 8U; none++)
+          {
+            const uint8_t *rec = findRecord(ShimCalib_getBytesPtr(), GYRO_SENSOR, none);
+
+            expectTrue("a range the gyro does not have holds nothing",
+                (rec == NULL) || isZero(rec + HDR, IMU_LEN));
+          }
+#endif
         }
       }
     }
