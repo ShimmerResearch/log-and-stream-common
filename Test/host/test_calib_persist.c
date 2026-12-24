@@ -1040,6 +1040,58 @@ static void test_older_copy_is_kept_and_completed(void)
   expectU("and minor", ShimCalib_getBytesPtr()[SC_OFFSET_VER_FW_MINOR_L], FW_VERSION_MINOR);
 }
 
+/* Older firmware that first started on blank flash stored zeros as the
+ * calibration of the ranges its default configuration uses. A host that then
+ * wrote a configuration left them in the flash copy, at any range it moved a
+ * sensor off. A restart used to clear them, so the copy must not bring them
+ * back. */
+static void test_zero_records_in_the_copy_get_the_defaults(void)
+{
+  static const uint8_t zeros[IMU_LEN];
+  static const uint8_t almostZeros[IMU_LEN] = { [IMU_LEN - 1U] = 100 };
+  uint8_t bootRange, range, otherAccel;
+  unsigned b, e;
+
+  testCase("test_zero_records_in_the_copy_get_the_defaults");
+  newUnit();
+  boot(1);
+  bootRange = ShimConfig_gyroRangeGet();
+  range = (uint8_t) (bootRange - 1U);
+  buildDump(flash.calib, 1);
+  for (b = 0; b < N_BLOCKS; b++)
+  {
+    memcpy((uint8_t *) findRecord(flash.calib, blocks[b].id, rangeInUse(b)) + HDR,
+        zeros, IMU_LEN);
+    memcpy(flash.config + blocks[b].at, calib(1, blocks[b].id, rangeInUse(b)), IMU_LEN);
+  }
+  otherAccel = (uint8_t) ((config()->lnAccelRange + 1U) & 3U);
+  memcpy((uint8_t *) findRecord(flash.calib, SC_SENSOR_LSM6DSV_ACCEL, otherAccel) + HDR,
+      almostZeros, IMU_LEN);
+  ((gConfigBytes *) flash.config)->gyroRangeLsb = range & 3U;
+  memcpy(flash.config + blocks[1].at, calib(1, GYRO_SENSOR, range), IMU_LEN);
+
+  boot(1);
+  expectU("the gyro's range", ShimConfig_gyroRangeGet(), range);
+  for (e = 0; e < nEntries; e++)
+  {
+    char msg[80];
+    int wasLeftAtZero = (entries[e].id == GYRO_SENSOR) && (entries[e].range == bootRange);
+
+    if ((entries[e].id == SC_SENSOR_LSM6DSV_ACCEL) && (entries[e].range == otherAccel))
+    {
+      expectTrue("a record with any byte set is kept",
+          holds(ShimCalib_getBytesPtr(), entries[e].id, entries[e].range, almostZeros));
+      continue;
+    }
+    snprintf(msg, sizeof(msg), "sensor %u range %u is %s", (unsigned) entries[e].id,
+        (unsigned) entries[e].range, wasLeftAtZero ? "the default" : "set 1");
+    expectTrue(msg,
+        holds(ShimCalib_getBytesPtr(), entries[e].id, entries[e].range,
+            wasLeftAtZero ? entries[e].defaultData :
+                            calib(1, entries[e].id, entries[e].range)));
+  }
+}
+
 /* Where the copy and the configuration disagree about a range in use */
 static void test_flash_copy_against_the_configuration(void)
 {
@@ -1344,6 +1396,7 @@ int main(void)
   test_start_up_write_keeps_the_flash_copy();
   test_invalid_flash_copy_is_refused();
   test_older_copy_is_kept_and_completed();
+  test_zero_records_in_the_copy_get_the_defaults();
   test_flash_copy_against_the_configuration();
 #endif
   test_damaged_card_file_keeps_the_store();

@@ -998,6 +998,14 @@ write would replace the flash copy.
 had no calibration file lost the calibration of every range not in use at each
 restart, and the next undock wrote the defaults to the card in its place.
 
+> **An update to newer firmware can't bring back what older firmware has already
+> overwritten.** Start-up ends by writing the configuration's calibration blocks
+> to InfoMem, so at such a restart the defaults went over the flash copy as well.
+> The result is a valid copy that can't be told from a real one. The first start
+> after the update finds a full copy only if the RAM image was full when the
+> older firmware last wrote InfoMem: its last start read a card file, or a host
+> has written the calibrations since.
+
 **A flash copy is valid if both of these hold.** Otherwise it is not used, and
 the unit starts from the defaults and the configuration bytes:
 
@@ -1011,6 +1019,11 @@ compared, because a record means the same whichever firmware wrote it. The heade
 then gets the running firmware's version, and a sensor or range the copy has no
 record for gets its default. A default an older firmware stored stays as it was,
 as it does in the card's file.
+
+**A record of all zeros gets its default too**, for the sensors the firmware
+seeds. Its sensitivity is zero, so it calibrates nothing. Firmware before DEV-1879
+stored one for each range in use when it first started on blank flash, and it
+stayed in the copy at any range the host's configuration then moved a sensor off.
 
 **When the copy and the configuration bytes disagree about a range in use, the
 configuration bytes win.** They can be the newer of the two: a calibration set

@@ -89,7 +89,8 @@ void ShimCalib_init(void)
  *
  * The firmware version in the header is not looked at. A record means the same
  * whichever firmware wrote it, so a copy from an older one is kept, and gets
- * this firmware's default for any sensor and range it has no record for. */
+ * this firmware's default for any sensor and range it has no record for, or one
+ * of all zeros. */
 static uint8_t ShimCalib_flash2Ram(void)
 {
   uint8_t lastQuadWord[QUAD_WORD_BYTE_SIZE];
@@ -1093,18 +1094,30 @@ uint8_t ShimCalib_repairLsm303MagDefaults(void)
 
 #elif defined(SHIMMER3R)
 /* Store a default. While ShimCalib_flash2Ram() is filling the gaps in a copy it
- * loaded, a sensor and range that has a record keeps it. */
+ * loaded, a sensor and range that has a record keeps it, unless the record is
+ * all zeros. That is no calibration, as its sensitivity is zero. Older firmware
+ * stored it for the ranges in use when it first started on blank flash. */
 static void ShimCalib_defaultWrite(const sc_t *sc1Ptr)
 {
   sc_t existing;
+  uint8_t i;
 
-  existing.id = sc1Ptr->id;
-  existing.range = sc1Ptr->range;
-  existing.data_len = sc1Ptr->data_len;
-  if (!shimmerCalib_seedMissingOnly || (ShimCalib_singleSensorRead(&existing) != 0))
+  if (shimmerCalib_seedMissingOnly)
   {
-    ShimCalib_singleSensorWrite(sc1Ptr);
+    existing.id = sc1Ptr->id;
+    existing.range = sc1Ptr->range;
+    existing.data_len = sc1Ptr->data_len;
+    //A record that is missing reads back as zeros
+    ShimCalib_singleSensorRead(&existing);
+    for (i = 0; i < existing.data_len; i++)
+    {
+      if (existing.data.raw[i] != 0)
+      {
+        return;
+      }
+    }
   }
+  ShimCalib_singleSensorWrite(sc1Ptr);
 }
 
 void ShimCalib_setDefaultLsm6dsvAccelCalib(sc_t *sc1Ptr)
