@@ -170,7 +170,10 @@ typedef struct shimmer_calib_t
 #define SC_SENSOR_RANGE_ADXL371_RANGE 0
 #endif
 
+/* The firmware's defaults for every sensor and range, and nothing else */
 void ShimCalib_init(void);
+/* The Shimmer3R's flash copy of the store if it is valid, else the defaults */
+void ShimCalib_initFromFlashOrDefaults(void);
 
 uint8_t *ShimCalib_getBytesPtr(void);
 

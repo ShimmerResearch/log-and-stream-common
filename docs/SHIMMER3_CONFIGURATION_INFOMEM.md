@@ -139,7 +139,10 @@ covers into the dump (`ShimCalib_configBytesWriteToCalibDump`, DEV-1562).
 On Shimmer3R the configuration block, the calibration dump and the factory-test
 block are three distinct regions of one 32 KB reservation, addressed through the
 `INFOMEM_MASK_RAM` / `INFOMEM_MASK_CALIB` masks. Only the first 512 bytes are
-the subject of this document.
+the subject of this document. Every write erases the reservation and programs
+the configuration block and the dump again from RAM, whichever bytes changed. At
+start-up the dump is read back from here, before anything can write
+([SHIMMER3_CALIBRATION.md](SHIMMER3_CALIBRATION.md) §8.5).
 
 ### 1.4 Bluetooth transfer
 
@@ -580,9 +583,17 @@ Three things matter when writing configuration bytes directly:
    starting at 0 or 128, so a block in a chunk at 64 was replaced by its old
    value ([SHIMMER3_BT_COMMUNICATION_PROTOCOL.md](SHIMMER3_BT_COMMUNICATION_PROTOCOL.md)
    §7.5). Writing a calibration block through `SET_INFOMEM` and then completing
-   a calibration-dump upload loses the former.
+   a calibration-dump upload loses the former. The dock's InfoMem write also
+   copies each block it covers into the dump (DEV-1879), but it doesn't mark the
+   dump for writing to the card, so undocking still loads the card's calibration
+   file over it if there is one
+   ([SHIMMER3_CALIBRATION.md](SHIMMER3_CALIBRATION.md) §8.4).
 3. **The block written is the one for the currently selected range.** Changing
-   a sensor's range swaps in a different set from the dump.
+   a sensor's range swaps in a different set from the dump. On Shimmer3R part of
+   the gyro's range is in byte 130, so write bytes 0-127 and 128-255 one after
+   the other, in that order. The firmware files the gyro's block under the range
+   that both halves give ([SHIMMER3_CALIBRATION.md](SHIMMER3_CALIBRATION.md)
+   §8.1).
 
 ## 8. SD logging and trial configuration
 
@@ -1191,6 +1202,12 @@ It finishes by running `ShimConfig_checkAndCorrectConfig`, setting
 `flagWriteCfgToSd`, refreshing the calibration blocks from the dump, and
 flushing to non-volatile memory.
 
+At start-up the dump is filled first, so the blocks get the default calibration
+of the ranges above, or on Shimmer3R the flash copy's
+([SHIMMER3_CALIBRATION.md](SHIMMER3_CALIBRATION.md) §8.5). Firmware before
+DEV-1879 refreshed them from a dump that was still empty. They became zeros, and
+start-up then stored the zeros as the calibration of the ranges in use.
+
 ### 11.1 What counts as an erased InfoMem
 
 `ShimConfig_areConfigBytesValid` returns false only when **all six MAC address
@@ -1361,6 +1378,10 @@ file-creation time:
 - ~~Byte 132 / `NV_CONFIG_SETUP_BYTE6`~~ — confirmed unused: allocated,
   transferred and mirrored to the SD header, but no field on either platform
   reads or writes it. Treat it as reserved.
+- **What start-up does with the dump, and the dock write that copies blocks into
+  it (§1.3, §7, §11).** These are in a change later than the pin in **Verified
+  against** (DEV-1879). `Test/host/test_calib_persist.c` covers them, and a
+  Shimmer3R ran them on 24 Dec 2026. The dock write hasn't run on a Shimmer3.
 - **The three historical size constants.** `NV_NUM_SETTINGS_BYTES` (34),
   `NV_NUM_CALIBRATION_BYTES` (84) and `NV_NUM_SD_BYTES` (37) sum to 155 while
   `NV_TOTAL_NUM_CONFIG_BYTES` is 384, and the comment beside the latter claims

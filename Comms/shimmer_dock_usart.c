@@ -403,6 +403,18 @@ void ShimDock_processCmd(void)
                 ShimConfig_checkAndCorrectConfig();
                 ShimConfig_setFlagWriteCfgToSd(1, 0);
 
+                /* Save each calibration block this write touched to the
+                 * calibration store, as SET_INFOMEM does, so that undocking
+                 * does not write the old calibration to a card with no
+                 * calibration file, or copy it back over this one. Done before
+                 * the InfoMem update, which on Shimmer3R stores the store too.
+                 *
+                 * The RAM calibration flag stays as it is. A host on the dock
+                 * can write the card's file itself, and setting the flag would
+                 * have undocking write the store over that file. */
+                ShimCalib_configBytesWriteToCalibDump(
+                    uartInfoMemOffset, uartInfoMemLength, 0);
+
                 LogAndStream_infomemUpdate();
 
                 uartSendRspAck = 1;

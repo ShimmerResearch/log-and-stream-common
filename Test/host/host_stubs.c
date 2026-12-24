@@ -120,13 +120,17 @@ uint32_t hostStub_getDelayMsTotal(void)
 /* --- Configuration/shimmer_config.h --------------------------------------- *
  * The REAL gConfigBytes - Configuration/shimmer_config.h is host-clean, so the
  * union, its overlay and every bitfield are the firmware's own. Only the
- * accessor is stubbed, because Configuration/shimmer_config.c itself is not yet
- * host-buildable (it needs the ADXL371 and LSM6DSV driver headers). A test sets
- * the fields it cares about and hostStub_reset() zeroes the rest. */
+ * accessor is stubbed, so a suite does not have to link
+ * Configuration/shimmer_config.c and all it reaches. A test sets the fields it
+ * cares about and hostStub_reset() zeroes the rest. A suite that links the real
+ * module is built with -DHOST_TEST_LINKS_CONFIG, which drops the accessors here
+ * so they do not collide. */
+#if !defined(HOST_TEST_LINKS_CONFIG)
 gConfigBytes *ShimConfig_getStoredConfig(void)
 {
   return &stubStoredConfig;
 }
+#endif
 
 #if defined(HOST_TEST_LINKS_LEDS)
 /* LEDs/shimmer_leds.c asks the configuration whether logging and the button
@@ -144,6 +148,7 @@ uint8_t ShimConfig_isButtonDisabled(void)
 }
 #endif
 
+#if !defined(HOST_TEST_LINKS_CONFIG)
 /* The real accessor's body, over the stub config. */
 uint8_t ShimConfig_gyroRangeGet(void)
 {
@@ -153,6 +158,7 @@ uint8_t ShimConfig_gyroRangeGet(void)
   return (stubStoredConfig.gyroRangeMsb << 2) | stubStoredConfig.gyroRangeLsb;
 #endif
 }
+#endif
 
 /* --- Comms/shimmer_bt_uart.h ---------------------------------------------- *
  * The module's MAC as 12 hex digits. Calibration/ names its SD file after the
@@ -280,6 +286,9 @@ uint32_t hostStub_getBattAlarmCount(void)
   return stubBattAlarmCount;
 }
 
+/* A suite that needs InfoMem to hold what is written to it defines these itself
+ * and is built with -DHOST_TEST_MODELS_INFOMEM. */
+#if !defined(HOST_TEST_MODELS_INFOMEM)
 uint8_t InfoMem_write(uint16_t addr, uint8_t *buf, uint16_t size)
 {
   (void) buf;
@@ -296,6 +305,17 @@ uint8_t InfoMem_read(uint16_t addr, uint8_t *buf, uint16_t size)
   (void) size;
   return 0;
 }
+
+#if defined(SHIMMER3R)
+/* Flash that has never been written */
+uint8_t InfoMem_readCalib(uint8_t *buf, uint16_t addr, uint16_t size)
+{
+  (void) addr;
+  memset(buf, 0xFF, size);
+  return 0;
+}
+#endif
+#endif /* HOST_TEST_MODELS_INFOMEM */
 
 #if defined(SHIMMER3R)
 /* From the STM32 HAL - see stubs/stm32u5xx.h. */

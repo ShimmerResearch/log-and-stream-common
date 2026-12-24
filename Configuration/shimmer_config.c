@@ -1249,6 +1249,12 @@ uint8_t ShimConfig_isExpansionBoardPwrEnabled(void)
 
 void ShimConfig_loadSensorConfigAndCalib(void)
 {
+  /* Before the configuration, which can be written back to InfoMem while it is
+   * read or corrected below. On a Shimmer3R that write stores the calibration
+   * RAM as well, so a flash copy not loaded by then would be lost. It also
+   * gives a default configuration calibration to take, instead of zeros. */
+  ShimCalib_initFromFlashOrDefaults();
+
   //Read storedConfig from flash or generate default config if not available
   ShimConfig_readRam();
 
@@ -1258,7 +1264,6 @@ void ShimConfig_loadSensorConfigAndCalib(void)
     LogAndStream_infomemUpdate();
   }
 
-  ShimCalib_init();
   ShimCalib_initFromConfigBytesAll();
 #if defined(SHIMMER3)
   //InfoMem may hold the LSM303 mag default older firmware gave range 0 (DEV-995)
