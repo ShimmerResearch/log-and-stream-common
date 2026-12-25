@@ -1,6 +1,7 @@
 /* DEV-1178: both DEV-699 layouts are carried on this branch until one is
  * chosen; the other is then removed. This file is layout 1, option 1 (A/B slots),
- * built only with FWU_LAYOUT=1. Copied from the DEV-699 branch as is. */
+ * built only with FWU_LAYOUT=1. Copied from the DEV-699 branch as is
+ * (log-and-stream-common 819c347). */
 #if defined(FWU_LAYOUT) && (FWU_LAYOUT == 1)
 
 /*

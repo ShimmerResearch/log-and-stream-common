@@ -12,7 +12,7 @@
 
 #include <stdint.h>
 
-/* The longest reply: capability or status, 12 bytes */
+/* Room for the longest reply: capability 12 bytes, status 12 or 13 */
 #define FWU_USB_RSP_MAX_LEN 16U
 
 /* Process one update command: action is the dock's UART_GET or UART_SET,

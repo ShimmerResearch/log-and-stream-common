@@ -35,6 +35,7 @@
 #include "version.h"
 #if defined(SHIMMER3R) && defined(FWU_LAYOUT)
 #include "FwUpdate/BT_OTA/shimmer_fwu_bt.h"
+#include "FwUpdate/shimmer_fwu_session.h"
 #endif
 
 uint8_t unwrappedResponse[256] = { 0 };
@@ -2715,7 +2716,7 @@ void ShimBt_sendRsp(void)
       case FWU_GET_STATUS_COMMAND:
       {
         /* The whole frame, from its first byte: ACK, or NACK for a command
-         * that failed its CRC-16, then the response and 12 bytes */
+         * that failed its CRC-16, then the response and its payload */
         packet_length = ShimFwuBt_buildRsp(resPacket);
         break;
       }
@@ -2996,13 +2997,31 @@ void ShimBt_handleBtRfCommStateChange(uint8_t isConnected)
    *
    * Deliberately skipped while sensing so an armed reboot can never truncate
    * an active SD recording; the flag is cleared either way so that a request
-   * is strictly one-shot and can never linger into a later disconnect. */
+   * is strictly one-shot and can never linger into a later disconnect.
+   *
+   * With the firmware update built, the reboot waits while an update session
+   * is open: a host may drop the link and come back to the same session within
+   * its 60 s, and a reset would lose the download (DEV-699, DEV-1178). Option 2
+   * also waits for a trial to be healthy and for a host using the card. */
   if (!isConnected && rebootOnDisconnect)
   {
     rebootOnDisconnect = 0;
     if (!shimmerStatus.sensing)
     {
+#if defined(SHIMMER3R) && defined(FWU_LAYOUT) && (FWU_LAYOUT == 1)
+      if (ShimFwu_sessionActive())
+      {
+        ShimFwu_sessionRebootWhenIdle(); /* once the session ends */
+      }
+      else
+      {
+        platform_reset();
+      }
+#elif defined(SHIMMER3R) && defined(FWU_LAYOUT)
+      platform_resetPlannedWhenAllowed(true);
+#else
       platform_reset();
+#endif
     }
   }
 }

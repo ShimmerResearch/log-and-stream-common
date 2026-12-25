@@ -12,6 +12,10 @@
 #include "Comms/shimmer_dock_usart.h"
 #include "FwUpdate/shimmer_fwu_session.h"
 
+_Static_assert(FWU_STATUS_REPLY_LEN <= FWU_USB_RSP_MAX_LEN
+        && FWU_CAPABILITY_REPLY_LEN <= FWU_USB_RSP_MAX_LEN,
+    "an update reply does not fit the USB reply buffer");
+
 uint8_t ShimFwuUsb_processCmd(uint8_t action,
     uint8_t prop,
     const uint8_t *args,
@@ -25,7 +29,7 @@ uint8_t ShimFwuUsb_processCmd(uint8_t action,
   }
   else if (action == UART_GET && prop == UART_PROP_FWU_STATUS)
   {
-    *rspLen = (uint8_t) ShimFwu_sessionStatus(rsp);
+    *rspLen = (uint8_t) ShimFwu_linkStatus(FWU_LINK_USB, rsp);
   }
   else if (action == UART_SET
       && (prop == UART_PROP_FWU_START || prop == UART_PROP_FWU_DATA
@@ -46,7 +50,7 @@ uint8_t ShimFwuUsb_processCmd(uint8_t action,
         (void) ShimFwu_sessionAbort(FWU_LINK_USB);
         break;
     }
-    *rspLen = (uint8_t) ShimFwu_sessionStatus(rsp);
+    *rspLen = (uint8_t) ShimFwu_linkStatus(FWU_LINK_USB, rsp);
   }
   else
   {

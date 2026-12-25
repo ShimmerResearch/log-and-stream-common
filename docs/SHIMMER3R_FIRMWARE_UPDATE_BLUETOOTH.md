@@ -22,9 +22,9 @@ implement the update from it alone.
 > commit is a citation, not a claim of currency.
 >
 > - **Update session** (what start, data, end, abort and the replies do):
->   `log-and-stream-common` @ `6be6933`, `FwUpdate/option1_ab/` and
->   `FwUpdate/option2_copy/` (copied from the DEV-699 branches at `b9cb325`
->   and `3303ecc`).
+>   `FwUpdate/option1_ab/` and `FwUpdate/option2_copy/`, copied from the
+>   DEV-699 branches of `log-and-stream-common` at `819c347` (option 1) and
+>   `981fa20` (option 2).
 > - **Bluetooth framing and CRC:** `log-and-stream-common` @ `6be6933`,
 >   `Comms/shimmer_bt_uart.c`, `CRC/shimmer_swCrc.c`,
 >   [SHIMMER3_BT_COMMUNICATION_PROTOCOL.md](SHIMMER3_BT_COMMUNICATION_PROTOCOL.md)
@@ -56,7 +56,7 @@ never gets there, the boot stage goes back to the previous firmware.
 
 Over Bluetooth this runs through the **same update session as USB**: the same
 start, data, end and abort; the same checks on the image, its version and the
-battery; the same 12-byte replies. Only the framing differs.
+battery; the same replies. Only the framing differs.
 
 What a host does, in short:
 
@@ -67,7 +67,7 @@ What a host does, in short:
 3. Send the image in blocks of 48 bytes, each at the offset the unit's last
    reply asked for (section 4.3). Resend a block the unit rejects.
 4. Send end (section 4.4). The unit resets about 2 s later.
-5. Reconnect after about 30 to 40 s and read the version and status
+5. Reconnect after about 30 to 40 s and read the status and version
    (section 8.4).
 
 ## 2. Transport
@@ -81,6 +81,8 @@ What a host does, in short:
 - **Every command fits in one 63-byte write.** The largest, FWU_DATA, is 56
   bytes. This matters on BLE from Windows: with IF820 module firmware
   v1.4.16.16, a write of 64 bytes or more can go unanswered (DEV-1668).
+- **Send no other command during an update,** from start until the unit has come
+  back after end. Set the reply CRC mode, if wanted, before the capability.
 - **No framing, no receive timeout, no resync byte.** The parser reads an
   opcode and then the number of bytes that opcode takes, and waits for them
   however long they take. Only a disconnect and reconnect resets it
@@ -174,6 +176,8 @@ Starts a session for this link. Answered with FWU_STATUS_RESPONSE.
 - **Option 2 only:** the first start after the unit was flashed by ST's
   bootloader or the dock is answered with result 1, busy, while the firmware
   copies itself to a holding area. Send start again until it is accepted.
+- **After end,** start is answered with result 1 and changes nothing: the
+  install is recorded and the reset is coming.
 
 ### 4.3 FWU_DATA (`0xE4`), 56 bytes
 
@@ -207,8 +211,9 @@ Answered with FWU_STATUS_RESPONSE.
 
 - **FWU_END, `E5 4C 89`:** checks the whole image (header, length, CRC-32,
   version) and the battery, records the install, and resets the unit about 2 s
-  later.
-- **FWU_ABORT, `E6 1F DC`:** ends the session.
+  later, or up to about a minute later (section 7).
+- **FWU_ABORT, `E6 1F DC`:** ends the session. After end it is too late: it is
+  answered with result 1 and changes nothing.
 - **FWU_GET_STATUS, `E8 10 FF`:** reads the status, and changes nothing.
 
 Each is answered with FWU_STATUS_RESPONSE.
@@ -220,15 +225,15 @@ Each is answered with FWU_STATUS_RESPONSE.
 | Reply | Bytes |
 |---|---|
 | Capability | `FF EC` + 12 bytes (section 5.2) + reply CRC |
-| Status | `FF ED` + 12 bytes (section 5.3) + reply CRC |
-| Command failed its CRC-16 | `FE ED` + 12 bytes, with result 17 + reply CRC |
+| Status | `FF ED` + 13 bytes (section 5.3) + reply CRC |
+| Command failed its CRC-16 | `FE ED` + the same 13 bytes, with result 17 + reply CRC |
 | Refused before it reached the update (SD sync mode) | `FE` + reply CRC |
 
 - **Reply CRC:** whatever the host chose with `SET_CRC_COMMAND`: none, 1 byte
   or 2 bytes ([protocol](SHIMMER3_BT_COMMUNICATION_PROTOCOL.md) section 3.3),
   as for every other reply. It covers the whole frame before it.
 - **Telling the two NACK replies apart:** after `FE`, a next byte of `ED`
-  means the CRC-16 failed and the 12 status bytes follow. A bare NACK never
+  means the CRC-16 failed and the 13 status bytes follow. A bare NACK never
   has `ED` there: with the reply CRC off it is one byte, and with it on its
   first CRC byte is always `C5` (the CRC of `FE` is `0x56C5`).
 
@@ -244,41 +249,47 @@ Each is answered with FWU_STATUS_RESPONSE.
 | 10 | option 1: the running slot, 1 = A, 2 = B. Option 2: 0 |
 | 11 | 0 |
 
-### 5.3 Status (12 bytes)
+### 5.3 Status (13 bytes)
+
+Always 13 bytes over Bluetooth, for both layouts: these replies carry no length,
+so a host must be able to count on one. Over USB, option 2's status is 12 bytes,
+without byte 12.
 
 | Byte | Field |
 |---|---|
 | 0 | session: 0 idle, 1 making the backup copy (option 2 only), 2 receiving, 3 install recorded |
 | 1 | result of this command (section 6) |
-| 2-5 | the next offset the unit expects |
-| 6 | last update: 0 none, 1 succeeded, 2 failed and rolled back, 3 refused or abandoned |
+| 2-5 | the next offset the unit expects. Option 2: 0 when no download is open |
+| 6 | last update: 0 none, 1 succeeded, 2 failed and rolled back, 3 refused or abandoned. Option 2 also: 4 install recorded and not yet done; and back to 0 when a download starts, so after the restart it is this update's |
 | 7 | running firmware: 0 confirmed, 1 on trial, 2 unknown |
 | 8-9 | running version major |
 | 10 | running version minor |
 | 11 | running version patch |
+| 12 | how the last successful update came. Option 1: 0 none known, 1 USB, 2 Bluetooth, 3 ST's bootloader, 4 the dock. Option 2: always 0 |
 
 ## 6. Results
 
 | Result | Meaning | Host does |
 |---|---|---|
 | 0 | ok | carry on |
-| 1 | busy, making the backup copy (option 2 only) | send start again |
+| 1 | after end: nothing changed, the install is recorded and the reset is coming. Before that (option 2 only): busy making the backup copy | after end, wait for the reset. Otherwise send start again |
 | 2 | refused while logging or streaming; the session stays | ask the user to stop, then carry on |
-| 3 | another link (USB) has a session | wait, or update over that link |
+| 3 | another link (USB) has a session (start only; data, end and abort answer 12) | wait, or update over that link |
 | 4 | image too large | wrong file |
 | 5 | older than the running firmware, and start did not allow it | stop, or allow it with flag bit 0 |
-| 6 | battery below the limit | charge, or plug in USB |
+| 6 | battery below the limit. Option 2 also: external power went less than a minute ago, and a battery just off charge reads high | charge, or plug in USB |
 | 7 | the running firmware is itself on trial | wait for it to confirm, then try again |
 | 8 | bad offset | send the block at the offset in bytes 2-5 |
-| 9 | bad length | check the image length and the block's length field |
-| 10 | a repeated block differs | stop: the file changed during the update |
-| 11 | flash error | abort and try again; repeated, the unit needs attention |
+| 9 | bad length: the image length, the block's length field, or end before the whole image has arrived | fix it and send again |
+| 10 | a repeated block differs from what was written | abort, and start again with one file |
+| 11 | flash error | section 8.5 |
 | 12 | no session | send start |
 | 13 | bad image (header, length or CRC-32) | wrong or damaged file |
-| 14 | the update records are full | reset the unit, then try again |
+| 14 | the boot stage has to tidy the update records first | option 1: reset the unit, then start again. Option 2: section 8.5 |
 | 15 | older than the floor, the first release with the boot stage | not possible over Bluetooth; use ST's bootloader or the dock |
 | 16 | the build for the slot the unit runs from (option 1 only) | send the other slot's build (section 9) |
 | **17** | **the command failed its CRC-16 (Bluetooth only)** | resend the same command (section 8.2) |
+| 18 | a lasting flash fault (option 2 only) | stop. If it stays after a power cycle, the unit needs ST's bootloader or the dock |
 
 Result 17 is only ever in a `FE ED` reply. The command never reached the update
 session, so the session and the next offset are as they were.
@@ -286,21 +297,29 @@ session, so the session and the next offset are as they were.
 ## 7. Rules
 
 - **One session at a time**, owned by the link that started it. A session with
-  no command for **60 s** ends.
+  no command for **60 s** ends. Data, end and status keep it open, so a host
+  polling status through a log does not lose it.
 - **Not in SD sync mode.** While SD sync is enabled in the configuration, the
   firmware refuses every Bluetooth command but the sync command with a bare
   NACK, the update commands included. Sync mode is also Classic only (BLE is
   off). The unit has to be in the normal Bluetooth connected state.
 - **Not while logging or streaming.** Start, data and end are refused with
   result 2, and the session stays, so the host carries on once sensing stops.
-  After a successful end, the reset waits until sensing stops.
 - **Battery:** start and end are refused below **40 %** charge (3.795 V, by the
   Java driver's curve), unless the unit is on USB power or docked. Over
   Bluetooth the unit is usually on battery, so the limit normally applies.
+- **The reset after end can wait.** It normally comes about 2 s after end. It
+  waits while the unit logs or streams; up to a minute while a host is using
+  the unit's USB drive or the dock has the SD card (option 2: a Bluetooth file
+  transfer too); and, if external power has gone by then, until the battery is
+  above the limit.
+- **A reboot armed for the next disconnect waits.** `SET_FEATURE` can arm a
+  reboot when the link drops. With a session open the unit does not reboot
+  until the session has ended, so a dropped link can still be resumed.
 - **No older version** unless start sets flag bit 0. The same version is
   allowed. The version in the image's own header is checked too.
-- **Never below the floor:** the first release with the boot stage. Flag bit 0
-  does not lift it.
+- **Never below the floor:** the first release with the boot stage, `v1.01.031`
+  for now. Flag bit 0 does not lift it.
 - **No update while the running firmware is itself on trial.**
 - **Images are not signed.** The unit checks the header, the length, the
   CRC-32, the product, the version and, in option 1, the slot.
@@ -343,16 +362,40 @@ instead.
 
 ### 8.4 After end
 
-1. The unit resets about 2 s after it answers end, and the link drops.
+1. The unit resets about 2 s after it answers end (section 7 says when it is
+   later), and the link drops.
 2. The boot stage starts the new firmware on trial. The firmware confirms
    itself after 10 s of its main loop.
-3. Reconnect after about 30 to 40 s and read the version and the status:
-   - new version, confirmed: done;
-   - new version, on trial: read again shortly;
-   - old version, last update "failed and rolled back": the new firmware did
-     not prove healthy;
-   - no answer by about 2.5 minutes: the unit needs ST's bootloader or the
-     dock.
+3. Reconnect after about 30 to 40 s, read the status, and decide in this order:
+   - byte 0 not 0: the unit has not restarted yet. Wait and read again;
+   - byte 6 = 4 (option 2): the install is still to do, and the unit restarts
+     to do it. Wait and read again;
+   - byte 7 = 1: the new firmware is on trial. Read again shortly;
+   - byte 6 = 2: rolled back, the new firmware did not prove healthy;
+   - byte 6 = 3: the update was given up, and the previous firmware runs;
+   - byte 6 = 1, byte 7 = 0 and the version is the new one: done;
+   - the old version with anything else: the update did not take, for example
+     after a power cut during end. Start again. In option 1, byte 6 may still
+     show an earlier update's success, so always check the version.
+4. No answer by about 4 minutes: the unit needs ST's bootloader or the dock. A
+   new firmware that hangs costs two watchdog starts of about 65 s each before
+   the previous one is back.
+
+### 8.5 Flash errors (11) and the update records (14)
+
+- **Option 1, 11 to data:** the same block will fail again. Abort, then start
+  again.
+- **Option 1, 11 to end:** the session is over and the install was not
+  recorded. The unit restarts by itself, 5 s or more later. Reconnect, then
+  start again.
+- **Option 1, 11 to start:** usually the update records. The unit restarts by
+  itself and is back in about 30 to 40 s: reconnect, then start again. If the
+  unit does not restart, send start once more. If it still answers 11, only
+  ST's bootloader or the dock can rewrite the unit.
+- **Option 2, 11:** the download is given up. Start again: it begins from
+  offset 0. Nothing restarts.
+- **Option 2, 14:** the unit restarts by itself once it is quiet. Reconnect,
+  then start again.
 
 ## 9. The image to send
 
@@ -391,6 +434,12 @@ connection interval the host chooses, since the firmware does not request one.
   does not have them.
 - **Layout:** a build chooses the boot-stage layout with `FWU_LAYOUT` (1 or 2).
   Without it, none of the update is built.
+- **One call differs between the layouts,** and `FwUpdate/shimmer_fwu_session.h`
+  hides it: option 2's status asks which link is asking
+  (`ShimFwu_linkStatus()`). The Bluetooth code fills the status to 13 bytes.
+- **The armed reboot:** `ShimBt_handleBtRfCommStateChange()` in
+  `Comms/shimmer_bt_uart.c` asks the session first (option 1), or leaves it to
+  the platform's planned reset (option 2).
 - **Where:** the Bluetooth parser (`Comms/shimmer_bt_uart.c`) reads each command
   at its fixed length and hands it to `FwUpdate/BT_OTA/`. That code checks the
   CRC-16 and FWU_DATA's length, calls the update session with the Bluetooth
@@ -406,6 +455,6 @@ connection interval the host chooses, since the firmware does not request one.
   is in the firmware and compiles for both layouts, but has not been run: no
   host test drives the Bluetooth commands yet, and no unit has been updated
   over Bluetooth.
-- **The update session** has been run in host tests only, in both layouts, not
-  on a unit over Bluetooth.
+- **The update session** has been run in host tests, and on units over USB from
+  the DEV-699 branches. It has not been run on a unit over Bluetooth.
 - **Transfer times** have not been measured.

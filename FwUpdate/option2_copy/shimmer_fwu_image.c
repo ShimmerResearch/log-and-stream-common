@@ -1,6 +1,7 @@
 /* DEV-1178: both DEV-699 layouts are carried on this branch until one is
- * chosen; the other is then removed. This file is layout 2, option 2 (copy-install),
- * built only with FWU_LAYOUT=2. Copied from the DEV-699 branch as is. */
+ * chosen; the other is then removed. This file is layout 2, option 2
+ * (copy-install), built only with FWU_LAYOUT=2. Copied from the DEV-699 branch
+ * as is (log-and-stream-common 981fa20). */
 #if defined(FWU_LAYOUT) && (FWU_LAYOUT == 2)
 
 /*

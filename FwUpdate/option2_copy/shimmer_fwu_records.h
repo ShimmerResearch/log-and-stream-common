@@ -8,14 +8,22 @@
  * updated in the field, so once released it never changes: record type values
  * stay fixed, new types take new values, and an unknown type is skipped.
  *
- * PAGE. A 16-byte header in slot 0, then up to 511 records, one per 16-byte
- * slot. A record is appended to the first erased slot. Of two pages with a
+ * PAGE. 512 places of 16 bytes. Everything on a page is stored twice, as two
+ * flash writes side by side: the header in places 0 and 1, then up to 255
+ * records, one to a pair of places (2 and 3, 4 and 5, ...). A record is
+ * appended to the first pair with both places erased. Of two pages with a
  * valid header, the one with the higher sequence number is current.
  *
- * TORN WRITES. A power cut during a write leaves a slot that either fails the
+ * TWO COPIES. Each copy is read back after it is written, and a write has
+ * succeeded when at least one copy reads back right. A reader takes whichever
+ * copy checks out, so one copy that becomes unreadable (a torn write, a word
+ * the chip's error check fails) loses nothing. Both copies of the same entry
+ * lost is not covered: the record is then skipped, as before.
+ *
+ * TORN WRITES. A power cut during a write leaves a place that either fails the
  * chip's error check (the read reports an error) or fails the record's own CRC.
- * Either way the slot is skipped and the record before it stands. A slot is
- * only ever written once between erases.
+ * A pair with neither copy good is skipped and the record before it stands. A
+ * place is only ever written once between erases.
  *
  * COMPACTION. Only the boot stage compacts, and only between starts:
  *   1. erase the other page;
@@ -36,11 +44,15 @@
 #include <stdint.h>
 
 #define FWU_PAGE_MAGIC         0x31555746UL /* "FWU1" in memory order */
-#define FWU_RECORD_FORMAT      1U
-#define FWU_SLOTS_PER_PAGE     512U /* slot 0 is the header */
-/* The boot stage compacts when fewer slots than this are left, so the
- * firmware, which never compacts, always has room for a whole update */
-#define FWU_COMPACT_BELOW_FREE 32U
+/* 2: every entry stored twice. Pages of format 1 (development builds before
+ * 23 December 2026) are not read: to this code they hold no records. */
+#define FWU_RECORD_FORMAT      2U
+#define FWU_SLOTS_PER_PAGE     512U /* places; 0 and 1 hold the header */
+#define FWU_SLOTS_PER_RECORD   2U   /* each record is written twice */
+#define FWU_FIRST_RECORD_SLOT  2U
+/* The boot stage compacts when fewer places than this are left (32 records),
+ * so the firmware, which never compacts, always has room for a whole update */
+#define FWU_COMPACT_BELOW_FREE 64U
 
 /* Record types. Values are fixed for ever; 0x00 and 0xFF are never used. */
 typedef enum
@@ -150,15 +162,17 @@ typedef struct
 {
   uint32_t page;     /* current page address, 0 when neither page is valid */
   uint32_t sequence; /* its sequence number */
-  uint16_t nextSlot; /* first erased slot; FWU_SLOTS_PER_PAGE when full */
+  uint16_t nextSlot; /* first place of the next record pair; FWU_SLOTS_PER_PAGE when full */
 } fwu_store_t;
 
 /* Reads both pages and replays the current one into state. Writes nothing. */
 void ShimFwu_scan(const fwu_flash_ops_t *ops, fwu_store_t *store, fwu_state_t *state);
 
-/* Fills in the record's format and CRC, then appends it. Creates the first page
- * if there is none. Returns false if the page is full or the write failed; a
- * failed write still uses its slot. */
+/* Fills in the record's format and CRC, then appends it, twice. Creates the
+ * first page if there is none (page 1, or page 2 if page 1 will not take one).
+ * Returns true if at least one copy reads back right; false if the page is full
+ * or neither copy does. A failed write still uses its pair of places (the
+ * reader steps over it), unless both are still erased. */
 bool ShimFwu_append(const fwu_flash_ops_t *ops,
     fwu_store_t *store,
     fwu_rec_type_t type,
@@ -167,8 +181,11 @@ bool ShimFwu_append(const fwu_flash_ops_t *ops,
     uint32_t imageCrc,
     uint32_t imageLength);
 
-/* Boot stage only: writes state to the other page and makes it current.
- * Returns false if a write failed; the old page then stays current. */
+/* Boot stage only: writes state to the other page and makes it current (with
+ * no current page, page 1, else page 2). If the other page will not take it,
+ * and no trial is on, the current page is compacted in place (erased and
+ * rewritten, with no commit: a power cut in between loses the records).
+ * Returns false if that failed too. Scan again afterwards. */
 bool ShimFwu_compact(const fwu_flash_ops_t *ops, fwu_store_t *store, const fwu_state_t *state);
 
 /* Applies one record to a state (what scan does for each slot). Exposed for

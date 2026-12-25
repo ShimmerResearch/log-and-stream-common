@@ -52,6 +52,17 @@ static void processFwUpdateCmd(void)
   const uint8_t *args = (const uint8_t *) &dockRxBuf[UART_RXBUF_DATA];
   uint16_t argsLen = (uint16_t) dockRxBuf[UART_RXBUF_LEN] - 2U;
 
+#if FWU_LAYOUT == 2
+  /* USB only: USB is up and owns the link. One frame parser serves the dock
+   * UART and USB, with no record of which a frame came on; only the SD card
+   * owner's link is up (DEV-1650), so with USB the owner, nothing here came
+   * over the dock UART. */
+  if (shimmerStatus.sdOwner != SD_OWNER_USB)
+  {
+    uartSendRspBadCmd = 1;
+    return;
+  }
+#endif
   if (!platform_isUsbUartInitialised()
       || !ShimFwuUsb_processCmd(uartAction, prop, args, argsLen, uartFwuRsp, &uartFwuRspLen))
   {

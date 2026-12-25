@@ -16,13 +16,18 @@
 #include "FwUpdate/shimmer_fwu_session.h"
 #include "Platform/platform_api.h"
 
+_Static_assert(FWU_CAPABILITY_REPLY_LEN == FWU_BT_CAPABILITY_LEN,
+    "the capability's length is part of the Bluetooth protocol");
+_Static_assert(FWU_STATUS_REPLY_LEN <= FWU_BT_STATUS_LEN,
+    "the session's status does not fit the Bluetooth status");
+
 /* No result to put in place of the session's own */
 #define NO_OVERRIDE 0xFFU
 
 static uint8_t rspNack;   /* the command failed its CRC-16 */
 static uint8_t rspOpcode; /* FWU_CAPABILITY_RESPONSE or FWU_STATUS_RESPONSE */
 static uint8_t rspLen;
-static uint8_t rsp[FWU_BT_RSP_MAX_LEN - 2U];
+static uint8_t rsp[FWU_BT_STATUS_LEN];
 
 /* The image length of the last start this link had accepted. FWU_DATA's
  * length field is checked against it: 48 for every block but the last. */
@@ -143,7 +148,11 @@ void ShimFwuBt_processCmd(uint8_t opcode, const uint8_t *args)
     }
   }
 
-  rspLen = (uint8_t) ShimFwu_sessionStatus(rsp);
+  /* always FWU_BT_STATUS_LEN bytes: what the layout's session does not fill
+   * stays 0 */
+  memset(rsp, 0, sizeof(rsp));
+  (void) ShimFwu_linkStatus(FWU_LINK_BLUETOOTH, rsp);
+  rspLen = FWU_BT_STATUS_LEN;
   if (override != NO_OVERRIDE)
   {
     /* Byte 1 is the result of this command */

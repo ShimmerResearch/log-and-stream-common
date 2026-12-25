@@ -8,14 +8,19 @@
  * updated in the field, so once released it never changes: record type values
  * stay fixed, new types take new values, and an unknown type is skipped.
  *
- * PAGE. A 16-byte header in entry 0, then up to 511 records, one per 16-byte
- * entry. A record is appended to the first erased entry. Of two pages with a
- * valid header, the one with the higher sequence number is current.
+ * PAGE. 512 entries of 16 bytes. Everything on the page is stored twice, in
+ * two flash writes side by side: the header in entries 0 and 1, then up to 255
+ * records, each in a pair of entries from entry 2 on. A record is appended to
+ * the first pair with both entries erased. Of two pages with a valid header,
+ * the one with the higher sequence number is current.
  *
- * TORN WRITES. A power cut during a write leaves an entry that either fails
- * the chip's error check (the read reports an error) or fails the record's own
- * CRC. Either way the entry is skipped and the record before it stands. An
- * entry is only ever written once between erases.
+ * COPIES. Each copy is read back as it is written, and a write has worked when
+ * at least one copy reads back right. A reader uses whichever copy checks out
+ * (the chip's error check and the record's own CRC), and skips a pair with
+ * neither: a power cut during both writes, or both copies damaged later. A
+ * single damaged or torn copy loses nothing. The list ends at the first pair
+ * with both entries erased. An entry is only ever written once between
+ * erases.
  *
  * COMPACTION. Only the boot stage compacts, and only between starts:
  *   1. erase the other page;
@@ -43,27 +48,51 @@
 #include "shimmer_fwu_layout.h"
 
 #define FWU_PAGE_MAGIC         0x31555746UL /* "FWU1" in memory order */
-#define FWU_RECORD_FORMAT      1U
-#define FWU_ENTRIES_PER_PAGE   512U /* entry 0 is the header */
-/* The boot stage compacts when fewer entries than this are left, so the
- * firmware, which never compacts, always has room for a whole update */
-#define FWU_COMPACT_BELOW_FREE 32U
+/* 2: records and header stored in pairs. Pages of format 1 (development
+ * builds before that) read as invalid: no records, so the firmware found is
+ * adopted. */
+#define FWU_RECORD_FORMAT      2U
+#define FWU_ENTRIES_PER_PAGE   512U /* entries 0 and 1 are the header */
+#define FWU_FIRST_RECORD_ENTRY 2U /* records take entries in pairs from here */
+/* The boot stage compacts when fewer entries than this are left (32 records),
+ * so the firmware, which never compacts, always has room for a whole update */
+#define FWU_COMPACT_BELOW_FREE 64U
 
 /* Record types. Values are fixed for ever; 0x00 and 0xFF are never used, and
  * 0x09 and 0x0A are left unused. */
 typedef enum
 {
-  FWU_REC_DL_START = 0x01, /* firmware: before the first erase of a download into a slot */
-  FWU_REC_INSTALL = 0x02, /* firmware: the slot's image is complete and checked: start it on trial */
-  FWU_REC_TRIAL = 0x03, /* boot stage: the slot's image is on trial */
+  FWU_REC_DL_START = 0x01, /* firmware: a download into a slot has started. Written just
+                            * AFTER the slot's first page is erased (never before: a valid
+                            * old image under a new name would be adopted untried) */
+  FWU_REC_INSTALL = 0x02, /* firmware: the slot's image is complete and checked: start it on
+                           * trial. count = fwu_route_t it arrived by (USB or Bluetooth) */
+  FWU_REC_TRIAL = 0x03, /* boot stage: the slot's image is on trial. count = its fwu_route_t */
   FWU_REC_ATTEMPT = 0x04, /* boot stage: one start of the trial image. count = starts so far */
   FWU_REC_CONFIRM = 0x05,      /* firmware: the trial image is healthy */
   FWU_REC_TRIAL_FAILED = 0x06, /* boot stage: the trial image used up its starts */
-  FWU_REC_ADOPT = 0x07, /* boot stage: the slot's image becomes the confirmed firmware */
+  FWU_REC_ADOPT = 0x07, /* boot stage: the slot's image becomes the confirmed firmware.
+                         * count = fwu_route_t of a new image flashed from outside (ST's
+                         * bootloader or the dock), 0 for a fallback or a compaction */
   FWU_REC_REJECT = 0x08, /* either: the slot's image must never be started */
   FWU_REC_RESULT = 0x0B, /* outcome of the last update. count = fwu_result_t */
   FWU_REC_KNOWN = 0x0C, /* boot stage: a valid image kept in the slot as a fallback */
+  FWU_REC_ROUTE = 0x0D, /* compaction: how the last successful update came. count = fwu_route_t */
 } fwu_rec_type_t;
+
+/* How a firmware image reached the unit: by the update commands over USB-C or
+ * Bluetooth, or written from outside the firmware, through ST's bootloader
+ * entered from the boot stage (0x09 or the button hold) or through the dock
+ * (which forces ST's bootloader with BOOT0 and NRST, so the boot stage never
+ * runs first). SWD is not told apart from the dock. */
+typedef enum
+{
+  FWU_ROUTE_NONE = 0,
+  FWU_ROUTE_USB = 1,       /* = FWU_LINK_USB */
+  FWU_ROUTE_BLUETOOTH = 2, /* = FWU_LINK_BLUETOOTH */
+  FWU_ROUTE_ST_BOOTLOADER = 3,
+  FWU_ROUTE_DOCK = 4,
+} fwu_route_t;
 
 typedef enum
 {
@@ -133,24 +162,27 @@ typedef struct
   uint8_t trialSlot; /* fwu_slot_t */
   uint8_t attempts;
   bool installPending;
-  uint8_t installSlot; /* fwu_slot_t */
-  uint8_t lastResult;  /* fwu_result_t */
+  uint8_t installSlot;  /* fwu_slot_t */
+  uint8_t lastResult;   /* fwu_result_t */
+  uint8_t pendingRoute; /* fwu_route_t of the image installed or on trial */
+  uint8_t lastRoute;    /* fwu_route_t of the last successful update */
 } fwu_state_t;
 
 /* Where records go */
 typedef struct
 {
-  uint32_t page;      /* current page address, 0 when neither page is valid */
-  uint32_t sequence;  /* its sequence number */
-  uint16_t nextEntry; /* first erased entry; FWU_ENTRIES_PER_PAGE when full */
+  uint32_t page;     /* current page address, 0 when neither page is valid */
+  uint32_t sequence; /* its sequence number */
+  uint16_t nextEntry; /* first entry of the first erased pair; FWU_ENTRIES_PER_PAGE when full */
 } fwu_store_t;
 
 /* Reads both pages and replays the current one into state. Writes nothing. */
 void ShimFwu_scan(const fwu_flash_ops_t *ops, fwu_store_t *store, fwu_state_t *state);
 
-/* Fills in the record's format and CRC, then appends it. Creates the first page
- * if there is none. Returns false if the page is full or the write failed; a
- * failed write still uses its entry. */
+/* Fills in the record's format and CRC, then appends it as a pair. Creates the
+ * first page if there is none. Returns false if the page is full or neither
+ * copy reads back right; a pair that failed but is not blank is stepped over
+ * (a blank one is tried again, since the reader stops at it). */
 bool ShimFwu_append(const fwu_flash_ops_t *ops,
     fwu_store_t *store,
     fwu_rec_type_t type,

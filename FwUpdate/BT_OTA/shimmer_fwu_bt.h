@@ -32,8 +32,15 @@
  * layouts' own results (option 1 ends at 16). */
 #define FWU_BT_RESULT_BAD_CHECK 17U
 
-/* The longest reply: ACK or NACK, the response opcode, 12 bytes */
-#define FWU_BT_RSP_MAX_LEN      14U
+/* The replies' payloads. Bluetooth replies carry no length, so a host has to
+ * know it: the status is 13 bytes whichever boot-stage layout is built. Option
+ * 1's session gives all 13; option 2's gives 12, and the last one, how the last
+ * update came, is sent as 0, "none known". */
+#define FWU_BT_CAPABILITY_LEN   12U
+#define FWU_BT_STATUS_LEN       13U
+
+/* The longest reply: ACK or NACK, the response opcode, the status */
+#define FWU_BT_RSP_MAX_LEN      (2U + FWU_BT_STATUS_LEN)
 
 /* The bytes that follow an update opcode, CRC-16 included, or 0 for any
  * other opcode */
@@ -44,7 +51,7 @@ uint8_t ShimFwuBt_argsLen(uint8_t opcode);
 void ShimFwuBt_processCmd(uint8_t opcode, const uint8_t *args);
 
 /* Write the reply to the last command processed: ACK (or NACK when the
- * command failed its CRC-16), the response opcode and 12 bytes. Returns its
+ * command failed its CRC-16), the response opcode and its payload. Returns its
  * length, at most FWU_BT_RSP_MAX_LEN. The reply CRC, if the host turned it on,
  * is added by the caller as for every reply. */
 uint8_t ShimFwuBt_buildRsp(uint8_t *dst);

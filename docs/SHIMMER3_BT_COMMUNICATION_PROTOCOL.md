@@ -1283,11 +1283,11 @@ itself, with result 2. See [§7.16](#716-firmware-update-shimmer3r).
 | Opcode | FW name | Kind | Args | Response opcode | Response payload length | Gen | Blocked while sensing | Java name (if different) | SDK name (if different) | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|
 | `0xE2` | `FWU_GET_CAPABILITY_COMMAND` | GET | 2 | `FWU_CAPABILITY_RESPONSE` | 12 | S3R |  |  |  | FW_ONLY, SDK_MISSING |
-| `0xE3` | `FWU_START_COMMAND` | SET | 15 | `FWU_STATUS_RESPONSE` | 12 | S3R |  |  |  | FW_ONLY, SDK_MISSING |
-| `0xE4` | `FWU_DATA_COMMAND` | SET | 55 | `FWU_STATUS_RESPONSE` | 12 | S3R |  |  |  | FW_ONLY, SDK_MISSING |
-| `0xE5` | `FWU_END_COMMAND` | CTRL | 2 | `FWU_STATUS_RESPONSE` | 12 | S3R |  |  |  | FW_ONLY, SDK_MISSING |
-| `0xE6` | `FWU_ABORT_COMMAND` | CTRL | 2 | `FWU_STATUS_RESPONSE` | 12 | S3R |  |  |  | FW_ONLY, SDK_MISSING |
-| `0xE8` | `FWU_GET_STATUS_COMMAND` | GET | 2 | `FWU_STATUS_RESPONSE` | 12 | S3R |  |  |  | FW_ONLY, SDK_MISSING |
+| `0xE3` | `FWU_START_COMMAND` | SET | 15 | `FWU_STATUS_RESPONSE` | 13 | S3R |  |  |  | FW_ONLY, SDK_MISSING |
+| `0xE4` | `FWU_DATA_COMMAND` | SET | 55 | `FWU_STATUS_RESPONSE` | 13 | S3R |  |  |  | FW_ONLY, SDK_MISSING |
+| `0xE5` | `FWU_END_COMMAND` | CTRL | 2 | `FWU_STATUS_RESPONSE` | 13 | S3R |  |  |  | FW_ONLY, SDK_MISSING |
+| `0xE6` | `FWU_ABORT_COMMAND` | CTRL | 2 | `FWU_STATUS_RESPONSE` | 13 | S3R |  |  |  | FW_ONLY, SDK_MISSING |
+| `0xE8` | `FWU_GET_STATUS_COMMAND` | GET | 2 | `FWU_STATUS_RESPONSE` | 13 | S3R |  |  |  | FW_ONLY, SDK_MISSING |
 | `0xEC` | `FWU_CAPABILITY_RESPONSE` | RSP |  |  |  | S3R |  |  |  | FW_ONLY, SDK_MISSING |
 | `0xED` | `FWU_STATUS_RESPONSE` | RSP |  |  |  | S3R |  |  |  | FW_ONLY, SDK_MISSING |
 
@@ -3947,8 +3947,9 @@ what differs from the rest of this protocol is:
   `FWU_DATA_COMMAND` is always 56 bytes: 48 data bytes and a length field the
   unit checks after the CRC.
 - **A NACK with a payload.** A command that fails its CRC-16 is answered
-  `[NACK][0xED][status × 12][crc ...]`, with result 17 in the status. Every other
-  update reply is `[ACK][0xEC or 0xED][12 bytes][crc ...]`. A bare NACK means
+  `[NACK][0xED][status × 13][crc ...]`, with result 17 in the status. Every other
+  update reply is `[ACK][0xEC][capability × 12][crc ...]` or
+  `[ACK][0xED][status × 13][crc ...]`. A bare NACK means
   the command was refused before it reached the update: SD sync mode
   ([§5.2](#52-the-three-nack-preconditions)).
 

@@ -68,7 +68,8 @@ STANDALONE_SUITES := test_swcrc test_packet_ring test_util test_sd_pressure_id \
                      test_audio_mode test_audio_file test_audio_level \
                      test_bt_stale_str test_exg_regs \
                      test_fwu_opt1_ab test_fwu_session_opt1_ab \
-                     test_fwu_opt2_copy test_fwu_session_opt2_copy
+                     test_fwu_opt2_copy test_fwu_session_opt2_copy \
+                     test_fwu_model_opt1_ab test_fwu_model_opt2_copy
 
 # Suites built once per SD write-buffer count. That count is a compile-time
 # constant because the buffers are a fixed array, so covering more than one
@@ -102,9 +103,15 @@ SRC_test_swcrc       := test_swcrc.c $(REPO)/CRC/shimmer_swCrc.c
 SRC_test_packet_ring := test_packet_ring.c $(REPO)/Sensing/shimmer_packet_ring.c
 SRC_test_util        := test_util.c $(REPO)/Util/shimmer_util.c
 # DEV-1178: both DEV-699 boot-stage layouts, each built with its FWU_LAYOUT
+# (test_fwu_model is DEV-699's fault simulator: every fault at every step)
 SRC_test_fwu_opt1_ab := test_fwu_opt1_ab.c $(REPO)/FwUpdate/option1_ab/shimmer_fwu_image.c \
                         $(REPO)/FwUpdate/option1_ab/shimmer_fwu_records.c \
                         $(REPO)/FwUpdate/option1_ab/shimmer_fwu_boot.c
+SRC_test_fwu_model_opt1_ab := test_fwu_model_opt1_ab.c \
+                        $(REPO)/FwUpdate/option1_ab/shimmer_fwu_image.c \
+                        $(REPO)/FwUpdate/option1_ab/shimmer_fwu_records.c \
+                        $(REPO)/FwUpdate/option1_ab/shimmer_fwu_boot.c \
+                        $(REPO)/FwUpdate/option1_ab/shimmer_fwu_session.c
 SRC_test_fwu_session_opt1_ab := test_fwu_session_opt1_ab.c \
                         $(REPO)/FwUpdate/option1_ab/shimmer_fwu_image.c \
                         $(REPO)/FwUpdate/option1_ab/shimmer_fwu_records.c \
@@ -113,6 +120,11 @@ SRC_test_fwu_session_opt1_ab := test_fwu_session_opt1_ab.c \
 SRC_test_fwu_opt2_copy := test_fwu_opt2_copy.c $(REPO)/FwUpdate/option2_copy/shimmer_fwu_image.c \
                         $(REPO)/FwUpdate/option2_copy/shimmer_fwu_records.c \
                         $(REPO)/FwUpdate/option2_copy/shimmer_fwu_boot.c
+SRC_test_fwu_model_opt2_copy := test_fwu_model_opt2_copy.c \
+                        $(REPO)/FwUpdate/option2_copy/shimmer_fwu_image.c \
+                        $(REPO)/FwUpdate/option2_copy/shimmer_fwu_records.c \
+                        $(REPO)/FwUpdate/option2_copy/shimmer_fwu_boot.c \
+                        $(REPO)/FwUpdate/option2_copy/shimmer_fwu_session.c
 SRC_test_fwu_session_opt2_copy := test_fwu_session_opt2_copy.c \
                         $(REPO)/FwUpdate/option2_copy/shimmer_fwu_image.c \
                         $(REPO)/FwUpdate/option2_copy/shimmer_fwu_records.c \
@@ -225,8 +237,10 @@ INC_test_audio_level := -I . -I $(REPO)
 INC_test_cat24c16    := -I . -I $(REPO)
 INC_test_fwu_opt1_ab := -I . -I $(REPO) -DFWU_LAYOUT=1
 INC_test_fwu_session_opt1_ab := -I . -I $(REPO) -DFWU_LAYOUT=1
+INC_test_fwu_model_opt1_ab := -I . -I $(REPO) -DFWU_LAYOUT=1
 INC_test_fwu_opt2_copy := -I . -I $(REPO) -DFWU_LAYOUT=2
 INC_test_fwu_session_opt2_copy := -I . -I $(REPO) -DFWU_LAYOUT=2
+INC_test_fwu_model_opt2_copy := -I . -I $(REPO) -DFWU_LAYOUT=2
 
 ALL_SUITES := $(STANDALONE_SUITES) $(SINGLE_PLATFORM_SUITES) \
               $(DUAL_PLATFORM_SUITES) $(SD_WRBUF_SUITES)
