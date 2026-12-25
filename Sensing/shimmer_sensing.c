@@ -425,11 +425,24 @@ void ShimSens_stopSensing(uint8_t enableDockUartIfDocked)
      * sample timer stopped and any log file closed (DEV-1539). */
     ShimRtc_applyDeferredRwc();
 
+#if defined(SHIMMER3R) && !TEST_LOG_WITH_USB
+    /* Bring back only the SD card owner's link - USB-C or the dock UART -
+     * as LogAndStream_setupDock() keeps it, not every link still connected
+     * (DEV-1650). enableDockUartIfDocked is the caller's single "restore
+     * external interfaces" request. */
+    if (enableDockUartIfDocked)
+    {
+      LogAndStream_restoreOwnerComms();
+    }
+#else
     if (enableDockUartIfDocked && shimmerStatus.docked)
     {
       DockUart_init();
     }
-#if defined(SHIMMER3R)
+#endif
+#if defined(SHIMMER3R) && TEST_LOG_WITH_USB
+    /* Bench build: a log on USB-C moved the card to the MCU, so the owner is
+     * not USB any more; bring USB back as before and hand it the card. */
     /* Mirror of the MX_USBX_Device_DeInit() call in ShimSens_startSensing():
      * if USB-C is still plugged in when sensing stops, bring the USB device
      * stack (MSC + CDC) back up so the host can see the SD card again.
@@ -441,9 +454,7 @@ void ShimSens_stopSensing(uint8_t enableDockUartIfDocked)
     if (enableDockUartIfDocked && shimmerStatus.usbPluggedIn && shimmerStatus.sdPeripheralInit)
     {
       USB_init();
-#if TEST_LOG_WITH_USB
       shimmerStatus.sdOwner = SD_OWNER_USB;
-#endif
     }
 #endif
 
