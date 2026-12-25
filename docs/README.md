@@ -34,6 +34,7 @@ The documents a host application needs to talk to a device or read its data.
 | [SHIMMER3_CONFIGURATION_INFOMEM.md](SHIMMER3_CONFIGURATION_INFOMEM.md) | The 512-byte configuration image: full byte map, validation rules, defaults, and the InfoMem-to-SD-header mapping |
 | [SHIMMER3_CALIBRATION.md](SHIMMER3_CALIBRATION.md) | Calibration in both its shapes, the 21-byte kinematic block, default seeds, and the conversion maths |
 | [SHIMMER3R_SD_FILE_TRANSFER.md](SHIMMER3R_SD_FILE_TRANSFER.md) | Retrieving logged files over Bluetooth (Shimmer3R only) |
+| [SHIMMER3R_FIRMWARE_UPDATE_BLUETOOTH.md](SHIMMER3R_FIRMWARE_UPDATE_BLUETOOTH.md) | Updating the firmware over Bluetooth Classic or BLE: the commands, replies, results and the host's sequence (Shimmer3R only, in development) |
 | [SHIMMER3_TIMEKEEPING.md](SHIMMER3_TIMEKEEPING.md) | The three clocks, the UTC contract, and placing a recording on an absolute timeline |
 | [SHIMMER3_SD_SYNC.md](SHIMMER3_SD_SYNC.md) | Multi-device synchronisation and how to apply the recorded offsets |
 | [`Test/conformance/timestamp_unwrap.json`](../Test/conformance/timestamp_unwrap.json) | Machine-readable vectors for the timestamp-unwrap rule of [streaming](SHIMMER3_STREAMING_DATA_FORMAT.md) §2.1. Run your port against them; [`Test/host/crosscheck_timestamp_unwrap.py`](../Test/host/crosscheck_timestamp_unwrap.py) is the reference implementation |

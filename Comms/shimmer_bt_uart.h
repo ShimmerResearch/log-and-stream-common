@@ -287,6 +287,20 @@
 #define SET_SD_SYNC_COMMAND                           0xE0
 #define SD_SYNC_RESPONSE                              0xE1
 
+/* Firmware update over Bluetooth (DEV-1178), Shimmer3R only:
+ * docs/SHIMMER3R_FIRMWARE_UPDATE_BLUETOOTH.md. Each command opcode is 0xE2
+ * plus the USB property number (dock component 0x0C). Every command has a
+ * fixed length and ends in a CRC-16 (FwUpdate/BT_OTA/). 0xE7 (as USB 0x05),
+ * 0xE9-0xEB (future commands) and 0xEE-0xEF (future responses) are reserved. */
+#define FWU_GET_CAPABILITY_COMMAND                    0xE2
+#define FWU_START_COMMAND                             0xE3
+#define FWU_DATA_COMMAND                              0xE4
+#define FWU_END_COMMAND                               0xE5
+#define FWU_ABORT_COMMAND                             0xE6
+#define FWU_GET_STATUS_COMMAND                        0xE8
+#define FWU_CAPABILITY_RESPONSE                       0xEC
+#define FWU_STATUS_RESPONSE                           0xED
+
 #define NACK_COMMAND_PROCESSED                        0xFE
 #define ACK_COMMAND_PROCESSED                         0xFF
 

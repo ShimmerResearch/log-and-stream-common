@@ -23,6 +23,23 @@ PLATFORM_WEAK void platform_reset(void)
   //default no-op
 }
 
+#if defined(FWU_LAYOUT) && (FWU_LAYOUT == 2)
+/* A reset the firmware chose, as opposed to one that recovers from a fault.
+ * By default the same as platform_reset(); Shimmer3R marks it for its boot
+ * stage, which then does not count the next start as a failed one (DEV-699). */
+PLATFORM_WEAK void platform_resetPlanned(void)
+{
+  platform_reset();
+}
+
+PLATFORM_WEAK void platform_resetPlannedWhenAllowed(bool dropIfSensing)
+{
+  /* nothing to wait for here: the caller has checked sensing already */
+  (void) dropIfSensing;
+  platform_resetPlanned();
+}
+#endif
+
 PLATFORM_WEAK void platform_delayMs(const uint32_t delay_time_ms)
 {
   //This function can be overridden by the main application to provide a custom

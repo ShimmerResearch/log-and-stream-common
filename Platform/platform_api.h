@@ -40,6 +40,16 @@ extern "C"
    * wins only by link order, or the link fails on toolchains that reject two
    * weak definitions. The same applies to every __weak hook in this library. */
   void platform_reset(void);
+#if defined(FWU_LAYOUT) && (FWU_LAYOUT == 2)
+  /* a reset the firmware chose (a reboot on disconnect, a Bluetooth module
+   * restart), as opposed to one that recovers from a fault */
+  void platform_resetPlanned(void);
+  /* A planned reset that may have to wait: on Shimmer3R, while a firmware
+   * update session is open, a trial is not yet healthy, or a host is using the
+   * card (DEV-699). It then runs once it may, or, with dropIfSensing, is
+   * dropped if sensing has started meanwhile. The default runs it at once. */
+  void platform_resetPlannedWhenAllowed(bool dropIfSensing);
+#endif
   void platform_delayMs(const uint32_t delay_time_ms);
   uint32_t platform_getTick(void);
   void platform_processHwRevision(void);
