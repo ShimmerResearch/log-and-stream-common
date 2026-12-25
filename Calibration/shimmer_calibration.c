@@ -43,6 +43,13 @@ uint8_t ShimCalib_findLength(sc_t *sc1);
 uint8_t shimmerCalib_ram[SHIMMER_CALIB_RAM_MAX], shimmerCalib_macId[5],
     shimmerCalib_ramTemp[SHIMMER_CALIB_RAM_MAX];
 uint16_t shimmerCalib_ramLen, shimmerCalib_ramTempLen, shimmerCalib_ramTempMax;
+/* ShimCalib_getRamChangeCount() */
+static uint8_t shimmerCalib_ramChangeCount;
+
+uint8_t ShimCalib_getRamChangeCount(void)
+{
+  return shimmerCalib_ramChangeCount;
+}
 
 void ShimCalib_init(void)
 {
@@ -52,6 +59,7 @@ void ShimCalib_init(void)
   shimmerCalib_macId[4] = 0;
 
   memset(shimmerCalib_ram, 0, SHIMMER_CALIB_RAM_MAX);
+  shimmerCalib_ramChangeCount++;
   shimmerCalib_ram[SC_OFFSET_LENGTH_L] = shimmerCalib_ramLen & 0xff;
   shimmerCalib_ram[SC_OFFSET_LENGTH_H] = (shimmerCalib_ramLen >> 8) & 0xff;
   ShimCalib_initVer();
@@ -105,7 +113,7 @@ uint8_t *ShimCalib_getBytesPtr(void)
   return &shimmerCalib_ram[0];
 }
 
-void ShimCalib_ram2File(void)
+static void ShimCalib_ram2FileOnCard(void)
 {
   char cal_file_name[48] = "";
 #if _FATFS == FATFS_V_0_08B
@@ -170,11 +178,25 @@ void ShimCalib_ram2File(void)
   }
 }
 
+/* The calibration file's write and read hold the card while they use it
+ * (SDCard/shimmer_sd_power.h). The card is always on here today - the undock's
+ * bring-up leaves it powered and mounted - but one that is off would send the
+ * first f_opendir() into the card driver's timeout (DEV-1742). The hold
+ * switches such a card on first, and off again after, if nothing else holds
+ * it. Does nothing to the card's power while it is on, or (Shimmer3R) docked
+ * or on USB-C, where it is not the MCU's to switch. */
+void ShimCalib_ram2File(void)
+{
+  ShimSdPower_acquire(SD_HOLD_CALIB_FILE);
+  ShimCalib_ram2FileOnCard();
+  ShimSdPower_release(SD_HOLD_CALIB_FILE);
+}
+
 /*
  * if there wasn't a calibration/calibration file, new file won't be created.
  * ram buffer will use 0 as length, 00000 as content
  */
-uint8_t ShimCalib_file2Ram(void)
+static uint8_t ShimCalib_file2RamFromCard(void)
 {
 #if USE_FATFS
   char cal_file_name[48] = "";
@@ -304,6 +326,20 @@ uint8_t ShimCalib_file2Ram(void)
   return 0;
 }
 
+/* As ShimCalib_ram2File() */
+uint8_t ShimCalib_file2Ram(void)
+{
+  uint8_t ret;
+
+  ShimSdPower_acquire(SD_HOLD_CALIB_FILE);
+  ret = ShimCalib_file2RamFromCard();
+  ShimSdPower_release(SD_HOLD_CALIB_FILE);
+  /* Counted whatever the result: a read that fails part way has already
+   * cleared the image. */
+  shimmerCalib_ramChangeCount++;
+  return ret;
+}
+
 uint8_t ShimCalib_singleSensorWrite(const sc_t *sc1)
 {
   sc_t curr_sc;
@@ -343,6 +379,7 @@ uint8_t ShimCalib_singleSensorWrite(const sc_t *sc1)
       //setup RTC time as calib timestamp
       memcpy(shimmerCalib_ram + cnt + SC_OFFSET_SENSOR_TIMESTAMP, sc1->ts, SC_TIMESTAMP_LENGTH);
       memcpy(shimmerCalib_ram + cnt + SC_OFFSET_SENSOR_DATA, sc1->data.raw, copyLen);
+      shimmerCalib_ramChangeCount++;
       sensor_found = 1;
       break;
     }
@@ -361,6 +398,7 @@ uint8_t ShimCalib_singleSensorWrite(const sc_t *sc1)
         SC_OFFSET_SENSOR_DATA + sc1->data_len);
     shimmerCalib_ramLen += SC_OFFSET_SENSOR_DATA + sc1->data_len;
     *(uint16_t *) shimmerCalib_ram = min(shimmerCalib_ramLen, SHIMMER_CALIB_RAM_MAX - 2);
+    shimmerCalib_ramChangeCount++;
   }
   return 0;
 }
@@ -507,6 +545,7 @@ uint8_t ShimCalib_ramWrite(const uint8_t *buf, uint8_t length, uint16_t offset)
   if (shimmerCalib_ramTempLen >= shimmerCalib_ramTempMax)
   {
     memcpy(shimmerCalib_ram, shimmerCalib_ramTemp, shimmerCalib_ramTempMax);
+    shimmerCalib_ramChangeCount++;
 
     ShimCalib_initVer();
     ShimCalib_ramTempInit();

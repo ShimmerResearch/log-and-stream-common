@@ -78,25 +78,51 @@
 #if defined(SHIMMER3R)
 #define UART_PROP_ENTER_BOOTLOADER 0x09
 #endif
+/* GET only: the level of the dock connector's pin 10, the TTL input (P1.5 on
+ * Shimmer3, PE9 on Shimmer3R), read with the input's pull-up on. One byte,
+ * UART_GPIO_EXT_*. */
+#define UART_PROP_GPIO_EXTERNAL 0x0A
+#define UART_GPIO_EXT_LOW       0x00
+#define UART_GPIO_EXT_HIGH      0x01
+/* Not read: the TTL capture is armed and owns the input's pull, or the board
+ * has no TTL input on pin 10 */
+#define UART_GPIO_EXT_NOT_READ  0x02
+
+/* 0x0B and 0x0C are held for the Shimmer3R production test's BUTTON and
+ * LED_SET (DEV-1335). */
+/* The unit's calibration dump, as it is in RAM (DEV-1826, docs/
+ * SHIMMER3_DOCK_PROTOCOL.md section 4.5).
+ * GET: length u8, offset u16 (length <= 128, within SHIMMER_CALIB_RAM_MAX).
+ *   The reply leads with UART_CALIB_LEAD_LEN bytes, then the image's bytes:
+ *   a flags byte (UART_CALIB_RAM_NEWER is its only bit), then an 8-bit count
+ *   of changes to the image since boot, which wraps. Length 0 reads the two
+ *   alone.
+ * SET: one byte, 0, clears UART_CALIB_RAM_NEWER. Any other value is BAD_ARG. */
+#define UART_PROP_CALIB_DUMP    0x0D
+/* A calibration was written over Bluetooth while docked, so the image in RAM
+ * is newer than the card's calibration file, and undocking writes the image
+ * over the file (ShimConfig_getRamCalibFlag). */
+#define UART_CALIB_RAM_NEWER    0x01
+#define UART_CALIB_LEAD_LEN     2
 
 //component == UART_COMP_BAT:
 //#define UART_PROP_SAMPLE_RATE       0x01
-#define UART_PROP_VALUE        0x02
+#define UART_PROP_VALUE         0x02
 //#define UART_PROP_DIVIDER           0x05
 
 //component == UART_COMP_DAUGHTER_CARD:
-#define UART_PROP_CARD_ID      0x02
-#define UART_PROP_CARD_MEM     0x03
+#define UART_PROP_CARD_ID       0x02
+#define UART_PROP_CARD_MEM      0x03
 
 //component == UART_COMP_D_ACCEL:
 //#define UART_PROP_ENABLE            0x00
 //#define UART_PROP_SAMPLE_RATE       0x01
-#define UART_PROP_DATA_RATE    0x02
-#define UART_PROP_RANGE        0x03
-#define UART_PROP_LP_MODE      0x04
-#define UART_PROP_HR_MODE      0x05
-#define UART_PROP_FREQ_DIVIDER 0x06
-#define UART_PROP_CALIBRATION  0x07
+#define UART_PROP_DATA_RATE     0x02
+#define UART_PROP_RANGE         0x03
+#define UART_PROP_LP_MODE       0x04
+#define UART_PROP_HR_MODE       0x05
+#define UART_PROP_FREQ_DIVIDER  0x06
+#define UART_PROP_CALIBRATION   0x07
 
 //component == UART_COMP_GSR:
 //#define UART_PROP_ENABLE            0x00

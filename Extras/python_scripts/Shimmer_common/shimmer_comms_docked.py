@@ -50,6 +50,9 @@ class UartProperty:
         # DEVICE_BOOT = 0x08  # Not in use
         # CALIBRATION = 0x07
         ENTER_BOOTLOADER = 0x09
+        GPIO_EXTERNAL = 0x0A  # GET only: dock connector pin 10, read with its pull-up
+        # 0x0B, 0x0C: held for the Shimmer3R production test (DEV-1335)
+        CALIB_DUMP = 0x0D  # GET: flags, change count, then the calibration image in RAM; SET 0 clears the flag
 
     class Bat:
         # ENABLE = 0x00  # Not in use
@@ -171,6 +174,38 @@ class ShimmerUart:
         else:
             self.shimmer_device.parse_hw_fw_ver_bytes(response)
             return True
+
+    def read_gpio_external(self):
+        """The level of the dock connector's pin 10 (the TTL input), read with its
+        pull-up on: 0 low, 1 high, 2 not read (the TTL capture is armed, or the
+        board has no TTL input). None if the firmware has no such request
+        (BAD_CMD) or the reply is not one byte."""
+        tx_buf = assemble_tx_packet(UartPacketCmd.READ, UartComponent.MAIN_PROCESSOR,
+                                    UartProperty.MainProcessor.GPIO_EXTERNAL, None)
+        response = self.send_uart(tx_buf)
+
+        if isinstance(response, list) and len(response) == 1:
+            return response[0]
+        return None
+
+    def read_calib_dump(self, offset=0, length=0):
+        """The calibration dump in RAM (DEV-1826): (flags, change count, `length`
+        bytes from `offset`). Flags bit 0 set means a calibration was written
+        over Bluetooth while docked, so undocking will write the image over the
+        card's calibration file. Length 0 reads the flags and the count alone.
+        None if the firmware has no such request (BAD_CMD) or the reply is short."""
+        response = self.get_mem_command(UartComponent.MAIN_PROCESSOR, UartProperty.MainProcessor.CALIB_DUMP,
+                                        offset, length)
+        if isinstance(response, list) and len(response) == 2 + length:
+            return response[0], response[1], response[2:]
+        return None
+
+    def clear_calib_ram_newer(self):
+        """SET CALIB_DUMP 0: the card's calibration file is current, so undocking
+        loads it rather than writing the image in RAM over it."""
+        tx_buf = assemble_tx_packet(UartPacketCmd.WRITE, UartComponent.MAIN_PROCESSOR,
+                                    UartProperty.MainProcessor.CALIB_DUMP, [0])
+        return self.send_uart(tx_buf)
 
     def read_bluetooth_ver(self):
         tx_buf = assemble_tx_packet(UartPacketCmd.READ, UartComponent.RADIO_BLUETOOTH,

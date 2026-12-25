@@ -17,6 +17,9 @@ the result bitmask.
 >   the `lse_meas_result_t` codes (§5.3), and the Bluetooth module version
 >   check (Appendix A), from `Shimmer_Driver/hal_FactoryTest.{h,c}` and
 >   `hal_Board.h`. Only these claims were checked at this revision.
+> - **`S3R_TEST_0015` (§5.8) and its row in Appendix A:** read from the
+>   DEV-1867 change, `Shimmer_Driver/ADS7028_38/hal_ads7028_38.c`
+>   (`ads7028_factoryTest()`) and `Shimmer_Driver/hal_FactoryTest.{h,c}`.
 
 > **Shimmer3R focus.** The shared harness in `Test/shimmer_test.c` builds for
 > both generations, but the test bodies and the `S3R_TEST_*` registry are in
@@ -124,7 +127,47 @@ data-ready/interrupt line not toggling.
 
 > **`- Chip not detected` and `- Signal issue` point at different faults.** The
 > first is a bus or power problem; the second means the part answered and its
-> data was wrong. Do not treat them as the same reject category.
+> data was wrong. Do not treat them as the same reject category. One test uses
+> the second for a power problem too: an ADS7028 without its analog supply still
+> answers, so `S3R_TEST_0015` adds what was wrong after `Signal issue` (§5.8).
+
+### 3.1 `S3R_TEST_0018` — why the ADXL371 self-test failed
+
+The test starts the ADXL371's own self-test, which pushes the sensing element
+with an electrostatic force for about 0.26 s, and compares the z-axis over the
+first and last 50 ms. It passes if the two averages differ by more than 5 LSB
+(ADXL371 datasheet Rev. A, "Self Test Procedure", p. 26-27). Two good sensors
+moved it by 28 to 34 LSB. When the self-test doesn't run properly, a second line
+gives the reason:
+
+```
+ - S3R_TEST_0018 - FAIL: ADXL371 - Signal issue
+ - ADXL371 self-test: did not start
+```
+
+| `S3R_TEST_0018` line ends | Reason line | Meaning |
+|---|---|---|
+| `Signal issue` | *(none)* | The self-test ran, but the z-axis moved 5 LSB or less |
+| `Signal issue` | `did not start` | `ST_DONE` never cleared within 1 s of starting the self-test |
+| `Signal issue` | `started but did not finish` | `ST_DONE` cleared, but was not set again within 1 s |
+| `Signal issue` | `finished too early` | Fewer than 32 samples arrived before `ST_DONE` was set, too few for two separate averages. About 81 is normal |
+| `DRDY/INT issue` | `no new sample (DATA_RDY stayed low)` | 50 ms passed without a new sample. The test polls the chip's status register, so this isn't about the interrupt pin |
+| `Chip not detected` | *(none)* | No answer, or not an ADXL371's. No self-test was tried |
+
+> **On firmware up to v1.01.032 the report can stop after `S3R_TEST_0017`
+> instead (DEV-1869).** The firmware could take an `ST_DONE` left over from an
+> earlier self-test as the end of the new one, and crash on the next step. The
+> unit then drops off USB until its power is cut. It isn't a sign of a faulty
+> ADXL371: run the report again, on later firmware if there is any.
+
+> **On firmware up to v1.01.032 a PASS doesn't prove that the sensor moved
+> (DEV-1870).** That firmware read the signed z-axis as unsigned, so a small
+> negative reading counted as about 4095. A sensor that didn't move could pass,
+> mostly when its z-axis read close to 0 g or below. To check such a unit, run
+> the report again on later firmware.
+
+> Read from the DEV-1869 and DEV-1870 changes to `shimmer3r-firmware`,
+> `Shimmer_Driver/ADXL371/hal_adxl371.c` (`adxl371_self_test()`).
 
 ## 4. Test ID registry
 
@@ -426,6 +469,54 @@ and so on. Before DEV-1495 it printed only
 `PASS: CAT24C16` or `FAIL: CAT24C16`, and a failed test left test data in
 bytes 16-143, as on Shimmer3R before DEV-1494.
 
+### 5.8 `S3R_TEST_0015` — ADS7028 external ADC
+
+Runs on every Shimmer3R model except SR48-6-0, which has no ADS7028. Three
+checks, in order:
+
+1. **Detection.** `SYSTEM_STATUS` reads as it does after a power-up (`0x81`),
+   ignoring its brown-out flag (BOR, bit 0).
+2. **Conversion.** The chip converts its channel 7 ten times over about 100 ms,
+   and the MCU's own ADC reads the battery beside each one. Both inputs are the
+   same buffered half-battery signal, and both ADCs use the same 3.0 V sense
+   rail as their reference, so on a good board the two averages differ only by
+   the ADCs' own errors. They must agree within 5 %.
+3. **Power.** The test clears BOR before the conversions. Afterwards BOR must
+   still be clear and the channel selection still as written: a chip whose
+   supply dropped out comes back with BOR set and its registers at their
+   defaults.
+
+| Report line | Meaning |
+|---|---|
+| `PASS: ADS7028 (battery 4186mV, expected 4182mV)` | All three passed. The first voltage is from the ADS7028, the second from the MCU; both are battery voltages, twice what the pins see |
+| `FAIL: ADS7028 - Chip not detected` | No answer, or not an ADS7028's. No conversion was tried |
+| `FAIL: ADS7028 - Signal issue: analog supply/conversion (battery 4970mV, expected 4202mV)` | The chip answers, but its readings are wrong. Check its AVDD pin first: AVDD is also the reference, so an open one leaves the reference low and the chip reads **high** |
+| `FAIL: ADS7028 - Signal issue: supply lost during test (battery …, expected …)` | The chip lost power or its settings part-way. The voltages are not meaningful |
+
+> **Read `S3R_TEST_0007` and `S3R_TEST_0011` first.** The expected value is the
+> MCU's own reading, so a fault in the MCU's battery path or reference fails
+> `0015` as well, with a good ADS7028.
+
+> **Disconnect the ADC test rig, the one that drives the expansion inputs,
+> before running this test.** On a board whose AVDD pin is open, the rig's
+> signals seem to power the chip in part, so its readings and the failure
+> reported change from run to run. In ten runs on two such boards, all with
+> the rig connected, two runs did not detect the chip and the other eight read
+> from 46 % low to 24 % high. All ten failed, but the closest was 16 % out, and
+> a run could land inside the 5 % limit and pass. This is not the rig that
+> `S3R_TEST_0024` looks for (§5.2), which that test needs.
+
+> **Before DEV-1867 this test read `SYSTEM_STATUS` once and printed only
+> `PASS: ADS7028`.** A board with the ADS7028's AVDD pin open passed, because
+> the chip was powered through its other pins. On the unit that showed this it
+> read 18 % high. A `PASS` line without voltages says the chip answered, and
+> nothing about its readings. GSR, strain and the expansion ADC channels all
+> come from this chip.
+
+> **The voltages are not labelled `VBatt`.** Host parsers name a line by the
+> first test name they find in it, and look for `VBatt =` (`S3R_TEST_0011`)
+> before `ADS7028`.
+
 ## 6. Host capture
 
 Over Bluetooth the report arrives as a stream of text chunks, not one message.
@@ -458,6 +549,7 @@ self-describing; this table is for reading the source or planning a change.
 | `VBATT` pin (SR48-6-0, 1.9 V regulator) | 1850 mV | 1950 mV | |
 | MCU die temperature | 10 °C | 40 °C | |
 | Battery voltage | 2980 mV | 4750 mV | |
+| ADS7028 battery reading against the MCU's | −5 % | +5 % | `TEST_TOLERANCE_ADS7028_VBATT_PERCENT`, of the MCU's reading (§5.8) |
 | IMU temperature | 10.0 °C | 40.0 °C | `−1.0` is the invalid marker |
 | LSE (32.768 kHz) error, HSE-cap-fixed boards | | 35.0 ppm | stored ×10 (`350`) |
 | LSE error, deployed-fleet boards | | 100.0 ppm | stored ×10 (`1000`); applies below the HSE-cap-fix revision |

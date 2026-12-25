@@ -39,6 +39,14 @@ COMP_D_ACCEL, COMP_GSR, COMP_TEST = 0x04, 0x05, 0x0B     # declared; only TEST i
 PROP_MAC, PROP_VER, PROP_RWC_CFG_TIME, PROP_CURR_TIME, PROP_INFOMEM = 0x02, 0x03, 0x04, 0x05, 0x06
 PROP_LED0_STATE = 0x07          # ShimmerGQ only
 PROP_ENTER_BOOTLOADER = 0x09    # Shimmer3R only
+PROP_GPIO_EXTERNAL = 0x0A       # GET only: the dock connector's pin 10, read with its pull-up
+GPIO_EXT_LOW, GPIO_EXT_HIGH, GPIO_EXT_NOT_READ = 0, 1, 2
+# GET: the calibration image in RAM, each reply led by a flags byte and a change
+# count; SET 0 clears CALIB_DUMP_FLAG_RAM_NEWER (DOCK_PROTOCOL §4.5, DEV-1826).
+PROP_CALIB_DUMP = 0x0D
+CALIB_DUMP_FLAG_RAM_NEWER = 0x01    # undocking writes the image over the card's file
+CALIB_RAM_SIZE = 1024               # SHIMMER_CALIB_RAM_MAX on both platforms
+CALIB_DUMP_CHUNK = 128
 PROP_BAT_VALUE = 0x02
 PROP_BT_VER = 0x03
 PROP_CARD_ID = 0x02             # COMP_DAUGHTER_CARD: the 16-byte expansion-board ID page
@@ -269,6 +277,47 @@ class DockLink:
             chunk, data = data[:INFOMEM_CHUNK], data[INFOMEM_CHUNK:]
             self.set(COMP_SHIMMER, PROP_INFOMEM, struct.pack("<BH", len(chunk), offset) + chunk)
             offset += len(chunk)
+
+    def gpio_external(self) -> int:
+        """The level of the dock connector's pin 10, the TTL input: GPIO_EXT_LOW
+        or GPIO_EXT_HIGH, read with the pin's pull-up on, so a line nothing
+        drives reads high. GPIO_EXT_NOT_READ while the TTL capture is armed, or
+        on a board without the input. Firmware without the request answers
+        BAD_CMD, which raises."""
+        b = self.get(COMP_SHIMMER, PROP_GPIO_EXTERNAL)
+        if len(b) != 1:
+            raise DockError(f"GPIO_EXTERNAL gave {len(b)} bytes, expected 1")
+        return b[0]
+
+    def calib_dump_page(self, offset: int = 0, length: int = 0) -> tuple[int, int, bytes]:
+        """GET CALIB_DUMP: the flags (CALIB_DUMP_FLAG_*), the change count, and
+        `length` bytes of the calibration image in RAM from `offset`. Length 0
+        reads the flags and the count alone. Firmware without the request
+        answers BAD_CMD, which raises."""
+        b = self.get(COMP_SHIMMER, PROP_CALIB_DUMP, struct.pack("<BH", length, offset))
+        if len(b) != 2 + length:
+            raise DockError(f"CALIB_DUMP gave {len(b)} bytes, expected {2 + length}")
+        return b[0], b[1], b[2:]
+
+    def read_calib_dump(self, attempts: int = 3) -> tuple[int, bytes]:
+        """The flags and the whole calibration image in RAM. Read again if the
+        change count moves part way: a Bluetooth write landed between pages."""
+        for _ in range(attempts):
+            flags, count, _ = self.calib_dump_page()
+            image = b""
+            for offset in range(0, CALIB_RAM_SIZE, CALIB_DUMP_CHUNK):
+                flags, now, page = self.calib_dump_page(offset, CALIB_DUMP_CHUNK)
+                if now != count:
+                    break
+                image += page
+            else:
+                return flags, image
+        raise DockError(f"the calibration image changed during each of {attempts} reads")
+
+    def clear_calib_ram_newer(self) -> None:
+        """SET CALIB_DUMP 0: the card's calibration file is current, so
+        undocking loads it rather than writing the image in RAM over it."""
+        self.set(COMP_SHIMMER, PROP_CALIB_DUMP, b"\x00")
 
     def enter_bootloader(self, seconds: int = 1) -> None:
         """Shimmer3R: reboot into ST's system bootloader (USB DFU) after this

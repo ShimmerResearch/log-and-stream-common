@@ -39,7 +39,8 @@ except ImportError:
     _serial.SerialException = type("SerialException", (OSError,), {})
     sys.modules.update({"serial": _serial, "serial.tools": _tools, "serial.tools.list_ports": _lp})
 
-from rig import base6, ble, bt, config, dock, flash, power, s3_config, s3_flash, s3r_usb, sdfile, throughput  # noqa: E402
+from rig import (base6, ble, bt, config, dock, flash, power, s3_config, s3_flash, s3r_usb, sd_transfer,  # noqa: E402
+                 sdfile, throughput)
 from rig import lock as bench_lock  # noqa: E402
 import run_rc  # noqa: E402
 
@@ -1131,6 +1132,66 @@ class WaitStatus(unittest.TestCase):
         with mock.patch.object(bt.time, "sleep", lambda s: None):
             with self.assertRaisesRegex(bt.BtError, "no status for"):
                 link.wait_status(bt.STATUS_LOGGING, True, 0.3)
+
+
+class SdTransferListing(unittest.TestCase):
+    """rig/sd_transfer.py's SD_LIST_DIR_COMMAND: the request as the firmware
+    stages it (ShimSdFileTransfer_stageListDir), and the reply as its builder
+    writes it (SHIMMER3R_SD_FILE_TRANSFER.md, Appendix A)."""
+
+    class Spp(FakeSpp):
+        def __init__(self, reply):
+            super().__init__(1)
+            self.reply, self.writes = reply, []
+
+        def write(self, data):
+            self.writes.append(bytes(data))
+            self.buf += bytes([bt.ACK, sd_transfer.SD_LIST_DIR_RSP]) + self.reply
+
+    @staticmethod
+    def entry(name, size, is_dir=False):
+        n = name.encode()
+        return bytes([sd_transfer.ATTR_DIR if is_dir else 0]) + size.to_bytes(4, "little") + bytes(4) + bytes([len(n)]) + n
+
+    @staticmethod
+    def reply(status, entries=b"", count=0, flags=0):
+        return bytes([status, 0, 0]) + len(entries).to_bytes(2, "little") + bytes([count, flags]) + entries
+
+    def link(self, reply):
+        link = bt_link(bt.HW_SHIMMER3R, (3, 1, 1, 0), sent=1)
+        link.ser = self.Spp(reply)
+        return link
+
+    def test_the_request_carries_start_count_and_path(self):
+        link = self.link(self.reply(0))
+        sd_transfer.list_dir(link, "data", start=3, max_entries=5)
+        self.assertEqual(link.ser.writes, [bytes([0xCC, 3, 0, 5, 4]) + b"data"])
+
+    def test_entries_are_read(self):
+        body = self.entry("DefaultTrial_1796688878", 0, is_dir=True) + self.entry("sdlog.cfg", 1234)
+        got = sd_transfer.list_dir(self.link(self.reply(0, body, 2, sd_transfer.FLAG_HAS_MORE)))
+        self.assertTrue(got.ok)
+        self.assertTrue(got.has_more)
+        self.assertEqual([(e.name, e.size, e.is_dir) for e in got.entries],
+                         [("DefaultTrial_1796688878", 0, True), ("sdlog.cfg", 1234, False)])
+
+    def test_a_refusal_is_a_status_not_an_error(self):
+        got = sd_transfer.list_dir(self.link(self.reply(0xF1)))
+        self.assertFalse(got.ok)
+        self.assertEqual(got.status_text(), "0xf1 (busy)")
+        self.assertEqual(got.entries, [])
+
+    def test_entries_that_disagree_with_the_declared_length_fail(self):
+        body = self.entry("000", 10)
+        with self.assertRaisesRegex(bt.BtError, "declared"):
+            sd_transfer.parse_entries(body + b"x", 1)
+        with self.assertRaisesRegex(bt.BtError, "runs past"):
+            sd_transfer.parse_entries(body[:-1], 1)
+
+    def test_the_link_timeout_is_put_back(self):
+        link = self.link(self.reply(0))
+        sd_transfer.list_dir(link, timeout_s=8.0)
+        self.assertEqual(link.ser.timeout, 1.0)
 
 
 class TagVersion(unittest.TestCase):
@@ -2647,13 +2708,16 @@ class DockArgLengths(unittest.TestCase):
     """dock_protocol.arg_lengths: which frames it sends, and how it judges the replies."""
 
     class Link:
-        """Answers as firmware with the DEV-1279 check does, or with data to everything."""
+        """Answers as firmware with the DEV-1279 check does, or with data to everything.
+        Without CALIB_DUMP (before DEV-1826), its requests are BAD_CMD."""
 
-        def __init__(self, checks):
-            self.checks, self.sent = checks, []
+        def __init__(self, checks, calib_dump=True):
+            self.checks, self.calib_dump, self.sent = checks, calib_dump, []
 
         def exchange(self, raw, timeout_s=None):
             self.sent.append(raw)
+            if (raw[3], raw[4]) == (dock.COMP_SHIMMER, dock.PROP_CALIB_DUMP) and not self.calib_dump:
+                return dock.Reply(dock.BAD_CMD)
             pyshimmer_card_id = (raw[3], raw[4], raw[2]) == (dock.COMP_DAUGHTER_CARD, dock.PROP_CARD_ID, 5)
             if self.checks and not pyshimmer_card_id:
                 return dock.Reply(dock.BAD_ARG)
@@ -2662,10 +2726,10 @@ class DockArgLengths(unittest.TestCase):
         def request(self, cmd, comp, prop, data=b""):
             return dock.Reply(dock.CMD_RSP, comp, prop, bytes(7))
 
-    def walk(self, checks):
+    def walk(self, checks, calib_dump=True):
         from rig import dock_protocol
-        w = dock_protocol.Walk(self.Link(checks), dock_protocol.S3)
-        dock_protocol.arg_lengths(w)
+        w = dock_protocol.Walk(self.Link(checks, calib_dump), dock_protocol.S3)
+        dock_protocol.arg_lengths(w, {"calib_dump": calib_dump})
         return w
 
     def test_each_variable_length_get_is_sent_short_and_long(self):
@@ -2679,6 +2743,9 @@ class DockArgLengths(unittest.TestCase):
                                 (2, dock.COMP_DAUGHTER_CARD, dock.PROP_CARD_MEM),
                                 (4, dock.COMP_DAUGHTER_CARD, dock.PROP_CARD_MEM),
                                 (6, dock.COMP_DAUGHTER_CARD, dock.PROP_CARD_MEM),
+                                (2, dock.COMP_SHIMMER, dock.PROP_CALIB_DUMP),
+                                (4, dock.COMP_SHIMMER, dock.PROP_CALIB_DUMP),
+                                (6, dock.COMP_SHIMMER, dock.PROP_CALIB_DUMP),
                                 (5, dock.COMP_DAUGHTER_CARD, dock.PROP_CARD_ID)])
         self.assertTrue(all(f[1] == dock.CMD_GET for f in w.link.sent), "only GETs: a short SET writes stale bytes")
         self.assertEqual(w.failures, [])
@@ -2689,8 +2756,16 @@ class DockArgLengths(unittest.TestCase):
 
     def test_an_answer_with_data_is_a_failure(self):
         w = self.walk(checks=False)
-        self.assertEqual(len(w.failures), 9)
+        self.assertEqual(len(w.failures), 12)
         self.assertIn("GET INFOMEM with no arguments (LEN 2): RSP, expected BAD_ARG", w.failures[0])
+
+    def test_firmware_without_calib_dump_is_held_to_bad_cmd(self):
+        self.assertEqual(self.walk(checks=True, calib_dump=False).failures, [])
+        # A firmware that has it but is taken for one without: its BAD_ARGs are caught.
+        from rig import dock_protocol
+        w = dock_protocol.Walk(self.Link(True, True), dock_protocol.S3)
+        dock_protocol.arg_lengths(w, {"calib_dump": False})
+        self.assertIn("GET CALIB_DUMP with no arguments (LEN 2): BAD_ARG, expected BAD_CMD", w.failures)
 
 
 def _fleet_module():

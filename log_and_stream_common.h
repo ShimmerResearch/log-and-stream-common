@@ -46,6 +46,7 @@ void LogAndStream_setupUndock(void);
 void LogAndStream_assignSdToDock(void);
 void LogAndStream_releaseSdToMcu(void);
 uint8_t LogAndStream_checkSdInSlot(void);
+void LogAndStream_sdPowerOffForMcu(void);
 battReadAction_t LogAndStream_getBattReadAction(void);
 void LogAndStream_processDaughterCardId(void);
 void LogAndStream_buildShimmerMacSuffix(char *outBuf, size_t outBufLen);

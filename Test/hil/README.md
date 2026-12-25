@@ -63,6 +63,13 @@ It follows the same rules. It keeps the original beside the report as
 when, under `run.waived_after_run`. A per-unit waiver needs the `units`
 statuses, so on a report written before they existed only `ITEM=ISSUE` applies.
 
+A failure the bench, the host or the harness caused, which a later run on the
+same bench passed, needs no waiver. Attach a `hil-disposition*.json` beside the
+reports instead, naming the failing report, the item, the cause class and a
+reason. The gate then lists the failure as failed, then passed, and doesn't
+block on it. The format and the rules are in `docs/SHIMMER3_TEST_PROCEDURE.md`
+§10.2. Leave the failing report attached: the disposition points at it.
+
 Output goes to `Test/hil/out/<tag>/<time>/`: the image, `build-info.json`, the
 pytest log and `hil-report-<bench>.json`.
 
@@ -247,12 +254,14 @@ supplies.
 | `rig/throughput.py` | Bluetooth throughput: the firmware's data-rate test, and a stream that outruns the link, against each unit's baseline |
 | `rig/s3r_usb.py` | Finds a Shimmer3R's CDC port and SD drive by USB serial. The drive comes from Get-Disk, or from Win32_DiskDrive when Get-Disk does not list the unit: on one bench Get-Disk has listed no disks at all for minutes, and listed a unit back from a long log minutes late. `wait_usb_settled` waits for both the port and the drive. A docked stream takes the unit's USB away until it stops, and the port can return before the rest of the device. So call `wait_usb_settled` before the first dock exchange after sensing or a re-dock (DEV-1368, TEST_PROCEDURE §10.4). Run those exchanges in `stall_named`: a failure within 35 s of the unit's USB arrival is checked against System event 7011 and, inside a host service stall, raised as `HostServiceStall` naming it. It is still a failure (bench-tools `hil/known_issues.md`) |
 | `rig/usb_throughput.py` | The SD card's write and read rates over USB mass storage, timed around the PC's file cache |
+| `rig/sd_transfer.py` | Shimmer3R SD file transfer over Bluetooth: the directory listing, which puts the card under the transfer's hold until the disconnect |
 | `rig/sdfile.py` | Reads a Shimmer3 or Shimmer3R SD data file and checks its records. A Shimmer3 file lists no channels, so its layout is rebuilt from the header's sensor bitmaps and `rig/s3_config.py`'s channel order |
 | `rig/shared_log.py` | Several undocked units logging at once (`soak.long_log`). Bluetooth starts and stops each log one unit at a time, and the run waits once. A unit's failure stays with that unit. Every unit taken off the dock is put back, and every unit's configuration restored, whatever fails |
 | `rig/s3_long_log.py` | The Shimmer3's steps for `shared_log`: an undock-start configuration over the dock, the operator taking the units out, Bluetooth confirming and stopping each log, each session found in the log's own trial folder and copied off the card. Units are found by MAC wherever they were put back. A unit asked to move between slots after the log may write a short session of its own on that undock; the log's session is then the lowest-numbered new one, and the rest are noted, not judged |
 | `rig/s3_card.py` | A docked Shimmer3's SD card through the Base6's USB card reader (`SDC`): finds the reader's drive, retries while the mount comes and goes after a re-dock, copies a session off |
 | `rig/events.py` | The event channel: byte 232 as the firmware keeps it (INFOMEM §8.3), an event file checked against its data file with Extras' `shimmer_event_file.py`, and the Bluetooth record frames and status (TEST_PROCEDURE §5.12) |
 | `rig/flash.py` | Flashes a Shimmer3R by USB DFU or SWD, then confirms the version. USB DFU flashes only a DFU device that appeared after this unit was sent to its bootloader, and only if it is the only one |
+| `rig/s3r_uart_bsl.py` | Flashes a Shimmer3R in a dock through ST's ROM UART bootloader (AN3155), as Consensys does. It needs no USB-C cable, no ST-Link and no working firmware, so it recovers a unit that no longer boots. The steps: erase every flash page below the settings area, write, read back, reset into the image, then confirm the version over the dock UART (BUILD_AND_PROGRAMMING §5.2). The configuration and calibration are in the last 32 KB of internal flash; it reads them before and after the erase and stops if they changed. `--mass-erase` wipes them as well. Checked on the bench in a single dock and in a Base6 slot (about 3 min at 115200 either way). From `Test/hil`: `python -m rig.s3r_uart_bsl --dock <FT2232 serial> image.hex --expect 1.01.030`, or `--base6 <FT4232 serial> --slot n` |
 | `rig/s3_slots.py` | Finds each Shimmer3 in the Base6 by the MAC it reports over the dock, at the start of a run and before flashing, and points the unit at the slot it answers in. Units put back by hand have gone into each other's slots, and would otherwise be configured, reset and tested as each other. A unit found nowhere whose slot holds another unit loses its slot for the run, so its dock tests are `not_covered` |
 | `rig/base6.py` | Base6 slot mux: which slots are occupied, select one (its SD card with the Shimmer, `SDP`) or give its card to the USB reader (`SDC`), mask its BSL lines |
 | `rig/msp430_bsl.py` | MSP430 ROM bootloader client (port of Consensys's): erase, write, CRC-verify |

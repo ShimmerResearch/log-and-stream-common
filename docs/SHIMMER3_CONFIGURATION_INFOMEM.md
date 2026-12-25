@@ -661,7 +661,7 @@ Three things matter when writing configuration bytes directly:
 |---:|---|---|
 | 7 | `singleTouchStart` | One button press starts a synchronised trial |
 | 4 | `tcxo` | Use the temperature-compensated oscillator |
-| 0 | `lowBatteryAutoStop` | Stop logging on low battery |
+| 0 | `lowBatteryAutoStop` | Stop logging and streaming on low battery, undocked and off USB-C only ([SHIMMER3_BATTERY_AND_CHARGING.md](SHIMMER3_BATTERY_AND_CHARGING.md) §4) |
 
 Bits 6, 5, 3, 2 and 1 are unused. Both `tcxo` and `singleTouchStart` are forced
 off at validation on hardware that does not support them (§10).
@@ -743,8 +743,8 @@ Each also stands with bit 5 set, `0x20` added, which turns the TTL input on.
   `START_LOGGING_COMMAND` is ACKed and does nothing, and `START_SDBT_COMMAND`
   is ACKed and streams only, as they are with no card in
   (BT_COMMUNICATION_PROTOCOL §6.1), so a host streams with
-  `START_STREAMING_COMMAND`. A build with `LOG_START_REFUSAL_NACK` set, which
-  no release has, NACKs both and starts nothing. Streaming is unaffected. The SD-card error flash is not shown, since an empty slot is
+  `START_STREAMING_COMMAND`. A host that opted in with `SET_FEATURE` /
+  `FEATURE_LOG_START_NACK` gets a NACK for both instead, and nothing starts. Streaming is unaffected. The SD-card error flash is not shown, since an empty slot is
   then expected (LED_FEEDBACK §4.3).
 - **`userButtonEnable` follows the mode.** While the button mode is not 0 the
   firmware ignores `userButtonEnable`, and the correction holds it at the

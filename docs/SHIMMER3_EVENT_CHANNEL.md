@@ -142,8 +142,15 @@ it:
   to the supply has not been checked, so neither has whether a press makes a
   TTL edge against the pull-down. Its documentation covers Shimmer3 only.
 - **Shimmer3R.** No board's documentation says it brings PE9 out.
-- **Docks.** What the docks connect to pin 10 has not been checked. A dock that
-  drives the pin would make edges whenever capture is armed while docked.
+- **Docks.** The Base6 and Base15 join every slot's pin 10 to one line their
+  own MCU drives (their `SDG` command), each slot through a Schottky diode that
+  conducts only towards the Base. So a Base can pull pin 10 low, in every slot
+  at once, and never drives it high: released, the pin is left to the Shimmer.
+  While capture is armed, the pull-down already holds the pin low, so a Base
+  makes no edge on it whatever `SDG` does. Disarmed, the pin has no pull and
+  floats once the Base lets go; the dock's GPIO test reads it with the pull-up
+  on for that reason ([dock protocol](SHIMMER3_DOCK_PROTOCOL.md) §4.4). What the
+  single-unit dock connects to pin 10 has not been checked.
 
 > **These are MCU pins, at the board's logic level.** A 5 V TTL output must be
 > level-shifted or divided down before it reaches pin 10.
@@ -181,7 +188,9 @@ edges:
 
 Otherwise there is no capture, and so no waking on a TTL edge. Disarmed, the
 input has no pull and floats, so its level is read only once arming has pulled
-it down.
+it down. The one other read is the dock's GPIO test, which is made only while
+disarmed and turns the pull-up on for it, then puts the pull back
+([dock protocol](SHIMMER3_DOCK_PROTOCOL.md) §4.4).
 
 - **Shimmer3.** Timer_A0 is shared with SD sync, which uses CCR1. The timer
   runs while either one uses it (`TA0_start()` / `TA0_stop()`); it used to be
@@ -511,8 +520,9 @@ test for the stream:
 ## 7. Not yet
 
 - **Getting a signal to the TTL input.** No board is documented as bringing
-  PE9 out on a Shimmer3R, and what the docks connect to pin 10 and how the
-  External Expansion Board's button drives it have not been checked (§3.1).
+  PE9 out on a Shimmer3R, and what the single-unit dock connects to pin 10 and
+  how the External Expansion Board's button drives it have not been checked
+  (§3.1).
 - **Hosts other than the web SDK.** The web SDK reads and writes byte 232 with
   the firmware's own checks, reads event files from either platform, and takes
   the Bluetooth stream from a Shimmer3R; the Shimmer Capture web app uses it.

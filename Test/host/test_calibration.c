@@ -251,8 +251,39 @@ static struct
   uint32_t pastRamEnd;
   /* Set when CARD_READ_BUDGET ran out: the read loop would not have ended. */
   uint8_t stuck;
+  /* The card's power (DEV-1746): Board_setSdPower(1) and Board_sd2Mcu() calls,
+   * the power-ons of Shimmer3 and Shimmer3R, LogAndStream_sdPowerOffForMcu()
+   * calls, and how often FatFs was asked to open something on a card that was
+   * off. */
+  uint32_t railOns;
+  uint32_t bringUps;
+  uint32_t powerOffs;
+  uint32_t opensWhileOff;
   char path[64];
 } card;
+
+void Board_setSdPower(uint8_t state)
+{
+  if (state)
+  {
+    card.railOns++;
+  }
+  shimmerStatus.sdPowerOn = state;
+}
+
+/* As the Shimmer3R's: it ends with the card powered */
+void Board_sd2Mcu(void)
+{
+  card.bringUps++;
+  shimmerStatus.sdPowerOn = 1;
+}
+
+/* log_and_stream_common.c's, which the suite does not link */
+void LogAndStream_sdPowerOffForMcu(void)
+{
+  card.powerOffs++;
+  shimmerStatus.sdPowerOn = 0;
+}
 
 static void cardReset(void)
 {
@@ -282,6 +313,7 @@ FRESULT f_opendir(DIR *dp, const TCHAR *path)
 #endif
 {
   (void) dp;
+  card.opensWhileOff += !shimmerStatus.sdPowerOn;
   return (strcmp(path, "/Calibration") == 0) ? FR_OK : FR_NO_PATH;
 }
 
@@ -293,6 +325,7 @@ FRESULT f_mkdir(const TCHAR *path)
 
 FRESULT f_open(FIL *fp, const TCHAR *path, BYTE mode)
 {
+  card.opensWhileOff += !shimmerStatus.sdPowerOn;
   snprintf(card.path, sizeof(card.path), "%s", path);
   memset(fp, 0, sizeof(*fp));
   if (mode & FA_WRITE)
@@ -402,6 +435,7 @@ static void reset(void)
 {
   hostStub_reset();
   cardReset();
+  ShimSdPower_init();
   ShimCalib_init();
   ShimCalib_ramTempInit();
 }
@@ -680,6 +714,83 @@ static void test_ram_write_multi_chunk(void)
   expectU("the eighth chunk completes a 1024-byte dump",
       ShimCalib_ramWrite(image + RAM_MAX - CHUNK, CHUNK, RAM_MAX - CHUNK), 1);
   expectU("whose length field is 1022", ramLenField(), RAM_MAX - 2);
+}
+
+/*
+ * The change count the dock's CALIB_DUMP reply carries (DEV-1826). A host pages
+ * the image 128 bytes at a time and compares the count on every page, so the
+ * count has to move on every change to the image: a record rewritten or
+ * appended (the per-sensor Bluetooth writes), a dump committed (Bluetooth's
+ * SET_CALIB_DUMP), the card's file loaded. Reads, a refused write and a dump
+ * still arriving must leave it, or a host would read the image again for
+ * nothing.
+ */
+static void test_ram_change_count(void)
+{
+  static uint8_t image[RAM_MAX];
+  guarded_sc_t g;
+  uint8_t buf[CHUNK];
+  uint8_t c;
+  unsigned i;
+
+  testCase("test_ram_change_count");
+  reset();
+  ramEmpty();
+  putRecord(ram(), SC_OFFSET_FIRST_SENSOR, TEST_SENSOR, 0, IMU_LEN, 0x10);
+  setLenField(ram(), SC_OFFSET_FIRST_SENSOR + HDR + IMU_LEN - 2);
+
+  c = ShimCalib_getRamChangeCount();
+  ShimCalib_ramRead(buf, CHUNK, 0);
+  ShimCalib_ramRead(buf, CHUNK, RAM_MAX);
+  expectU("reads, in range or not, leave it", ShimCalib_getRamChangeCount(), c);
+
+  guardInit(&g, IMU_LEN);
+  memset(g.sc.ts, 0, sizeof(g.sc.ts));
+  memset(g.sc.data.raw, 0x22, sizeof(g.sc.data.raw));
+  expectU("a record is rewritten", ShimCalib_singleSensorWrite(&g.sc), 0);
+  expectU("which moves it by one", ShimCalib_getRamChangeCount(), (uint8_t) (c + 1));
+
+  g.sc.range = 1;
+  expectU("a record is appended", ShimCalib_singleSensorWrite(&g.sc), 0);
+  expectU("which moves it again", ShimCalib_getRamChangeCount(), (uint8_t) (c + 2));
+
+  c = ShimCalib_getRamChangeCount();
+  fillTo(ram(), RAM_MAX);
+  setLenField(ram(), RAM_MAX - 2);
+  g.sc.range = 2;
+  expectU("a record that does not fit is refused", ShimCalib_singleSensorWrite(&g.sc), 1);
+  expectU("and leaves it", ShimCalib_getRamChangeCount(), c);
+
+  memset(image, 0, sizeof(image));
+  setLenField(image, 300 - 2);
+  fillTo(image, 300);
+  expectU("chunk 1 of 3 is taken", ShimCalib_ramWrite(image, CHUNK, 0), 0);
+  expectU("chunk 2 of 3 is taken", ShimCalib_ramWrite(image + CHUNK, CHUNK, CHUNK), 0);
+  expectU("a dump still arriving leaves it", ShimCalib_getRamChangeCount(), c);
+  expectU("chunk 3 completes the dump",
+      ShimCalib_ramWrite(image + 2 * CHUNK, 300 - 2 * CHUNK, 2 * CHUNK), 1);
+  expectU("which moves it by one", ShimCalib_getRamChangeCount(), (uint8_t) (c + 1));
+
+  c = ShimCalib_getRamChangeCount();
+  expectU("a chunk with no transfer under way is refused",
+      ShimCalib_ramWrite(image + CHUNK, CHUNK, CHUNK), 0xFF);
+  expectU("and leaves it", ShimCalib_getRamChangeCount(), c);
+
+  cardInsert(300);
+  setLenField(card.file, 300 - 2);
+  expectU("the card's file is loaded", ShimCalib_file2Ram(), 0);
+  expectU("which moves it by one", ShimCalib_getRamChangeCount(), (uint8_t) (c + 1));
+
+  /* Eight bits: it wraps, and only whether it moved means anything. */
+  c = ShimCalib_getRamChangeCount();
+  ramEmpty();
+  g.sc.range = 0;
+  for (i = 0; i < 256; i++)
+  {
+    ShimCalib_singleSensorWrite(&g.sc);
+  }
+  expectU("256 writes later it has wrapped to where it was",
+      ShimCalib_getRamChangeCount(), c);
 }
 
 /*
@@ -2072,6 +2183,64 @@ static void test_ram2file_rewrites_in_place(void)
   expectU("and the file is closed", card.closes, 1);
 }
 
+/*
+ * The calibration file's read and write power a card that is off before they
+ * open anything on it (DEV-1746). The card is always on at these calls today -
+ * the undock leaves it powered and mounted - but a card that is off sends an
+ * open into the card driver's timeout, and on a Shimmer3R the Bluetooth SD
+ * file transfer can leave one off (DEV-1742). The power-on is the full
+ * bring-up on a Shimmer3R, the rail on a Shimmer3; on a docked Shimmer3R the
+ * card is not the MCU's to power.
+ */
+static void test_file_access_powers_the_card(void)
+{
+  testCase("test_file_access_powers_the_card");
+
+  reset();
+  cardInsert(300);
+  expectU("the read finds the file", ShimCalib_file2Ram(), 0);
+  expectU("the read opened nothing on a card that was off", card.opensWhileOff, 0);
+#if defined(SHIMMER3R)
+  expectU("after the full bring-up", card.bringUps, 1);
+  expectU("not the rail alone", card.railOns, 0);
+#else
+  expectU("after switching the rail on", card.railOns, 1);
+#endif
+  /* Nothing else held it, so it goes back off (SDCard/shimmer_sd_power.h) */
+  expectU("the read switched it back off", card.powerOffs, 1);
+  expectU("and gave its hold back", ShimSdPower_holds(), 0);
+
+  reset();
+  setLenField(ram(), 300);
+  ShimCalib_ram2File();
+  expectU("the write opened the file", card.writeOpens, 1);
+  expectU("the write opened nothing on a card that was off", card.opensWhileOff, 0);
+  expectU("one power-on", card.bringUps + card.railOns, 1);
+  expectU("the write switched it back off", card.powerOffs, 1);
+
+  /* A card the undock left on, under its hold, is left as it is */
+  reset();
+  shimmerStatus.sdPowerOn = 1;
+  ShimSdPower_acquire(SD_HOLD_UNDOCKED);
+  cardInsert(300);
+  ShimCalib_file2Ram();
+  setLenField(ram(), 300);
+  ShimCalib_ram2File();
+  expectU("a card that is on: no power-on", card.bringUps + card.railOns, 0);
+  expectU("a card the undock holds: not switched off", card.powerOffs, 0);
+  expectU("the undock's hold is kept", ShimSdPower_holds(), SD_HOLD_UNDOCKED);
+
+#if defined(SHIMMER3R)
+  /* Docked, the card is the dock's: no bring-up behind its back */
+  reset();
+  shimmerStatus.docked = 1;
+  cardInsert(300);
+  ShimCalib_file2Ram();
+  expectU("docked: no bring-up", card.bringUps + card.railOns, 0);
+  expectU("docked: nothing switched off", card.powerOffs, 0);
+#endif
+}
+
 #if defined(SHIMMER3R)
 /*
  * dump to config bytes and SD header, a sensor with no slot. On Shimmer3R the
@@ -2157,6 +2326,7 @@ int main(void)
   test_ram_write_no_transfer();
   test_ram_write_start_header();
   test_ram_write_multi_chunk();
+  test_ram_change_count();
   test_single_sensor_read_slot();
   test_single_sensor_read_ram_end();
   test_single_sensor_declared_end();
@@ -2177,6 +2347,7 @@ int main(void)
   test_infomem_any_chunk_size();
   test_infomem_chunk_touches_only_its_blocks();
   test_ram2file_rewrites_in_place();
+  test_file_access_powers_the_card();
 #if defined(SHIMMER3R)
   test_dump_to_config_unknown_sensor();
   test_lsm6dsv_gyro_seed_every_range();

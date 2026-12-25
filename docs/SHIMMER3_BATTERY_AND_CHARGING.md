@@ -258,10 +258,12 @@ reflects that judgement rather than only the pins.
 ## 4. Low-battery protection
 
 Independent of the band display, and gated on the `lowBatteryAutoStop`
-configuration bit (byte 218, bit 0).
+configuration bit (byte 218, bit 0). It acts only while the device is
+undocked and, on Shimmer3R, off USB-C.
 
 ```c
-if (lowBatteryAutoStop && adcBattVal < BATT_CUTOFF_3_65VOLTS)   // 2500 counts
+if (lowBatteryAutoStop && !LogAndStream_isDockedOrUsbIn()
+    && adcBattVal < BATT_CUTOFF_3_65VOLTS)                       // 2500 counts
 {
     ShimBatt_incrementBatteryCriticalCount();
     if (ShimBatt_checkIfBatteryCritical() && sensing)
@@ -292,6 +294,16 @@ the note below.
 > auto-stop on low-power is enabled"), and `battCritical` itself is cleared on a
 > new undock event. A dock cycle therefore resets the protection; nothing else
 > does.
+
+> **Docked, or on USB-C, nothing is counted and nothing is stopped.** The
+> battery cannot run out there, and it is read every 2 s (§4.1). Without the
+> docked check, a cell still under 2500 counts as it charges, or a Shimmer3R
+> board with no battery, would latch within three readings of the dock. Every
+> later start would then stop at the next reading, 0-2 s in. So the count reset
+> at the dock holds until the device is undocked, and a latch left from before
+> the dock does not stop a recording made on it. `LogAndStream_isDockedOrUsbIn()`
+> follows the dock-detect pin and, on Shimmer3R, the USB VBUS pin, not the USB
+> stack. A docked stream, which tears the USB device down, still counts as on USB.
 
 > **The count is never decremented on a good reading.** It only increments,
 > inside the `< 2500` branch. Three low readings spread across an entire trial
@@ -365,7 +377,7 @@ In the order to check:
    `mV = raw × 3000 / 4095 × 2` on Shimmer3R (§1). Do not divide by four.
 3. **Logging stops on a battery that reads fine** — the auto-stop latch (§4). It
    trips on any three low readings across a trial, not three consecutive, and
-   only a dock cycle clears it.
+   only a dock cycle clears it. It never acts while docked or on USB-C.
 4. **Steady red on the dock** — charging, not a fault. *Flashing* red is the fault.
 5. **Nothing lit on the dock** — charger status unknown, deliberately shown as
    nothing rather than guessed.
