@@ -155,6 +155,12 @@ There are 35, and 34 apply to each option: `wrong_slot` is option 1 only, `busy`
 - `cut_settings` writes what the settings already hold, compares them afterwards, and puts them back if they changed.
 - After a failure the unit is reset through the ST-Link before anything else is sent to it.
 
+**The first run on a new build**
+
+- Set `bt_reply` to 10 under `timeouts` in the bench file. A reply slower than `bt_reply` (3 s by default) counts as lost, so the longest reply time cannot be measured past it.
+- Run `test_bt_cmds.py` on the build without the Bluetooth update too, so that a failure already there is not blamed on it.
+- Reset the unit before repeating `cut_command`: it uses about 28 update records, and only about 48 are certain to be free after a restart.
+
 **Reading the results**
 
 - `reply_times_classic.json` in the run's folder has the typical and longest reply time per command. A host's timeout must be longer than the longest.

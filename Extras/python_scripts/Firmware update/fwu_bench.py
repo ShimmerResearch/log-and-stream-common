@@ -1256,7 +1256,8 @@ class Bench:
     def _open_bt_port(self, link: str):
         if link == "classic":
             import serial
-            return serial.Serial(self.cfg.bt_classic_port, 1000000, timeout=self.timeouts["bt_reply"])
+            # write_timeout: a write to a link the unit has just dropped must fail, not block for ever
+            return serial.Serial(self.cfg.bt_classic_port, 1000000, timeout=self.timeouts["bt_reply"], write_timeout=5.0)
         if link == "ble":
             rig = Path(__file__).resolve().parents[3] / "Test" / "hil"
             if str(rig) not in sys.path:
