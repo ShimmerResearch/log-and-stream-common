@@ -1032,6 +1032,10 @@ class LoggedPort:
         self._rx += b
         return b
 
+    @property
+    def in_waiting(self) -> int:
+        return self.p.in_waiting
+
     def reset_input_buffer(self):
         self.p.reset_input_buffer()
 
@@ -1052,6 +1056,9 @@ class Bench:
         "dfu": 30.0,                # ST's DFU to appear
         "session_idle": 60.0,       # a session with no command ends
         "bt_reply": 3.0,            # Bluetooth: no reply in this long counts as none
+        "bt_open": 20.0,            # to go on trying a Bluetooth port that will not open
+        "bt_up": 120.0,             # a reset to the Bluetooth module answering (up to about 90 s)
+        "bt_repeats": 10,           # fwu.g4.repeat_updates: updates in a row (a count)
         "boot_loop": 900.0,         # 10 crash-looping starts to ST's bootloader
     }
 
@@ -1063,6 +1070,8 @@ class Bench:
         self.quiet = quiet
         self.timings: list[dict] = []          # every whole update, for the timing cases
         self.bt_no_reply: dict[str, int] = {}  # Bluetooth commands that got no reply, per link
+        self.bt_reopens: dict[str, int] = {}   # times a Bluetooth port had to be opened again, per link
+        self.bt_reply_times: dict[str, dict[int, list[float]]] = {}    # per link and opcode, seconds
         self.dev1316: list[dict] = []          # ST's bootloader missed the jump after DFU
         self.erases: dict[str, int] = {}       # pages erased, per region (flash wear, section 10)
         self.out_of_service = ""
@@ -1075,6 +1084,7 @@ class Bench:
             "baseline": bool(c.baseline_hex), "debug_build": bool(c.debug_hex),
             "classic": bool(c.bt_classic_port), "ble": bool(c.ble_mac), "dock": bool(c.dock_port),
             "infomem_master": bool(c.infomem_master), "attended": c.attended,
+            "elf": self._elf().suffix == ".elf" and self._elf().is_file(),   # to read the firmware's variables
             "battery": c.battery != "none",                      # the unit runs with USB-C out
             "power_cut": c.battery in ("none", "removable"),     # the operator can cut all power
         }.get(need, need.startswith("test_build:") and bool(c.test_builds.get(need.split(":", 1)[1])))
@@ -1255,6 +1265,21 @@ class Bench:
             return ble.BleSerial(self.cfg.ble_mac, timeout=self.timeouts["bt_reply"])
         raise ValueError(link)
 
+    def _open_bt_retry(self, link: str):
+        """Open the port, again while it will not open: a Classic port reopened about 3 s after
+        its close failed every second time (unit E, Dec 2026), and opened at the next try."""
+        end = time.monotonic() + self.timeouts["bt_open"]
+        while True:
+            try:
+                return self._open_bt_port(link)
+            except fwu.link_errors() as e:
+                self.bt_reopens[link] = self.bt_reopens.get(link, 0) + 1
+                if self.ev:
+                    self.ev.log("bt_open_failed", link=link, error=str(e))
+                if time.monotonic() > end:
+                    raise
+                time.sleep(2.0)
+
     def bt(self, link: str, **kw) -> fwu.FwuBtLink:
         """A connected FwuBtLink that reconnects by closing and reopening the link."""
         holder = {}
@@ -1266,7 +1291,7 @@ class Bench:
                 except Exception:   # noqa: BLE001 - the link may be gone already
                     pass
                 time.sleep(1.0)
-            p = self._open_bt_port(link)
+            p = self._open_bt_retry(link)
             if self.ev:
                 p = LoggedPort(p, self.ev, link)
                 self.ev.log("bt_connect", link=link)
@@ -1275,6 +1300,7 @@ class Bench:
 
         fl = fwu.FwuBtLink(open_port(), reconnect=open_port, **kw)
         fl.link_name = link
+        fl.reply_times = self.bt_reply_times.setdefault(link, {})
         return fl
 
     def bt_close(self, fl: fwu.FwuBtLink) -> None:
@@ -1337,9 +1363,32 @@ class Bench:
             raise fwu.FwuError(f"read {len(data)} of {length} bytes at {addr:#010x}")
         return data
 
+    def _elf(self) -> Path:
+        return Path(str(self.cfg.release_hex).replace("_combined.hex", ".elf"))
+
+    def bt_connected(self) -> bool:
+        """Whether the firmware itself sees a Bluetooth connection (shimmerStatus.btConnected),
+        read through the ST-Link. Only for the build under test: the address is from its ELF."""
+        at = self.symbol("shimmerStatus") + 1                # STATTypeDef: byte 1, bit 0
+        for left in (2, 1, 0):
+            try:
+                return bool(self.read(at & ~3, 4)[at & 3] & 1)
+            except fwu.FwuError:                             # one failed read must not cost a case
+                if not left:
+                    raise
+                time.sleep(0.5)
+
+    def wait_bt_connected(self, want: bool, timeout_s: float) -> bool:
+        end = time.monotonic() + timeout_s
+        while self.bt_connected() != want:
+            if time.monotonic() > end:
+                return False
+            time.sleep(0.5)
+        return True
+
     def symbol(self, name: str) -> int:
         """The address of a byte variable of the build under test, from the ELF beside its hex."""
-        elf = Path(str(self.cfg.release_hex).replace("_combined.hex", ".elf"))
+        elf = self._elf()
         if elf.suffix != ".elf" or not elf.exists():
             raise fwu.FwuError(f"no ELF beside {self.cfg.release_hex}: {name} cannot be found")
         return elf_symbol(elf.read_bytes(), name)

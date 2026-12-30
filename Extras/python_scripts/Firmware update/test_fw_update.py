@@ -17,7 +17,10 @@ suites; it overrides the bench file's usb_port. Runs (test architecture 8):
   attended     every item that prompts the operator (USB, battery, SD, button)
   verdicts     fwu.g1.vos and fwu.g1.torn_record
   bluetooth    the G4 items, then the G3 first-pass items again (the USB
-               regression on an option N + Bluetooth build)
+               regression on an option N + Bluetooth build). -unattended and
+               -attended split it
+  bluetooth-full  the G4 items and the whole option1/option2 list: once per
+               option N + Bluetooth build. Also with -unattended, -attended
   all          everything the bench can run
 
 -k PATTERN keeps the items whose name contains it (repeatable).
@@ -25,7 +28,7 @@ suites; it overrides the bench file's usb_port. Runs (test architecture 8):
 How each case judges the unit (test architecture 3): by what the firmware
 reports, and by the flash read through the ST-Link, decoded on the PC. Both
 must agree. fwu_bench.check_invariants() checks I1-I12 on the flash before and
-after; the Bluetooth items add I13-I16 in their own asserts. Evidence for
+after; the Bluetooth items add I13-I15 in their own asserts. Evidence for
 every case goes to a folder per run under the bench file's evidence_root.
 
 A case skips, and says why, when the bench lacks what it needs: the other
@@ -46,9 +49,11 @@ import argparse
 import csv
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -99,6 +104,7 @@ OPTION2 = OPTION1 | {"fwu.g3.busy_backup", "fwu.g1.reset_mid_copy", "fwu.g3.bt_r
 
 # Bluetooth commands outside the update (BT_COMMUNICATION_PROTOCOL)
 GET_FW_VERSION, FW_VERSION_RESPONSE = 0x2E, 0x2F
+SET_INFOMEM = 0x8C                          # [length][offset, 2 bytes][length bytes]
 START_LOGGING, STOP_LOGGING = 0x92, 0x93
 START_STREAMING, STOP_STREAMING = 0x07, 0x20
 GET_STATUS, INSTREAM_RESPONSE, STATUS_RESPONSE = 0x72, 0x8A, 0x71
@@ -106,6 +112,9 @@ STATUS_SENSING, STATUS_SD_LOGGING, STATUS_BT_STREAMING = 0x02, 0x08, 0x10   # st
 BSL_DELAY_S = 30    # 0x09's delay in battery_no_dfu: time for an operator relayed through a chat
 SET_FEATURE, FEATURE_REBOOT_ON_DISCONNECT = 0xB7, 2
 SET_FACTORY_TEST = 0xA8
+BATTERY_SETTLE_S = 60.0                     # copy-install: FWU_BATTERY_SETTLE_S after external power went
+BT_NAMES = {fwu.BT_CAPABILITY: "capability", fwu.BT_START: "start", fwu.BT_DATA: "data", fwu.BT_END: "end",
+            fwu.BT_ABORT: "abort", fwu.BT_STATUS: "status"}
 FACTORY_LIMIT_S = 300                       # the watchdog is fed for at most this long in a factory test
 BT_REBOOT_LIMIT = 2                         # restarts in a row for a Bluetooth module that keeps restarting
 NAME_BYTE = 187                             # infomem: the first character of the unit's name
@@ -2008,7 +2017,9 @@ class G4Bluetooth(BenchCase):
     """G4 Bluetooth update (DEV-1178), over Classic. G4BluetoothBle runs the same over BLE.
 
     Run on an option N + Bluetooth build. USB-C stays plugged in so the bench
-    can check and recover the unit; fwu.g4.battery unplugs it."""
+    can check and recover the unit; the battery and power_cut cases unplug it.
+    In the order to run them: the commands and cut-off commands first, because
+    every later case that drops the link depends on them."""
     LINK = "classic"
 
     @classmethod
@@ -2046,7 +2057,7 @@ class G4Bluetooth(BenchCase):
 
     def start_state(self):
         super().start_state()
-        probe = self.bt().probe()
+        probe = self.bt_up().probe()
         self.close_links()
         self.assertIsInstance(probe, fwu.Capability, f"no Bluetooth update on this build (probe: {probe})")
 
@@ -2075,6 +2086,117 @@ class G4Bluetooth(BenchCase):
         self.assertEqual(r.kind, "ack", f"data command answered {r.kind}")
         return fwu.Status.parse(r.payload)
 
+    # --- helpers for the cases below ----------------------------------------------------
+    def bt_up(self, timeout_s: float | None = None) -> fwu.FwuBtLink:
+        """A link the firmware answers on. After a reset the module can take up to about 90 s,
+        so this opens it again until GET_FW_VERSION is answered. Works on any firmware."""
+        b = self.bench
+        end = time.monotonic() + (timeout_s or b.timeouts["bt_up"])
+        while True:
+            self.close_links()
+            try:
+                fl = self.bt()
+                if len(b.bt_simple(fl, GET_FW_VERSION, answer_len=7)) == 7:
+                    return fl
+                why = "GET_FW_VERSION: the answer was cut short"
+            except (fwu.FwuError, *fwu.link_errors()) as e:
+                why = str(e)
+            if time.monotonic() > end:
+                self.fail(f"no Bluetooth connection: {why}")
+            time.sleep(3.0)
+
+    def assert_route(self, st: fwu.Status, route: int) -> None:
+        """Status byte 12: option 1 names how the last successful update came, option 2 sends 0."""
+        want = route if self.bench.cfg.layout == fwu.LAYOUT_AB else fwu.ROUTE_NONE
+        self.assertEqual(st.route, want, f"status byte 12: {st.text()}")
+
+    def wait_new_version(self, img, t_end) -> fwu.Outcome:
+        """The links closed, then the unit back over Bluetooth and settled on `img`."""
+        self.close_links()
+        out = fwu.wait_outcome_bt(self.reopen, t_end, img.version, self.bench.timeouts["settle"])
+        self.close_links()
+        self.assert_settled(out, img.version, fwu.LAST_OK)
+        return out
+
+    def cut(self, fl, cmd: bytes, n: int) -> str | None:
+        """Send the first `n` bytes of `cmd`, drop the link and connect again (DEV-1645).
+
+        Returns None when the ST-Link shows that the unit itself saw the disconnect and the new
+        connect: only those make the firmware give the cut command up. Otherwise what was not
+        seen, and the caller must not call the round good or bad. The next command is the
+        caller's, and must be sent once, with exchange() or bt_simple(): a retry would hide a
+        command the unit swallowed."""
+        b = self.bench
+        b.ev.log("cut_command", command=cmd[:1].hex(), sent=n, of=len(cmd))
+        fl.port.reset_input_buffer()
+        fl.port.write(cmd[:n])
+        got = fl.port.read(1)
+        self.assertEqual(got, b"", f"{n} of {len(cmd)} bytes of {cmd[0]:#04x} got a reply")
+        b.bt_close(fl)
+        dropped = b.wait_bt_connected(False, 15.0)
+        time.sleep(1.0)
+        fl.reconnect()
+        if not dropped:
+            return "the unit was not seen to notice the disconnect"
+        if not b.wait_bt_connected(True, 10.0):
+            return "the unit was not seen to notice the new connection"
+        return None
+
+    def after_failed_cut(self) -> fwu.FwuBtLink:
+        """A cut command may still be pending in the unit: reset it before anything else is sent."""
+        b = self.bench
+        self.close_links()
+        b.hard_reset()
+        b.wait_usb(True)
+        b.wait_healthy()
+        return self.bt_up()
+
+    def stream_cmd(self, fl, cmd: bytes) -> fwu.Status:
+        """One update command while the unit streams: its status reply, found inside the stream
+        data. The reply CRC (2 bytes) must be on."""
+        fl.port.reset_input_buffer()
+        fl.port.write(cmd)
+        buf, end = bytearray(), time.monotonic() + self.bench.timeouts["bt_reply"]
+        while time.monotonic() < end:
+            buf += fl.port.read(max(1, fl.port.in_waiting))
+            r = fwu.find_bt_status(buf, fl.crc_mode)
+            if r is not None:
+                self.assertEqual(r.kind, "ack", f"{cmd[0]:#04x} while streaming")
+                return fwu.Status.parse(r.payload)
+        self.fail(f"no reply to {cmd[0]:#04x} while streaming ({len(buf)} bytes came)")
+
+    def drop_reply(self, fl, opcode: int, sent: list) -> None:
+        """Lose the unit's next reply to `opcode`, once: the unit answers, the client sees nothing.
+        `sent` collects the opcode of every command written."""
+        real, left = fl.exchange, [1]
+
+        def exchange(cmd):
+            sent.append(cmd[0])
+            r = real(cmd)
+            if cmd[0] == opcode and left[0]:
+                left[0] = 0
+                raise fwu.BtNoReply("the test dropped this reply")
+            return r
+        fl.exchange = exchange
+        self.addCleanup(setattr, fl, "exchange", real)
+
+    def unplug_usb(self, why: str) -> float:
+        """The operator pulls USB-C at NOW; returns when it went."""
+        b = self.bench
+        b.prompt(f"{why} Hold the USB-C cable. Press Enter, then unplug it at NOW and leave it out.")
+        print("\n>>> NOW: unplug USB-C <<<\n", flush=True)
+        self.assertTrue(b.wait_usb(False, 60.0), "USB-C was not unplugged")
+        return time.monotonic()
+
+    def plug_usb(self) -> None:
+        self.bench.prompt("Plug the USB-C cable back in.")
+        self.assertTrue(self.bench.wait_usb(True), "no USB after plugging USB-C back in")
+
+    def wait_battery_reading(self, t_unplugged: float) -> None:
+        """Copy-install answers 6 for the first 60 s off external power, at any charge."""
+        if self.bench.cfg.layout == fwu.LAYOUT_COPY_INSTALL:
+            time.sleep(max(0.0, t_unplugged + BATTERY_SETTLE_S + 5.0 - time.monotonic()))
+
     # --- the cases ----------------------------------------------------------------------
     @case("fwu.g4.capability")
     def test_capability(self):
@@ -2086,29 +2208,168 @@ class G4Bluetooth(BenchCase):
         self.assertEqual(cap.boot_version, self.bench.boot_version)
         self.assertEqual(cap.max_block, fb.BLOCK_BT)
 
+    @case("fwu.g4.bt_regression", start_state=False)
+    def test_bt_regression(self):
+        """Bluetooth commands/test_bt_cmds.py on this build: passes as on main (the parser changed)."""
+        if self.LINK != "classic":
+            self.skipTest("test_bt_cmds.py runs over the Classic COM port")
+        b = self.bench
+        saved = b.read(fwu.INFOMEM_ADDR, fb.INFOMEM_SIZE)        # it resets the configuration and calibration
+        script = HERE.parent / "Bluetooth commands" / "test_bt_cmds.py"
+        env = {**os.environ, "PYTHONPATH": str(HERE.parent)}
+        try:
+            r = subprocess.run([sys.executable, str(script), b.cfg.bt_classic_port], cwd=str(HERE.parent), env=env,
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600)
+        finally:
+            if b.read(fwu.INFOMEM_ADDR, len(saved)) != saved:
+                b.say("test_bt_cmds.py changed the settings: putting them back")
+                b.write_infomem(saved)
+                b.wait_usb(True)
+                b.wait_healthy()
+        text = r.stdout + r.stderr
+        b.ev.save("test_bt_cmds.txt", text)
+        ran, skipped, ok = unittest_outcome(text)
+        b.say(f"test_bt_cmds.py: {ran} tests, {skipped} skipped, exit code {r.returncode}")
+        self.assertGreater(ran - skipped, 0, "test_bt_cmds.py ran no test (its port did not open?): see test_bt_cmds.txt")
+        self.assertTrue(ok and r.returncode == 0, "test_bt_cmds.py failed: see test_bt_cmds.txt in the evidence")
+
+    @case("fwu.g4.cut_command", needs=("elf",))
+    def test_cut_command(self):
+        """An update command cut off at each point that matters, the link dropped, connected again: the
+        next command, sent once, is answered; the session and its offset are kept (DEV-1645)."""
+        img = self.newer()
+        fl = self.bt()
+        self.assert_result(fwu.start_session(fl, img), fwu.OK, "start")     # copy-install: the backup is made here
+        fl.abort()
+        data, start, abort = fwu.bt_data(96, img.data[96:144]), fwu.bt_start(img), fwu.bt_command(fwu.BT_ABORT)
+        bad = []
+        for name, cmd, n, in_session in (("data", data, 1, True), ("data", data, 28, True), ("data", data, 55, True),
+                                         ("abort", abort, 1, True), ("abort", abort, 2, True),
+                                         ("start", start, 8, False)):
+            what = f"{name} cut after {n} of {len(cmd)} bytes"
+            want = (fwu.SESSION_IDLE, None)
+            if in_session:
+                self.assert_result(fwu.start_session(fl, img), fwu.OK, "start")
+                for off in (0, 48):
+                    fl.data(off, img.data[off:off + 48])
+                want = (fwu.SESSION_RECEIVING, 96)
+            verdict = self.cut(fl, cmd, n)
+            if verdict:
+                verdict = f"inconclusive: {verdict}"
+            else:
+                try:
+                    st = self.data_reply(fl, fwu.bt_command(fwu.BT_STATUS))
+                    got = (st.session, st.next_offset if in_session else None)
+                    if got != want:
+                        verdict = f"the session changed: {st.text()}"
+                    elif in_session:
+                        st = self.data_reply(fl, data)
+                        if (st.result, st.next_offset) != (fwu.OK, 144):
+                            verdict = f"the whole command sent again was refused: {st.text()}"
+                except (AssertionError, fwu.FwuError, *fwu.link_errors()) as e:
+                    verdict = f"the command after the reconnect: {e}"
+            self.bench.say(f"{what}: {verdict or 'answered at once, nothing lost'}")
+            if verdict:
+                bad.append(f"{what}: {verdict}")
+                fl = self.after_failed_cut()
+            elif in_session:
+                fl.abort()
+        self.assertEqual(bad, [], "a cut-off command (DEV-1645):\n  " + "\n  ".join(bad))
+
+    @case("fwu.g4.cut_settings", needs=("elf",))
+    def test_cut_settings(self):
+        """A settings write (SET_INFOMEM, 132 bytes) cut off with no update open, three times: two normal
+        commands, each sent once, are answered after the reconnect, and no setting changes (DEV-1645)."""
+        b = self.bench
+        saved = b.read(fwu.INFOMEM_ADDR, fb.INFOMEM_SIZE)
+        cmd = bytes([SET_INFOMEM, 128, 0, 0]) + saved[:128]      # what is there already
+        bad = []
+        for n in (2, 12, 131):
+            what = f"cut after {n} of {len(cmd)} bytes"
+            # the control: a plain disconnect and reconnect is answered at once
+            fl = self.bt_up()
+            b.bt_close(fl)
+            self.assertTrue(b.wait_bt_connected(False, 15.0), "control: the unit did not notice the disconnect")
+            time.sleep(1.0)
+            fl.reconnect()
+            self.assertTrue(b.wait_bt_connected(True, 10.0), "control: the unit did not notice the connection")
+            self.assertEqual(len(b.bt_simple(fl, GET_FW_VERSION, answer_len=7)), 7, "control: no whole answer")
+            verdict = self.cut(fl, cmd, n)
+            if verdict:
+                verdict = f"inconclusive: {verdict}"
+            else:
+                try:
+                    if len(b.bt_simple(fl, GET_FW_VERSION, answer_len=7)) != 7:
+                        verdict = "GET_FW_VERSION after the reconnect: the answer was cut short"
+                    self.bt_status0(fl.port)
+                except (AssertionError, fwu.FwuError, *fwu.link_errors()) as e:
+                    verdict = f"the commands after the reconnect: {e}"
+            self.close_links()
+            if verdict:
+                self.after_failed_cut()
+                self.close_links()
+            now = b.read(fwu.INFOMEM_ADDR, len(saved))
+            if now != saved:
+                diff = [i for i, (x, y) in enumerate(zip(now, saved)) if x != y]
+                b.ev.save(f"infomem_after_cut_{n}.bin", now)
+                verdict = f"{verdict + '; ' if verdict else ''}{len(diff)} setting byte(s) changed, first at {diff[0]:#06x}"
+                b.write_infomem(saved)
+                b.wait_usb(True)
+                b.wait_healthy()
+            b.say(f"{what}: {verdict or 'answered at once, settings unchanged'}")
+            if verdict:
+                bad.append(f"{what}: {verdict}")
+        self.assertEqual(bad, [], "a cut-off settings write (DEV-1645):\n  " + "\n  ".join(bad))
+
+    @case("fwu.g4.parser_stall", needs=("elf",))
+    def test_parser_stall(self):
+        """Half a data command, then silence: no reply; after a reconnect, one status, sent once, is
+        answered (I15) and the update carries on."""
+        img = self.newer()
+        fl = self.bt()
+        self.assert_result(fwu.start_session(fl, img), fwu.OK, "start")
+        for off in (0, 48):
+            fl.data(off, img.data[off:off + 48])
+        unseen = self.cut(fl, fwu.bt_data(96, img.data[96:144]), 28)
+        self.assertIsNone(unseen, f"inconclusive: {unseen}")
+        try:
+            st = self.data_reply(fl, fwu.bt_command(fwu.BT_STATUS))     # once: a retry would hide a lost command
+            self.assertEqual((st.session, st.next_offset), (fwu.SESSION_RECEIVING, 96), f"I15: {st.text()}")
+            for off in (96, 144, 192):
+                st = self.data_reply(fl, fwu.bt_data(off, img.data[off:off + 48]))
+                self.assert_result(st, fwu.OK, f"block at {off} after the reconnect")
+        except (AssertionError, fwu.FwuError):
+            self.after_failed_cut()
+            raise
+        fl.abort()
+
     @case("fwu.g4.sd_sync")
     def test_sd_sync(self):
         """SD sync mode set in the config: capability gets a bare FE, never FE ED. Config restored."""
         if self.LINK != "classic":
             self.skipTest("SD sync mode is Classic only (BLE is off in it)")
         b = self.bench
+        at = bytes([1, SD_SYNC_BYTE & 0xFF, SD_SYNC_BYTE >> 8])
         with b.usb() as d:
-            r = d.request(fwu.CMD_GET, 0x01, DOCK_INFOMEM, bytes([1, SD_SYNC_BYTE & 0xFF, SD_SYNC_BYTE >> 8]))
+            r = d.request(fwu.CMD_GET, 0x01, DOCK_INFOMEM, at)
             self.assertEqual(r.code, fwu.CMD_RSP, "could not read the config byte")
             orig = r.data[-1]
-            d.request(fwu.CMD_SET, 0x01, DOCK_INFOMEM, bytes([1, SD_SYNC_BYTE & 0xFF, SD_SYNC_BYTE >> 8, orig | SD_SYNC_BIT]))
+        # Set and put back with the link open: a disconnect while the setting is on makes the
+        # firmware switch Bluetooth off, and a settings write over USB does not switch it on again.
+        fl = self.bt_up()
         try:
+            with b.usb() as d:
+                d.request(fwu.CMD_SET, 0x01, DOCK_INFOMEM, at + bytes([orig | SD_SYNC_BIT]))
             time.sleep(2.0)
-            fl = self.bt()
             self.assertEqual(fl.probe(), "sd_sync", "capability in SD sync mode did not get a bare NACK")
             r = fl.exchange(fwu.bt_command(fwu.BT_STATUS))
             self.assertEqual(r.kind, "bare_nack", "status in SD sync mode did not get a bare NACK")
         finally:
-            self.close_links()
             with b.usb() as d:
-                d.request(fwu.CMD_SET, 0x01, DOCK_INFOMEM, bytes([1, SD_SYNC_BYTE & 0xFF, SD_SYNC_BYTE >> 8, orig]))
-        time.sleep(2.0)
-        self.assertIsInstance(self.bt().probe(), fwu.Capability, "not back to normal after restoring the config")
+                d.request(fwu.CMD_SET, 0x01, DOCK_INFOMEM, at + bytes([orig]))
+            time.sleep(2.0)
+            self.close_links()
+        self.assertIsInstance(self.bt_up().probe(), fwu.Capability, "not back to normal after restoring the config")
 
     @case("fwu.g4.no_ota_firmware", needs=("baseline",), start_state=False)
     def test_no_ota_firmware(self):
@@ -2116,17 +2377,17 @@ class G4Bluetooth(BenchCase):
         b = self.bench
         b.flash_clean(b.cfg.baseline_hex)
         self.assertTrue(b.wait_usb(True), "the baseline release did not come up")
-        time.sleep(5.0)
-        fl = self.bt()
+        fl = self.bt_up()
         self.assertIsNone(fl.probe(), "firmware without the Bluetooth update answered capability")
         b.bt_simple(fl, GET_FW_VERSION, answer_len=7)
 
     @case("fwu.g4.update")
     def test_update(self):
-        """A whole update over Bluetooth: End OK; after reconnecting, the new version confirmed. I1-I16."""
+        """A whole update over Bluetooth: End OK; after reconnecting, the new version confirmed. I1-I15."""
         img = self.newer()
         rep, out = self.update_bt(img)
         self.assert_settled(out, img.version, fwu.LAST_OK)
+        self.assert_route(out.status, fwu.ROUTE_BT)
         self.assert_invariants(self.bench.status(), changed=self.target_locs())
 
     @case("fwu.g4.update_back")
@@ -2141,10 +2402,20 @@ class G4Bluetooth(BenchCase):
         self.assert_settled(out, b.release_version, fwu.LAST_OK)
         self.assert_invariants(b.status(), changed=self.target_locs(cap))
 
-    @case("fwu.g4.timing", start_state=False)
-    def test_timing(self):
-        """Every whole Bluetooth update: transfer time, blocks per second, offline, confirm (sets DEV-1178's target)."""
-        G3UsbUpdate._write_timings(self, self.LINK)
+    @case("fwu.g4.status_route")
+    def test_status_route(self):
+        """The status over Bluetooth is 13 bytes on both options. Byte 12: option 1 says USB after an update
+        over USB (fwu.g4.update checks Bluetooth); option 2 always 0."""
+        img = self.newer()
+        _, out = self.update_usb(img)
+        self.assert_settled(out, img.version, fwu.LAST_OK)
+        fl = self.bt_up()
+        r = fl.exchange(fwu.bt_command(fwu.BT_STATUS))
+        self.assertEqual(len(r.payload), fwu.BT_STATUS_LEN)
+        self.assertEqual(fl.port.read(1), b"", "bytes after the 13 of the status")
+        st = fwu.Status.parse(r.payload)
+        self.assertEqual((st.version, st.last_update), (img.version, fwu.LAST_OK), st.text())
+        self.assert_route(st, fwu.ROUTE_USB)
 
     @case("fwu.g4.bad_crc")
     def test_bad_crc(self):
@@ -2274,42 +2545,129 @@ class G4Bluetooth(BenchCase):
         self.assertEqual((st.session, st.next_offset), (fwu.SESSION_RECEIVING, 48), "a changed repeat moved the session")
         fl.abort()
 
-    @case("fwu.g4.parser_stall")
-    def test_parser_stall(self):
-        """Half a data command, then silence: no reply; after a reconnect, status answers (I15) and the update carries on."""
+    @case("fwu.g4.refusals")
+    def test_refusals(self):
+        """The refusals over Bluetooth: data, End and Abort with no session 12, older 5, below the floor 15,
+        End too early 9, wrong product and a bad image CRC 13; after End, start and Abort 1."""
+        b = self.bench
+        img = b.release_for(self.cap)
+        newer = self.newer()
+        fl = self.bt()
+
+        def refused(name, cmd, result):
+            with self.subTest(name):
+                self.assert_result(self.data_reply(fl, cmd), result, name)
+        for name, cmd in (("data with no session", fwu.bt_data(0, img.data[:48])),
+                          ("End with no session", fwu.bt_command(fwu.BT_END)),
+                          ("Abort with no session", fwu.bt_command(fwu.BT_ABORT))):
+            # with no session the length field is checked against the last start's image: 48 fits
+            refused(name, cmd, fwu.NO_SESSION)
+        floor, v = fwu.FLOORS[self.cap.layout], img.version
+        older = (v[0], v[1], v[2] - 1) if v[2] else (v[0], v[1] - 1, 255)
+        if older >= floor:
+            refused("older", fwu.bt_start(fwu.with_version(img, older)), fwu.OLDER)
+        below = (floor[0], floor[1], floor[2] - 1) if floor[2] else (floor[0], floor[1] - 1, 255)
+        refused("below the floor", fwu.bt_start(fwu.with_version(img, below), allow_older=True), fwu.BELOW_FLOOR)
+        # short images, so that End comes within seconds: whole and sane apart from the fault named
+        short = fwu.hangs_at_start(_shorten(newer, 0x1000))
+        for name, bad in (("wrong product", fwu.with_product(short, 0x7777)), ("bad image CRC", fwu.with_bad_crc(short))):
+            with self.subTest(name):
+                self.assert_refused(lambda: fwu.send_image(fl, bad, fb.BLOCK_BT), fwu.BAD_IMAGE, name)
+                st = fl.status()
+                self.assertEqual((st.session, st.version), (fwu.SESSION_IDLE, self.st0.version), f"{name}: {st.text()}")
+        self.assert_result(fwu.start_session(fl, newer), fwu.OK, "start")
+        fl.data(0, newer.data[:48])
+        refused("End before the whole image", fwu.bt_command(fwu.BT_END), fwu.BAD_LENGTH)
+        st = fl.status()
+        self.assertEqual((st.session, st.next_offset), (fwu.SESSION_RECEIVING, 48), "an early End changed the session")
+        fwu.send_image(fl, newer, fb.BLOCK_BT, resume=True)
+        t_end = time.monotonic()
+        refused("start after End", fwu.bt_start(newer), fwu.BUSY)
+        refused("Abort after End", fwu.bt_command(fwu.BT_ABORT), fwu.BUSY)
+        self.wait_new_version(newer, t_end)
+
+    @case("fwu.g4.lost_replies")
+    def test_lost_replies(self):
+        """The replies to start, a data block and End lost on the way: after the reconnect the client reads
+        the status and sends none of them twice; the new version comes up."""
+        b = self.bench
+        path = G3UsbUpdate._drive_or_skip(self) / "FWUTEST.BIN"
         img = self.newer()
         fl = self.bt()
-        fwu.start_session(fl, img)
-        for off in (0, 48):
-            fl.data(off, img.data[off:off + 48])
-        cmd = fwu.bt_data(96, img.data[96:144])
-        fl.port.reset_input_buffer()
-        fl.port.write(cmd[:28])
-        self.assertEqual(fl.port.read(1), b"", "half a command got a reply")
-        fl.reconnect()
-        st = fl.status()
-        self.assertEqual((st.session, st.next_offset), (fwu.SESSION_RECEIVING, 96), f"I15: {st.text()}")
-        for off in (96, 144, 192):
-            self.assert_result(fl.data(off, img.data[off:off + 48]), fwu.OK, f"block at {off} after the reconnect")
+        self.assert_result(fwu.start_session(fl, img), fwu.OK, "start")     # copy-install: the backup is made here
         fl.abort()
+        path.unlink(missing_ok=True)
+        G3UsbUpdate._write_through(path, bytes(4096))
+        for name, op, send, want in (
+                ("start", fwu.BT_START, lambda: fl.start(img), (fwu.SESSION_RECEIVING, 0)),
+                ("data", fwu.BT_DATA, lambda: fl.data(0, img.data[:48]), (fwu.SESSION_RECEIVING, 48))):
+            sent = []
+            self.drop_reply(fl, op, sent)
+            st = send()
+            self.assertEqual((st.session, st.next_offset), want, f"lost reply to {name}: {st.text()}")
+            self.assertEqual(sent.count(op), 1, f"{name} was sent again, though the unit had it")
+            self.doCleanups()
+        fwu.send_image(fl, img, fb.BLOCK_BT, resume=True, end=False)
+        # The unit resets about 2 s after End, sooner than a reconnect. A PC reading the unit's
+        # drive holds the reset, so the status can be read first.
+        stop = threading.Event()
+
+        def keep_reading():
+            while not stop.wait(0.5):
+                b.raw_read(path)
+        reader = threading.Thread(target=keep_reading, daemon=True)
+        b.raw_read(path)
+        reader.start()
+        try:
+            sent = []
+            self.drop_reply(fl, fwu.BT_END, sent)
+            st = fl.end()
+            t_end = time.monotonic()
+            self.assertEqual(st.session, fwu.SESSION_VERIFIED, f"after the lost reply to End: {st.text()}")
+            self.assertEqual(sent.count(fwu.BT_END), 1, "End was sent again, though the unit had it")
+        finally:
+            stop.set()
+            reader.join(10.0)
+        self.wait_new_version(img, t_end)
+        end = time.monotonic() + 60.0
+        while time.monotonic() < end:
+            try:
+                path.unlink()
+                break
+            except OSError:              # the drive is not back yet
+                time.sleep(2.0)
+
+    @case("fwu.g4.link_kept_open")
+    def test_link_kept_open(self):
+        """The host leaves the link open after End: the unit resets by itself all the same, the old link is
+        dead, and a new one finds the new version confirmed."""
+        b = self.bench
+        img = self.newer()
+        fl = self.bt()
+        fwu.send_image(fl, img, fb.BLOCK_BT)
+        t_end = time.monotonic()
+        self.assertTrue(b.wait_usb(False, b.timeouts["port_gone"]), "no reset after End while the link stayed open")
+        gone = time.monotonic() - t_end
+        try:
+            fl.exchange(fwu.bt_command(fwu.BT_STATUS))
+            self.fail("the old link still answers after the unit reset")
+        except (fwu.FwuError, *fwu.link_errors()) as e:
+            b.say(f"reset {gone:.0f} s after End with the link open; the host then sees: {type(e).__name__}: {e}")
+        self.wait_new_version(img, t_end)
 
     @case("fwu.g4.drop_resume")
     def test_drop_resume(self):
         """Link dropped mid-download, back within 60 s: same session and offset; the update completes."""
-        b = self.bench
         img = self.newer()
         fl = self.bt()
         rep = fwu.send_image(fl, img, fb.BLOCK_BT, stop_after=len(img.data) // 3)
         self.close_links()
         time.sleep(5.0)
         fl = self.bt()
-        st = fl.status()
+        st = self.data_reply(fl, fwu.bt_command(fwu.BT_STATUS))     # once: a retry would hide a lost command
         self.assertEqual((st.session, st.next_offset), (fwu.SESSION_RECEIVING, rep.stopped_at), st.text())
         fwu.send_image(fl, img, fb.BLOCK_BT, resume=True)
-        t_end = time.monotonic()
-        self.close_links()
-        out = fwu.wait_outcome_bt(self.reopen, t_end, img.version, b.timeouts["settle"])
-        self.assert_settled(out, img.version, fwu.LAST_OK)
+        self.wait_new_version(img, time.monotonic())
 
     @case("fwu.g4.drop_expired")
     def test_drop_expired(self):
@@ -2349,50 +2707,138 @@ class G4Bluetooth(BenchCase):
 
     @case("fwu.g4.sensing")
     def test_sensing(self):
-        """A log started mid-download: start, data, end give 2 and the session stays. A log after End delays the reset."""
-        b = self.bench
+        """A Bluetooth stream mid-download: start, data and End get 2 and the session stays. A stream
+        started after End holds the reset until it stops. (Logging: fwu.g4.logging_battery.)"""
+        # An SD log cannot be used here: with USB in, START_LOGGING is ACKed and starts nothing.
         img = self.newer()
         fl = self.bt()
+        fl.set_crc_mode(fwu.CRC_2BYTES)          # to tell a reply from the stream data around it
         rep = fwu.send_image(fl, img, fb.BLOCK_BT, stop_after=480)
-        b.bt_simple(fl, START_LOGGING)
         off = rep.stopped_at
-        self.assert_result(fl.data(off, img.data[off:off + 48]), fwu.REFUSED_SENSING, "data while logging")
-        self.assert_result(fl.end(), fwu.REFUSED_SENSING, "end while logging")
-        st = fl.status()
-        self.assertEqual((st.session, st.next_offset), (fwu.SESSION_RECEIVING, off), "the session must stay")
-        b.bt_simple(fl, STOP_LOGGING)
+        kept = (fwu.SESSION_RECEIVING, off)
+        self._stream(fl, True)
+        self.assert_result(self.stream_cmd(fl, fwu.bt_start(img)), fwu.REFUSED_SENSING, "start while streaming")
+        st = self.stream_cmd(fl, fwu.bt_data(off, img.data[off:off + 48]))
+        self.assert_result(st, fwu.REFUSED_SENSING, "data while streaming")
+        self.assertEqual((st.session, st.next_offset), kept, "the session must stay")
+        self._stream(fl, False)
         fwu.send_image(fl, img, fb.BLOCK_BT, resume=True, end=False)
-        self.assert_result(fl.end(), fwu.OK, "end")
+        # End is tried only now: option 1 checks that the image is whole before it looks at sensing
+        self._stream(fl, True)
+        st = self.stream_cmd(fl, fwu.bt_command(fwu.BT_END))
+        self.assert_result(st, fwu.REFUSED_SENSING, "End while streaming")
+        self.assertEqual((st.session, st.next_offset), (fwu.SESSION_RECEIVING, len(img.data)), "the session must stay")
+        self._stream(fl, False)
+        self.assert_result(fl.end(), fwu.OK, "End")
         t_end = time.monotonic()
-        b.bt_simple(fl, START_LOGGING)
-        time.sleep(10.0)
-        st = fl.status()
-        self.assertEqual(st.version, self.st0.version, "the unit reset while logging")
-        b.bt_simple(fl, STOP_LOGGING)
-        self.close_links()
-        out = fwu.wait_outcome_bt(self.reopen, t_end, img.version, b.timeouts["settle"])
-        self.assert_settled(out, img.version, fwu.LAST_OK)
+        self._stream(fl, True)
+        self.assertGreater(G3UsbUpdate.bt_stream_for(fl.port, 20.0, gapless=True), 0,
+                           "the stream after End stopped: the unit reset while streaming")
+        st = self.stream_cmd(fl, fwu.bt_command(fwu.BT_STATUS))
+        self.assertEqual((st.session, st.version), (fwu.SESSION_VERIFIED, self.st0.version), st.text())
+        fl.port.write(bytes([STOP_STREAMING]))       # no check after it: the unit resets at once now
+        self.wait_new_version(img, t_end)
+
+    def _stream(self, fl, on: bool) -> None:
+        if on:
+            self.bench.bt_simple(fl, START_STREAMING)
+        else:
+            self.assertTrue(G3UsbUpdate.bt_stop_stream(fl.port), "the stream did not stop")
 
     @case("fwu.g4.battery", how="P", needs=("battery",))
     def test_battery(self):
         """Below 40 % on battery: result 6; the same with USB plugged in: accepted."""
-        b = self.bench
         img = self.newer()
-        b.prompt("Unplug the USB-C cable (the unit runs on its battery).")
+        t0 = self.unplug_usb("The battery must be BELOW 40 %.")
         try:
-            fl = self.bt()
+            self.wait_battery_reading(t0)        # copy-install: a 6 before this says nothing about the charge
+            fl = self.bt_up()
             st = fwu.start_session(fl, img)
             if st.result == fwu.OK:
                 fl.abort()
                 self.skipTest("battery above 40 %: run this when the battery is low")
             self.assert_result(st, fwu.BATTERY, "start on a low battery")
         finally:
-            b.prompt("Plug the USB-C cable back in.")
-        self.assertTrue(b.wait_usb(True))
+            self.close_links()
+            self.plug_usb()
         time.sleep(3.0)
-        fl = self.bt()
+        fl = self.bt_up()
         self.assert_result(fwu.start_session(fl, img), fwu.OK, "start on USB power")
         fl.abort()
+
+    @case("fwu.g4.update_battery", how="P", needs=("battery",))
+    def test_update_battery(self):
+        """A whole update with USB-C out, on a battery well above 40 %, as a customer does it. Copy-install
+        refuses it (6) in the first minute after unplugging and accepts it after that."""
+        b = self.bench
+        img = self.newer()
+        fl = self.bt_up()
+        t0 = self.unplug_usb("The battery must be WELL ABOVE 40 %.")
+        try:
+            if b.cfg.layout == fwu.LAYOUT_COPY_INSTALL:
+                st = fl.start(img)
+                self.assertLess(time.monotonic() - t0, BATTERY_SETTLE_S - 5.0, "too late to check the first minute")
+                self.assert_result(st, fwu.BATTERY, "start in the first minute off USB power")
+                self.wait_battery_reading(t0)
+            st = fwu.start_session(fl, img)
+            if st.result == fwu.BATTERY:
+                self.skipTest("battery below 40 %: charge it first")
+            self.assert_result(st, fwu.OK, "start on battery")
+            rep, out = self.update_bt(img, fl=fl)
+            self.assertFalse(b.usb_present(), "USB-C came back during the update: it was not on battery")
+            self.assert_settled(out, img.version, fwu.LAST_OK)
+            self.assert_route(out.status, fwu.ROUTE_BT)
+        finally:
+            self.close_links()
+            self.plug_usb()
+        b.wait_settled()
+        self.assert_invariants(b.status(), changed=self.target_locs())
+
+    @case("fwu.g4.logging_battery", how="P", needs=("battery",))
+    def test_logging_battery(self):
+        """An SD log on battery, mid-download: data gets 2 and the session stays; the download carries on
+        once the log stops. Needs an SD card and a battery above 40 %."""
+        b = self.bench
+        img = self.newer()
+        fl = self.bt_up()
+        t0 = self.unplug_usb("The SD card must be in, and the battery WELL ABOVE 40 %.")
+        try:
+            self.wait_battery_reading(t0)
+            st = fwu.start_session(fl, img)
+            if st.result == fwu.BATTERY:
+                self.skipTest("battery below 40 %: charge it first")
+            self.assert_result(st, fwu.OK, "start on battery")
+            off = fl.data(0, img.data[:48]).next_offset
+            b.bt_simple(fl, START_LOGGING)
+            time.sleep(3.0)
+            self.assertTrue(self.bt_status0(fl.port) & STATUS_SD_LOGGING, "no SD log started: is the card in?")
+            st = self.data_reply(fl, fwu.bt_data(off, img.data[off:off + 48]))
+            self.assert_result(st, fwu.REFUSED_SENSING, "data while logging")
+            self.assertEqual((st.session, st.next_offset), (fwu.SESSION_RECEIVING, off), "the session must stay")
+            b.bt_simple(fl, STOP_LOGGING)
+            time.sleep(3.0)
+            self.assert_result(fl.data(off, img.data[off:off + 48]), fwu.OK, "data after the log")
+            fl.abort()
+        finally:
+            self.close_links()
+            self.plug_usb()
+
+    @case("fwu.g4.power_cut", how="P", needs=("power_cut",))
+    def test_power_cut(self):
+        """All power cut during a Bluetooth download: the old firmware runs; the next update over Bluetooth
+        starts at offset 0 and completes."""
+        b = self.bench
+        img = self.newer()
+        fl = self.bt()
+        fwu.send_image(fl, img, fb.BLOCK_BT, stop_after=len(img.data) // 4)
+        b.prompt(f"Now {b.cut_words}; wait 5 s. {b.restore_words}")
+        self.close_links()
+        self.assertTrue(b.wait_usb(True), "the unit did not come back")
+        self.assert_settled(b.wait_settled(), self.st0.version)
+        rep, out = self.update_bt(img, fl=self.bt_up())
+        self.assertEqual(rep.start_status.next_offset, 0, "the new update did not start at offset 0")
+        self.assert_settled(out, img.version, fwu.LAST_OK)
+        self.assert_invariants(b.status(), changed=self.target_locs())
 
     @case("fwu.g4.reset_mid_download")
     def test_reset_mid_download(self):
@@ -2402,12 +2848,11 @@ class G4Bluetooth(BenchCase):
         fl = self.bt()
         fwu.send_image(fl, img, fb.BLOCK_BT, stop_after=len(img.data) // 4)
         b.hard_reset()
-        self.close_links()
-        fl = b.bt_open_until_up(self.LINK)
-        self.links.append(fl)
+        fl = self.bt_up()
         st = fl.status()
         self.assertEqual((st.session, st.version), (fwu.SESSION_IDLE, self.st0.version), st.text())
         st = fwu.start_session(fl, img)
+        self.assert_result(st, fwu.OK, "start after the reset")
         self.assertEqual(st.next_offset, 0, "after a reset the update must start again at 0")
         fl.abort()
 
@@ -2433,21 +2878,15 @@ class G4Bluetooth(BenchCase):
         b = self.bench
         b.restore_release(clear_records=True)
         img = self.newer(b.capability())
-        fl = self.bt()
+        fl = self.bt_up()
         first = fl.start(img)
         b.ev.log("busy", first=first.result)
-        self.assertIn(first.result, (fwu.BUSY, fwu.OK))
-        st = first if first.result == fwu.OK else fwu.start_session(fl, img)
-        self.assert_result(st, fwu.OK, "start after the backup")
+        # cleared records and a flash from outside: no copy exists, so the first start must make one
+        self.assert_result(first, fwu.BUSY, "the first start")
+        rep = fwu.SendReport(img)
+        self.assert_result(fwu.start_session(fl, img, report=rep), fwu.OK, "start after the backup")
+        b.say(f"start accepted {rep.busy_s:.1f} s after the first one")
         fl.abort()
-
-    @case("fwu.g4.no_lost_commands", start_state=False)
-    def test_no_lost_commands(self):
-        """Over every whole update of this run: commands that got no reply: 0."""
-        b = self.bench
-        if not any(r["link"] == self.LINK for r in b.timings):
-            self.skipTest(f"no whole update over {self.LINK} in this run")
-        self.assertEqual(b.bt_no_reply.get(self.LINK, 0), 0, "commands got no reply (DEV-1645)")
 
     @case("fwu.g4.reply_crc")
     def test_reply_crc(self):
@@ -2463,23 +2902,84 @@ class G4Bluetooth(BenchCase):
                 self.nack(fl, fwu.bt_data(48, img.data[48:96]), "bad CRC")
                 fl.abort()
 
-    @case("fwu.g4.bt_regression", start_state=False)
-    def test_bt_regression(self):
-        """Bluetooth commands/test_bt_cmds.py on this build: passes as on main (the parser changed)."""
-        if self.LINK != "classic":
-            self.skipTest("test_bt_cmds.py runs over the Classic COM port")
+    @case("fwu.g4.update_debug", needs=("debug_build",), start_state=False)
+    def test_update_debug(self):
+        """One whole update over Bluetooth into the Debug build: no command lost."""
         b = self.bench
-        script = HERE.parent / "Bluetooth commands" / "test_bt_cmds.py"
-        env = {**os.environ, "PYTHONPATH": str(HERE.parent)}
-        r = subprocess.run([sys.executable, str(script), b.cfg.bt_classic_port], cwd=str(HERE.parent), env=env,
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600)
-        b.ev.save("test_bt_cmds.txt", r.stdout + r.stderr)
-        self.assertEqual(r.returncode, 0, "test_bt_cmds.py failed: see test_bt_cmds.txt in the evidence")
+        b.flash_clean(b.cfg.debug_hex)
+        self.assertTrue(b.wait_usb(True), "the Debug build did not come up")
+        b.wait_settled()
+        self.cap, self.st0 = b.capability(), b.status()
+        img = self.newer()
+        fl = self.bt_up()
+        rep, out = self.update_bt(img, fl=fl)
+        self.assert_settled(out, img.version, fwu.LAST_OK)
+        self.assertEqual(fl.reconnects, 0, "commands got no reply")
+
+    @case("fwu.g4.repeat_updates")
+    def test_repeat_updates(self):
+        """Ten whole updates in a row (bench timeouts: bt_repeats), up and back: each confirmed, no command
+        lost in any of them."""
+        b = self.bench
+        lost = []
+        for n in range(int(b.timeouts["bt_repeats"])):
+            cap = b.capability()
+            img = self.newer(cap) if n % 2 == 0 else b.release_for(cap)
+            fl = self.bt_up()
+            rep, out = self.update_bt(img, allow_older=n % 2 == 1, fl=fl)
+            lost.append(fl.reconnects)
+            b.say(f"update {n + 1}: {rep.transfer_s:.0f} s, {fl.reconnects} command(s) with no reply, "
+                  f"{fl.retries} retries")
+            self.assert_settled(out, img.version, fwu.LAST_OK)
+        self.assertEqual(sum(lost), 0, f"commands got no reply, per update: {lost}")
+
+    @case("fwu.g4.timing", start_state=False)
+    def test_timing(self):
+        """Every whole Bluetooth update: transfer time, blocks per second, offline, confirm; and how
+        long the replies to each command took (a host's timeout must be longer)."""
+        b = self.bench
+        times = b.bt_reply_times.get(self.LINK, {})
+        rows = {}
+        for op, name in BT_NAMES.items():
+            t = sorted(times.get(op, ()))
+            if t:
+                rows[name] = {"replies": len(t), "typical_ms": round(t[len(t) // 2] * 1000),
+                              "longest_ms": round(t[-1] * 1000)}
+                b.say(f"{self.LINK}: {name}: {len(t)} replies, typical {rows[name]['typical_ms']} ms, "
+                      f"longest {rows[name]['longest_ms']} ms")
+        b.ev.run_dir.joinpath(f"reply_times_{self.LINK}.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
+        G3UsbUpdate._write_timings(self, self.LINK)
+
+    @case("fwu.g4.no_lost_commands", start_state=False)
+    def test_no_lost_commands(self):
+        """Over every whole update of this run: commands that got no reply: 0."""
+        b = self.bench
+        if not any(r["link"] == self.LINK for r in b.timings):
+            self.skipTest(f"no whole update over {self.LINK} in this run")
+        self.assertEqual(b.bt_no_reply.get(self.LINK, 0), 0, "commands got no reply")
 
 
 class G4BluetoothBle(G4Bluetooth):
     """G4 Bluetooth update (DEV-1178), over BLE."""
     LINK = "ble"
+
+
+def unittest_outcome(text: str) -> tuple[int, int, bool]:
+    """What a unittest run printed: tests run, skipped, and whether it ended in OK. An exit code
+    of 0 alone does not say that anything ran."""
+    ran = re.findall(r"^Ran (\d+) tests? in ", text, re.M)
+    end = re.findall(r"^(OK|FAILED)\b(.*)$", text, re.M)
+    skipped = re.search(r"skipped=(\d+)", end[-1][1]) if end else None
+    return int(ran[-1]) if ran else 0, int(skipped.group(1)) if skipped else 0, bool(end) and end[-1][0] == "OK"
+
+
+def _shorten(img: fwu.Image, length: int) -> fwu.Image:
+    """The image's first `length` bytes, length and CRC restamped. Only for images that must be
+    refused; give it a start of its own (hangs_at_start) so that its reset vector is inside it."""
+    buf = bytearray(img.data[:length])
+    struct.pack_into("<I", buf, fwu.HEADER_OFFSET + 12, len(buf))
+    struct.pack_into("<I", buf, fwu.HEADER_OFFSET + 16, fwu.image_crc(bytes(buf)))
+    return fwu.Image(bytes(buf), f"cut to {length} bytes")
 
 
 def _grow(img: fwu.Image, extra: int) -> fwu.Image:
@@ -2706,8 +3206,10 @@ def selected(run: str, cls, fn) -> bool:
         return "P" in how and not item.startswith("fwu.g4.")
     if run == "verdicts":
         return "V" in how
-    if run == "bluetooth":
-        return item.startswith("fwu.g4.") or (cls is G3UsbUpdate and item in USB_REGRESSION)
+    if run.startswith("bluetooth"):
+        base, _, part = run.rpartition("-") if run.endswith("attended") else (run, "", "")
+        usb = OPTION2 if base == "bluetooth-full" else USB_REGRESSION     # layout 1 skips option 2's own four
+        return (item.startswith("fwu.g4.") or item in usb) and (not part or ("P" in how) == (part == "attended"))
     raise ValueError(run)
 
 
@@ -2783,7 +3285,8 @@ def write_summary(bench: fb.Bench, run: str, rows: list[dict]) -> str:
     (bench.ev.run_dir / "summary.txt").write_text(text + "\n", encoding="utf-8")
     (bench.ev.run_dir / "summary.json").write_text(json.dumps(
         {"run": run, "release_hex": bench.cfg.release_hex, "layout": bench.cfg.layout, "cases": rows,
-         "timings": bench.timings, "bt_no_reply": bench.bt_no_reply, "dev1316": bench.dev1316,
+         "timings": bench.timings, "bt_no_reply": bench.bt_no_reply, "bt_reopens": bench.bt_reopens,
+         "dev1316": bench.dev1316,
          "erases": bench.erases, "out_of_service": bench.out_of_service}, indent=2), encoding="utf-8")
     return text
 
@@ -2802,7 +3305,9 @@ def main(argv=None) -> int:
     port = argv.pop(0) if argv and not argv[0].startswith("-") else None
     ap = argparse.ArgumentParser(description="DEV-1667 firmware update bench suite")
     ap.add_argument("--run", default="first-pass",
-                    choices=["first-pass", "automated", "attended", "verdicts", "bluetooth", "all",
+                    choices=["first-pass", "automated", "attended", "verdicts", "all",
+                             "bluetooth", "bluetooth-unattended", "bluetooth-attended",
+                             "bluetooth-full", "bluetooth-full-unattended", "bluetooth-full-attended",
                              "option1", "option1-unattended", "option1-attended",
                              "option2", "option2-unattended", "option2-attended"])
     ap.add_argument("-k", dest="patterns", action="append", default=[], help="keep items containing this")

@@ -14,7 +14,7 @@ All the testing for these is tracked in DEV-1667.
 | `fwu_bench.py` | What the bench suite stands on: the status-page decoder, the boot-decision model, the invariant checks, the ST-Link and ST's DFU, operator prompts, evidence and recovery. Also a small command line (`state`, `records`, `switch`, `recover`). |
 | `fwu_bench.example.json` | An example bench file. Copy it to `C:\hil\fwu-bench.json` and fill it in. |
 | `test_fw_update_offline.py` | Unit tests for the image handling, the USB commands and the dock frames. |
-| `test_fw_update_bt_offline.py` | Unit tests for the Bluetooth commands and the host's retry rules, against the document's own bytes and a simulated unit. |
+| `test_fw_update_bt_offline.py` | Unit tests for the Bluetooth commands and the host's retry rules, against the document's own bytes and a simulated unit. It also runs the bench suite's own Bluetooth cases on that unit, with and without the DEV-1645 fault. |
 | `test_fw_update_bench_offline.py` | Unit tests for `fwu_bench.py`, and checks on the suite's shape: one test per item, the runs, every case skipping without a bench. |
 
 The three `*_offline.py` files need no unit, and `make -C Test/host test` runs them, so CI does too.
@@ -26,8 +26,10 @@ The three `*_offline.py` files need no unit, and `make -C Test/host test` runs t
 - **USB:** the dock protocol frames on the unit's COM port, and the update commands over them.
 - **Bluetooth:** each command at its fixed length with its CRC-16, and every reply shape in every reply-CRC mode. It follows the host rules:
   - resend after result 17;
-  - when nothing answers, reconnect and read the status;
-  - after three retries, abort.
+  - when nothing answers or the link drops, reconnect and read the status, then send the command again only if the unit did not have it;
+  - after three retries, or 60 s, abort. A reconnect or a status that fails counts as a retry.
+
+  It also records how long each command's reply took.
 
   It works over any serial-like link: the paired Classic COM port, or `Test/hil/rig/ble.BleSerial` for BLE.
 - **Choosing the image:** the image a host sends out of a release hex, for either flash layout.
@@ -84,7 +86,8 @@ python test_fw_update.py --list
 | `option1` | The 52 items that verify option 1's own code (`option1-unattended`: the 38 with no operator; `option1-attended`: the 14 with one) |
 | `option2` | The same 52 and the four only copy-install has (`busy_backup`, `reset_mid_copy`, `bt_reconnect`, `held_reset_logging`), 56 items, on an option 2 build with `layout` 2 (`option2-unattended`: 41; `option2-attended`: 15) |
 | `verdicts` | `fwu.g1.vos` and `fwu.g1.torn_record` |
-| `bluetooth` | The G4 items, over Classic and over BLE, and the G3 first-pass items again: on an option N + Bluetooth build |
+| `bluetooth` | The G4 items, over Classic and over BLE, and the G3 first-pass items again: on an option N + Bluetooth build (also `bluetooth-unattended`, `bluetooth-attended`) |
+| `bluetooth-full` | The G4 items and the whole `option1` / `option2` list: once per option N + Bluetooth build, because it changes the Bluetooth receive code those items use too (also `-unattended`, `-attended`) |
 | `all` | Everything |
 
 **How a case judges the unit.** It uses what the firmware reports and what the flash holds. The flash is read through the ST-Link without stopping the unit, and decoded on the PC from the documents, not from the C code. The two must agree. After each step the suite checks the invariants, and it compares what the boot stage did with what the model says it must.
@@ -130,7 +133,33 @@ TAMP_BKP17R counts the settings reads that failed the flash error check (in mode
 - **The firmware rewrites some infomem at its first start**: the Bluetooth baud default when it is 0, and the SD card's `sdlog.cfg` settings. The switch notes these rather than failing; the bench file's `infomem_master` should hold what the unit settles to.
 - **`battery`** in the bench file says what cuts the power (`none`, `wired`, `removable`), and **`answer_file`** lets an operator's answers come from a file, so a person relaying through a chat can drive the attended cases.
 
-The Bluetooth cases need an option N + Bluetooth build, which doesn't exist yet.
+## The Bluetooth cases (G4)
+
+They need an option N + Bluetooth build. The code is on two local branches (DEV-1178); no image has been built from them, and none of these cases has run on a unit.
+
+There are 35, and 34 apply to each option: `wrong_slot` is option 1 only, `busy` option 2 only. Four need an operator: `battery`, `update_battery` and `logging_battery` need a unit with a battery, `power_cut` one whose power can be cut. Leave `ble_mac` out of the bench file and the BLE copies skip.
+
+**Order.** The suite runs them in the order written: capability, the normal Bluetooth commands, then the cut-off command cases. If a cut-off command case fails, stop there: every later case that drops the link depends on the same thing.
+
+**A command cut off by a dropped link (DEV-1645).** On firmware without a fix, the unit goes on waiting for the rest of the command, and the next connection's commands are lost in it. Three cases check that it does not:
+
+| Case | Command cut off | Cut after |
+|---|---|---|
+| `cut_command` | A data block (56 bytes), an abort (3) and a start (16) | 1, 28 and 55; 1 and 2; 8 |
+| `cut_settings` | A settings write (132 bytes) with no update open | 2, 12 and 131 |
+| `parser_stall` | A data block, and the update carries on | 28 |
+
+- They expect a fixed unit. The two Bluetooth branches carry a local stand-in for the fix, which has only been simulated.
+- The next command is sent **once**. A retry would hide a lost command.
+- A round counts only when the ST-Link shows that the unit itself saw the disconnect and the new connection (`shimmerStatus.btConnected`). Otherwise the case fails as "inconclusive": Windows may have kept the link up.
+- `cut_settings` writes what the settings already hold, compares them afterwards, and puts them back if they changed.
+- After a failure the unit is reset through the ST-Link before anything else is sent to it.
+
+**Reading the results**
+
+- `reply_times_classic.json` in the run's folder has the typical and longest reply time per command. A host's timeout must be longer than the longest.
+- `bt_no_reply` in `summary.json` counts commands with no reply during whole updates; `bt_reopens` counts how often the PC's Bluetooth port had to be opened again. The second is a Windows matter, not the unit's.
+- `repeat_updates` runs ten updates; `bt_repeats` under `timeouts` in the bench file changes that.
 
 ## Two checks with an operator
 

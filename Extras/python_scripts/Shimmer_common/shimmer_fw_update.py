@@ -40,6 +40,7 @@ from __future__ import annotations
 import re
 import struct
 import subprocess
+import sys
 import time
 import zlib
 from dataclasses import dataclass
@@ -178,7 +179,8 @@ class Status:
 
     @classmethod
     def parse(cls, b: bytes) -> "Status":
-        """12 bytes, or 13 with the route (option 1 from fw e2a8eac9 / common cc5da6c)."""
+        """12 bytes, or 13 with the route: over USB option 1 only (from fw e2a8eac9 / common
+        cc5da6c), over Bluetooth both options (option 2 always sends 0 there)."""
         if len(b) not in (12, 13):
             raise FwuError(f"status reply is {len(b)} bytes, expected 12 or 13: {b.hex()}")
         session, result, offset, last, running, major, minor, patch = struct.unpack_from("<BBIBBHBB", b)
@@ -750,6 +752,7 @@ BT_CAPABILITY, BT_START, BT_DATA, BT_END, BT_ABORT, BT_STATUS = 0xE2, 0xE3, 0xE4
 BT_CAPABILITY_RESPONSE, BT_STATUS_RESPONSE = 0xEC, 0xED
 BT_ACK, BT_NACK = 0xFF, 0xFE
 BT_LENGTHS = {BT_CAPABILITY: 3, BT_START: 16, BT_DATA: 56, BT_END: 3, BT_ABORT: 3, BT_STATUS: 3}
+BT_CAPABILITY_LEN, BT_STATUS_LEN = 12, 13    # reply payloads. Over USB option 2's status is 12 bytes; here always 13
 BT_BLOCK = 48                     # data bytes in every FWU_DATA command
 BAD_CHECK = 17                    # result: the command failed its CRC-16 (Bluetooth only)
 RESULTS[BAD_CHECK] = "the command failed its CRC-16"
@@ -815,8 +818,9 @@ def read_bt_reply(read, crc_mode: int = CRC_OFF) -> BtReply:
     """Read one reply to an update command with `read(n)` (up to n bytes, or
     fewer on a timeout).
 
-        FF EC|ED + 12 bytes + reply CRC    capability or status
-        FE ED + 12 bytes + reply CRC       the command failed its CRC-16 (result 17)
+        FF EC + 12 bytes + reply CRC       capability
+        FF ED + 13 bytes + reply CRC       status
+        FE ED + 13 bytes + reply CRC       the command failed its CRC-16 (result 17)
         FE + reply CRC                     SD sync mode
     After FE, a next byte of ED means the status follows: a bare NACK never has
     ED there (with the reply CRC on, its CRC's low byte is always C5)."""
@@ -839,13 +843,13 @@ def read_bt_reply(read, crc_mode: int = CRC_OFF) -> BtReply:
         op = exact(1)
         if op[0] not in (BT_CAPABILITY_RESPONSE, BT_STATUS_RESPONSE):
             raise FwuError(f"ACK followed by {op.hex()}, not a firmware update response")
-        payload = exact(12)
+        payload = exact(BT_STATUS_LEN if op[0] == BT_STATUS_RESPONSE else BT_CAPABILITY_LEN)
         check(first + op + payload)
         return BtReply("ack", op[0], payload)
     if first[0] == BT_NACK:
         nxt = read(1)
         if nxt and nxt[0] == BT_STATUS_RESPONSE:
-            payload = exact(12)
+            payload = exact(BT_STATUS_LEN)
             check(first + nxt + payload)
             return BtReply("nack", BT_STATUS_RESPONSE, payload)
         if crc_mode:
@@ -858,6 +862,28 @@ def read_bt_reply(read, crc_mode: int = CRC_OFF) -> BtReply:
     raise FwuError(f"unexpected first byte {first.hex()}")
 
 
+def find_bt_status(buf: bytes, crc_mode: int = CRC_2BYTES) -> BtReply | None:
+    """The first status reply inside `buf`, which may also hold stream data before and after it.
+    None while there is no whole one. The reply CRC tells a reply from data that looks like one,
+    so it must be on."""
+    if crc_mode == CRC_OFF:
+        raise ValueError("a reply inside stream data needs the reply CRC on")
+    size = 2 + BT_STATUS_LEN
+    for at in range(len(buf) - size - crc_mode + 1):
+        frame_ = bytes(buf[at:at + size])
+        if frame_[0] in (BT_ACK, BT_NACK) and frame_[1] == BT_STATUS_RESPONSE \
+                and bytes(buf[at + size:at + size + crc_mode]) == _reply_crc(frame_, crc_mode):
+            return BtReply("ack" if frame_[0] == BT_ACK else "nack", BT_STATUS_RESPONSE, frame_[2:])
+    return None
+
+
+def link_errors() -> tuple:
+    """What a Bluetooth link raises when it is gone or will not open: pyserial's exceptions are
+    OSError; Test/hil/rig/ble.BleSerial raises BleError, for bleak's own as well."""
+    ble = sys.modules.get("rig.ble")
+    return (OSError,) if ble is None else (OSError, ble.BleError)
+
+
 class FwuBtLink:
     """The update commands over Bluetooth, with the host rules of
     SHIMMER3R_FIRMWARE_UPDATE_BLUETOOTH.md section 8.
@@ -868,9 +894,13 @@ class FwuBtLink:
     and brings it back (resetting the unit's parser) and returns the new port.
 
     One command at a time. A reply with result 17 (the CRC-16 failed) is
-    resent. No reply means a reconnect, then the status. Either counts as a
-    retry; after BT_MAX_RETRIES, or past BT_RETRY_WINDOW_S, the update is
-    abandoned with an abort and an FwuError."""
+    resent. No reply, or a dropped link, means a reconnect, then the status.
+    Each of these that fails counts as a try of the command, the reconnect and
+    the status after it included; after BT_MAX_RETRIES, or past
+    BT_RETRY_WINDOW_S, the update is abandoned with an abort and an FwuError.
+
+    `reply_times` holds, per opcode, the seconds from writing each command to
+    the end of its reply."""
 
     def __init__(self, port, reconnect=None, crc_mode: int = CRC_OFF,
                  max_retries: int = BT_MAX_RETRIES, retry_window_s: float = BT_RETRY_WINDOW_S):
@@ -881,12 +911,16 @@ class FwuBtLink:
         self.retry_window_s = retry_window_s
         self.retries = 0                    # over the link's life, for the record
         self.reconnects = 0
+        self.reply_times: dict[int, list[float]] = {}
 
     # one exchange, no retry
     def exchange(self, cmd: bytes) -> BtReply:
         self.port.reset_input_buffer()
+        t0 = time.perf_counter()
         self.port.write(cmd)
-        return read_bt_reply(self.port.read, self.crc_mode)
+        r = read_bt_reply(self.port.read, self.crc_mode)
+        self.reply_times.setdefault(cmd[0], []).append(time.perf_counter() - t0)
+        return r
 
     def set_crc_mode(self, mode: int) -> None:
         """SET_CRC_COMMAND: the ACK comes back already carrying the new mode's CRC."""
@@ -909,18 +943,21 @@ class FwuBtLink:
 
     def _command(self, cmd: bytes, after_reconnect=None):
         t0 = time.monotonic()
-        tries = 0
+        tries, link_lost = 0, False
         while True:
             try:
+                if link_lost:
+                    self.reconnect()
+                    if after_reconnect is not None:
+                        st = after_reconnect()
+                        if st is not None:
+                            return st
+                    link_lost = False
                 r = self.exchange(cmd)
-            except BtNoReply:
+            except (BtNoReply, *link_errors()) as e:
                 tries += 1
-                self._give_up_if_due(tries, t0, "no reply")
-                self.reconnect()
-                if after_reconnect is not None:
-                    st = after_reconnect()
-                    if st is not None:
-                        return st
+                link_lost = True
+                self._give_up_if_due(tries, t0, str(e) or type(e).__name__)
                 continue
             if r.kind == "bare_nack":
                 raise BtSdSyncNack("bare NACK: the unit is in SD sync mode")
@@ -935,7 +972,7 @@ class FwuBtLink:
         if tries > self.max_retries or time.monotonic() - t0 > self.retry_window_s:
             try:
                 self.exchange(bt_command(BT_ABORT))
-            except FwuError:
+            except (FwuError, *link_errors()):
                 pass
             raise FwuError(f"update failed: {why}, {tries - 1} retries in {time.monotonic() - t0:.0f} s; abort sent")
 
@@ -980,13 +1017,19 @@ class FwuBtLink:
         return r if isinstance(r, Status) else self._status_reply(r)
 
     def data(self, offset: int, chunk: bytes) -> Status:
-        # after a reconnect the status's next offset is where to carry on (section 8.2)
-        r = self._command(bt_data(offset, chunk), lambda: self._status_after_reconnect(lambda st: True))
+        # After a reconnect the status's next offset is where to carry on (section 8.2). Still
+        # this block: send it again here, where it counts towards the retries.
+        def got_through(st):
+            return st.session != SESSION_RECEIVING or st.next_offset != offset
+        r = self._command(bt_data(offset, chunk), lambda: self._status_after_reconnect(got_through))
         return r if isinstance(r, Status) else self._status_reply(r)
 
     def end(self) -> Status:
+        # Only a session still receiving has not seen End. Recorded (3) is a success; idle is
+        # either the unit after its reset or a refusal, whose result the status carries. A
+        # second End would be answered "no session" in both, so wait_outcome_bt() decides.
         def got_through(st):
-            return st.session == SESSION_VERIFIED
+            return st.session != SESSION_RECEIVING
         r = self._command(bt_command(BT_END), lambda: self._status_after_reconnect(got_through))
         return r if isinstance(r, Status) else self._status_reply(r)
 
@@ -1007,7 +1050,7 @@ def wait_outcome_bt(open_link, end_time: float, want_version: tuple[int, int, in
         try:
             link = open_link()
             st = link.status()
-        except (FwuError, OSError):
+        except (FwuError, *link_errors()):
             time.sleep(3.0)
             continue
         if back is None:
@@ -1015,7 +1058,8 @@ def wait_outcome_bt(open_link, end_time: float, want_version: tuple[int, int, in
         if st.text() != last:
             last = st.text()
             states.append((round(time.monotonic() - end_time, 1), last))
-        if st.running == RUNNING_CONFIRMED and st.session == SESSION_IDLE and \
+        # 4: the install is still to do, and the unit restarts by itself to do it
+        if st.running == RUNNING_CONFIRMED and st.session == SESSION_IDLE and st.last_update != LAST_PENDING and \
                 (want_version is None or st.version == want_version or st.last_update != LAST_OK):
             return Outcome(st, back, time.monotonic() - end_time, states)
         time.sleep(3.0)

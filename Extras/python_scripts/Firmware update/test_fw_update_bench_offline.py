@@ -12,7 +12,7 @@ What is checked here, without a unit:
   - every invariant check, passing on a clean pair and failing on each fault;
   - the bench file and its --bench argument;
   - the suite: one test per item of the test architecture (G1 19, G3 14,
-    G4 24, G5 8), the runs select what they should, and without a bench every
+    G4 35, G5 8), the runs select what they should, and without a bench every
     case skips rather than fails.
 """
 
@@ -25,6 +25,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -774,7 +775,7 @@ class SuiteShape(unittest.TestCase):
         names = [fn.item for cls, fn in self.items() if cls is not suite.G4BluetoothBle]
         self.assertEqual(len(names), len(set(names)), "an item twice")
         per = {g: sum(1 for n in names if n.startswith(f"fwu.{g}.")) for g in ("g1", "g3", "g4", "g5")}
-        self.assertEqual(per, {"g1": 26, "g3": 25, "g4": 24, "g5": 8})
+        self.assertEqual(per, {"g1": 26, "g3": 25, "g4": 35, "g5": 8})
         ble = [fn.item for cls, fn in self.items() if cls is suite.G4BluetoothBle]
         self.assertEqual(sorted(ble), sorted(n for n in names if n.startswith("fwu.g4.")))
 
@@ -793,7 +794,15 @@ class SuiteShape(unittest.TestCase):
         self.assertEqual(run("verdicts"), {"fwu.g1.vos", "fwu.g1.torn_record"})
         self.assertFalse(run("automated") & run("attended"))
         self.assertTrue(all(i.startswith(("fwu.g1.", "fwu.g3.", "fwu.g5.")) for i in run("automated") | run("attended")))
-        self.assertEqual(len(run("all")), 83 + 24)
+        self.assertEqual(len(run("all")), 94 + 35)
+        self.assertEqual(run("bluetooth-unattended") | run("bluetooth-attended"), run("bluetooth"))
+        self.assertFalse(run("bluetooth-unattended") & run("bluetooth-attended"))
+        self.assertEqual({i for i in run("bluetooth-attended") if i.endswith("@classic")},
+                         {f"fwu.g4.{x}@classic" for x in ("battery", "update_battery", "logging_battery", "power_cut")})
+        # once per Bluetooth build: every G4 item and the whole option1/option2 list
+        self.assertEqual({i for i in run("bluetooth-full") if "@" not in i}, suite.OPTION2)
+        self.assertEqual({i for i in run("bluetooth-full") if "@" in i}, {i for i in run("bluetooth") if "@" in i})
+        self.assertEqual(run("bluetooth-full-unattended") | run("bluetooth-full-attended"), run("bluetooth-full"))
 
     def test_option1_run_is_the_52(self):
         names = {fn.item for _cls, fn in self.items()}
@@ -835,7 +844,47 @@ class SuiteShape(unittest.TestCase):
     def test_list(self):
         text = suite.list_cases()
         self.assertIn("fwu.g4.padding@ble", text)
-        self.assertEqual(len(text.splitlines()), 1 + 83 + 24)
+        self.assertEqual(len(text.splitlines()), 1 + 94 + 35)
+
+
+class BluetoothHelpers(unittest.TestCase):
+
+    def test_a_port_that_will_not_open_is_tried_again(self):
+        b = fb.Bench(fb.BenchConfig(timeouts={"bt_open": 5.0}), quiet=True)
+        left = [2]
+
+        def open_port(link):
+            if left[0]:
+                left[0] -= 1
+                raise OSError(1167, "the device is not connected")
+            return "port"
+        b._open_bt_port = open_port
+        with mock.patch.object(fb.time, "sleep"):
+            self.assertEqual(b._open_bt_retry("classic"), "port")
+        self.assertEqual(b.bt_reopens, {"classic": 2})
+        left[0] = 10 ** 9
+        clock = iter(range(0, 1000, 2))
+        with mock.patch.object(fb.time, "sleep"), mock.patch.object(fb.time, "monotonic", lambda: next(clock)):
+            with self.assertRaises(OSError):
+                b._open_bt_retry("classic")
+
+    def test_connected_flag_is_byte_1_bit_0(self):
+        b = fb.Bench(fb.BenchConfig(), quiet=True)
+        for base in (0x20000100, 0x20000103):            # aligned, and across a word
+            mem = {}
+            b.symbol = lambda name, base=base: base
+            b.read = lambda addr, n, mem=mem: bytes(mem.get(addr + i, 0) for i in range(n))
+            mem[base] = 0xFF
+            self.assertFalse(b.bt_connected())
+            mem[base + 1] = 0x01
+            self.assertTrue(b.bt_connected())
+
+    def test_unittest_outcome(self):
+        ok = "x ... ok\n\nRan 12 tests in 3.1s\n\nOK (skipped=2)\n"
+        self.assertEqual(suite.unittest_outcome(ok), (12, 2, True))
+        self.assertEqual(suite.unittest_outcome("Ran 3 tests in 1.0s\n\nFAILED (failures=1)\n"), (3, 0, False))
+        # the port did not open: test_bt_cmds.py leaves with exit code 0 and no test run
+        self.assertEqual(suite.unittest_outcome("Serial port exception.\n"), (0, 0, False))
 
 
 if __name__ == "__main__":
