@@ -2049,7 +2049,7 @@ class G4Bluetooth(BenchCase):
         return self.bt()
 
     def bt_status(self) -> fwu.Status:
-        fl = self.bt()
+        fl = self.reopen()
         try:
             return fl.status()
         finally:
@@ -2373,7 +2373,8 @@ class G4Bluetooth(BenchCase):
 
     @case("fwu.g4.no_ota_firmware", needs=("baseline",), start_state=False)
     def test_no_ota_firmware(self):
-        """A release from before the boot stage: capability gets no reply; the next normal command is answered."""
+        """A release from before the boot stage: capability gets no update reply (it may answer FF 0F: the
+        command's last byte, 10, is GET_CONFIG_SETUP_BYTES to it); the next normal command is answered."""
         b = self.bench
         b.flash_clean(b.cfg.baseline_hex)
         self.assertTrue(b.wait_usb(True), "the baseline release did not come up")

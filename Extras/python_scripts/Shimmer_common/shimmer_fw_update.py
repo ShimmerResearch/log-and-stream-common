@@ -762,9 +762,20 @@ BT_MAX_RETRIES = 3                # host rule (section 8.2): at most 3 retries o
 BT_RETRY_WINDOW_S = 60.0          # ...all within the session's 60 s
 
 
+CONFIG_SETUP_BYTES_RESPONSE = 0x0F     # what older firmware answers a capability command with
+
+
 class BtNoReply(FwuError):
     """Nothing came back in time: the parser may be waiting for bytes that will
     never come. Only a reconnect resets it."""
+
+
+class BtOtherReply(FwuError):
+    """An ACK followed by the response opcode of some other command."""
+
+    def __init__(self, opcode: int):
+        super().__init__(f"ACK followed by {opcode:02x}, not a firmware update response")
+        self.opcode = opcode
 
 
 class BtSdSyncNack(FwuError):
@@ -842,7 +853,7 @@ def read_bt_reply(read, crc_mode: int = CRC_OFF) -> BtReply:
     if first[0] == BT_ACK:
         op = exact(1)
         if op[0] not in (BT_CAPABILITY_RESPONSE, BT_STATUS_RESPONSE):
-            raise FwuError(f"ACK followed by {op.hex()}, not a firmware update response")
+            raise BtOtherReply(op[0])
         payload = exact(BT_STATUS_LEN if op[0] == BT_STATUS_RESPONSE else BT_CAPABILITY_LEN)
         check(first + op + payload)
         return BtReply("ack", op[0], payload)
@@ -919,7 +930,8 @@ class FwuBtLink:
         t0 = time.perf_counter()
         self.port.write(cmd)
         r = read_bt_reply(self.port.read, self.crc_mode)
-        self.reply_times.setdefault(cmd[0], []).append(time.perf_counter() - t0)
+        if r.kind != "bare_nack":           # its read waited out the timeout for a byte after FE
+            self.reply_times.setdefault(cmd[0], []).append(time.perf_counter() - t0)
         return r
 
     def set_crc_mode(self, mode: int) -> None:
@@ -983,11 +995,18 @@ class FwuBtLink:
 
     def probe(self, timeout_s: float | None = None):
         """The first command (section 8.1), with no retry: a Capability, or
-        "sd_sync" for a bare NACK, or None when nothing answers (firmware
-        without the Bluetooth update, or a Shimmer3)."""
+        "sd_sync" for a bare NACK, or None for firmware without the Bluetooth
+        update, or a Shimmer3. Such firmware drops the opcodes it does not know
+        and reads the command's last byte, 10, as GET_CONFIG_SETUP_BYTES: it
+        answers FF 0F and its settings bytes (v1.01.031 did, Dec 2026)."""
         try:
             r = self.exchange(bt_command(BT_CAPABILITY))
         except BtNoReply:
+            return None
+        except BtOtherReply as e:
+            if e.opcode != CONFIG_SETUP_BYTES_RESPONSE:
+                raise
+            self.port.read(64)              # the rest of that reply
             return None
         if r.kind == "bare_nack":
             return "sd_sync"

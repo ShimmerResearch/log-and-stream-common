@@ -528,6 +528,34 @@ class HostRules(unittest.TestCase):
     def test_firmware_without_the_update_is_silent(self):
         self.assertIsNone(self.link(SimBtUnit(silent=True)).probe())
 
+    def test_probe_of_older_firmware_that_answers_the_crc_byte(self):
+        """v1.01.031 on unit E, Dec 2026: E2 and DB are dropped, 10 is GET_CONFIG_SETUP_BYTES."""
+        self.assertEqual(fwu.bt_command(fwu.BT_CAPABILITY)[-1], 0x10)
+        out = bytearray()
+        port = mock.Mock()
+        port.write.side_effect = lambda b: out.extend(bytes.fromhex("ff0f") + bytes(7) if b[0] == fwu.BT_CAPABILITY
+                                                      else bytes.fromhex("ff2f030001000120"))
+
+        def read(n=1):
+            got = bytes(out[:n])
+            del out[:n]
+            return got
+        port.read.side_effect = read
+        self.assertIsNone(fwu.FwuBtLink(port).probe())
+        self.assertEqual(out, b"", "the rest of the settings reply was left for the next command")
+
+    def test_probe_still_reports_any_other_answer(self):
+        port = mock.Mock()
+        port.read.side_effect = [b"\xff", b"\x24"]
+        with self.assertRaisesRegex(fwu.FwuError, "ACK followed by 24"):
+            fwu.FwuBtLink(port).probe()
+
+    def test_a_bare_nack_is_not_a_reply_time(self):
+        """The read waits its whole timeout for a byte after FE, so its time says nothing about the unit."""
+        link = self.link(SimBtUnit(sd_sync=True))
+        link.probe()
+        self.assertEqual(link.reply_times, {})
+
     def test_probe_capability(self):
         cap = self.link(SimBtUnit()).probe()
         self.assertEqual(cap.max_block, fwu.BT_BLOCK)
@@ -729,7 +757,7 @@ class SimBench(fb.Bench):
     def __init__(self, unit, clock, img, folder):
         super().__init__(fb.BenchConfig(layout=unit.layout, bt_classic_port="SIM"), quiet=True)
         self.u, self.clock, self.img, self.folder = unit, clock, img, Path(folder)
-        self.resets = 0
+        self.resets, self.port = 0, None
 
     def release_for(self, cap):
         return self.img
@@ -738,7 +766,10 @@ class SimBench(fb.Bench):
         return True
 
     def _open_bt_port(self, link):
-        return SimPort(self.u, self.clock)
+        if self.port is not None and self.port.open:    # as Windows does for a COM port that is still open
+            raise PermissionError(13, "Access is denied.")
+        self.port = SimPort(self.u, self.clock)
+        return self.port
 
     def bt_connected(self):
         self.u.tick()
