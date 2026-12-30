@@ -847,6 +847,32 @@ class SuiteShape(unittest.TestCase):
         self.assertEqual(len(text.splitlines()), 1 + 94 + 35)
 
 
+class StLinkRead(unittest.TestCase):
+
+    def bench(self, failures):
+        b = fb.Bench(fb.BenchConfig(stlink_serial="S"), quiet=True)
+        left = [failures]
+
+        def cli(args, timeout_s=120):
+            if left[0]:
+                left[0] -= 1
+                raise fwu.FwuError("Error: Data read failed")
+            Path(args[-1]).write_bytes(b"\x5a" * int(args[-2]))
+        b._cli = cli
+        return b
+
+    def test_a_failed_read_is_tried_again_and_counted(self):
+        b = self.bench(2)
+        with mock.patch.object(fb.time, "sleep"):
+            self.assertEqual(b.read(0x083F8000, 1024), b"\x5a" * 1024)
+        self.assertEqual(b.stlink_rereads, 2)
+
+    def test_a_read_that_keeps_failing_is_an_error(self):
+        b = self.bench(3)
+        with mock.patch.object(fb.time, "sleep"), self.assertRaisesRegex(fwu.FwuError, "Data read failed"):
+            b.read(0x083F8000, 1024)
+
+
 class BluetoothHelpers(unittest.TestCase):
 
     def test_a_port_that_will_not_open_is_tried_again(self):

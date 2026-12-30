@@ -1070,6 +1070,7 @@ class Bench:
         self.quiet = quiet
         self.timings: list[dict] = []          # every whole update, for the timing cases
         self.bt_no_reply: dict[str, int] = {}  # Bluetooth commands that got no reply, per link
+        self.stlink_rereads = 0                # ST-Link reads that failed; each is tried up to 3 times
         self.bt_reopens: dict[str, int] = {}   # times a Bluetooth port had to be opened again, per link
         self.bt_reply_times: dict[str, dict[int, list[float]]] = {}    # per link and opcode, seconds
         self.dev1316: list[dict] = []          # ST's bootloader missed the jump after DFU
@@ -1358,7 +1359,17 @@ class Bench:
             return fwu.swd_read(self.cli, addr, length, self.cfg.stlink_serial)
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "read.bin"
-            self._cli([*self._swd(), "-u", f"{addr:#010x}", str(length), str(out)], timeout_s=300)
+            for left in (2, 1, 0):
+                try:
+                    self._cli([*self._swd(), "-u", f"{addr:#010x}", str(length), str(out)], timeout_s=300)
+                    break
+                except fwu.FwuError as e:       # "Data read failed", once in about 2,900 reads (unit E, Dec 2026)
+                    self.stlink_rereads += 1
+                    if self.ev:
+                        self.ev.log("stlink_read_failed", addr=f"{addr:#010x}", tries_left=left, error=str(e)[-200:])
+                    if not left:
+                        raise
+                    time.sleep(1.0)
             data = out.read_bytes()
         if len(data) != length:
             raise fwu.FwuError(f"read {len(data)} of {length} bytes at {addr:#010x}")

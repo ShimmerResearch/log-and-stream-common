@@ -2220,14 +2220,14 @@ class G4Bluetooth(BenchCase):
         try:
             r = subprocess.run([sys.executable, str(script), b.cfg.bt_classic_port], cwd=str(HERE.parent), env=env,
                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600)
+            text = r.stdout + r.stderr
+            b.ev.save("test_bt_cmds.txt", text)
         finally:
             if b.read(fwu.INFOMEM_ADDR, len(saved)) != saved:
                 b.say("test_bt_cmds.py changed the settings: putting them back")
                 b.write_infomem(saved)
                 b.wait_usb(True)
                 b.wait_healthy()
-        text = r.stdout + r.stderr
-        b.ev.save("test_bt_cmds.txt", text)
         ran, skipped, ok = unittest_outcome(text)
         b.say(f"test_bt_cmds.py: {ran} tests, {skipped} skipped, exit code {r.returncode}")
         self.assertGreater(ran - skipped, 0, "test_bt_cmds.py ran no test (its port did not open?): see test_bt_cmds.txt")
@@ -3287,6 +3287,7 @@ def write_summary(bench: fb.Bench, run: str, rows: list[dict]) -> str:
     (bench.ev.run_dir / "summary.json").write_text(json.dumps(
         {"run": run, "release_hex": bench.cfg.release_hex, "layout": bench.cfg.layout, "cases": rows,
          "timings": bench.timings, "bt_no_reply": bench.bt_no_reply, "bt_reopens": bench.bt_reopens,
+         "stlink_rereads": bench.stlink_rereads,
          "dev1316": bench.dev1316,
          "erases": bench.erases, "out_of_service": bench.out_of_service}, indent=2), encoding="utf-8")
     return text
