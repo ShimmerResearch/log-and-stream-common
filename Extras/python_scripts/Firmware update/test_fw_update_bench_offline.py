@@ -873,6 +873,28 @@ class StLinkRead(unittest.TestCase):
             b.read(0x083F8000, 1024)
 
 
+class BenchFault(unittest.TestCase):
+
+    def fault(self, classic=True, port=True, read=None):
+        b = fb.Bench(fb.BenchConfig(bt_classic_port="COM54"), quiet=True)
+        with mock.patch.object(fwu, "port_present", return_value=port), \
+                mock.patch.object(b, "read", side_effect=read, return_value=bytes(12)):
+            return b.bench_fault(classic)
+
+    def test_a_good_bench(self):
+        self.assertIsNone(self.fault())
+
+    def test_pc_bluetooth_off(self):
+        self.assertIn("the PC's Bluetooth is off", self.fault(port=False))
+        self.assertIsNone(self.fault(classic=False, port=False), "a case without Bluetooth does not need it")
+
+    def test_st_link_cable_off(self):
+        self.assertIn("its cable is off", self.fault(read=fwu.FwuError("Voltage     : 0.00V\nError: Unable")))
+
+    def test_another_st_link_error_is_left_to_the_case(self):
+        self.assertIsNone(self.fault(read=fwu.FwuError("Voltage     : 3.29V\nError: Data read failed")))
+
+
 class BluetoothHelpers(unittest.TestCase):
 
     def test_a_port_that_will_not_open_is_tried_again(self):

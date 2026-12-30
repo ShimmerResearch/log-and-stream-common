@@ -1090,6 +1090,19 @@ class Bench:
             "power_cut": c.battery in ("none", "removable"),     # the operator can cut all power
         }.get(need, need.startswith("test_build:") and bool(c.test_builds.get(need.split(":", 1)[1])))
 
+    def bench_fault(self, classic: bool) -> str | None:
+        """What is wrong with the bench itself, not the unit, before a case starts: the PC's
+        Bluetooth off, or the ST-Link's cable off the unit. Both happened mid-run in Dec 2026."""
+        port = self.cfg.bt_classic_port
+        if classic and not fwu.port_present(port):
+            return f"{port} does not exist in Windows: the PC's Bluetooth is off, or the pairing is gone"
+        try:
+            self.read(0x0BFA0700, 12)                            # the unit's ID, only for the contact
+        except fwu.FwuError as e:
+            if "0.00V" in str(e):
+                return "the ST-Link reads 0.00 V from the unit: its cable is off"
+        return None
+
     def say(self, text: str) -> None:
         if not self.quiet:
             text = text.encode("ascii", "replace").decode()      # the CLI's progress bar breaks a cp1252 log

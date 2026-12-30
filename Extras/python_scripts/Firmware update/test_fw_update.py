@@ -157,6 +157,9 @@ class BenchCase(unittest.TestCase):
         b.say(f"--- {self.item}: {(m.__doc__ or '').strip().splitlines()[0]}")
         self.cap = None
         self.st0 = None
+        fault = b.bench_fault("classic" in m.needs + self.link_needs())
+        if fault:
+            self.fail(f"BENCH, not the unit: {fault}")
         if m.start_state:
             self.start_state()
         self.before = b.snapshot("before")
