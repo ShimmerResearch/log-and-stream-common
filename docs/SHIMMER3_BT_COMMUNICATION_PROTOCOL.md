@@ -469,33 +469,49 @@ without an EEPROM, are classic-only.
 > (`Configuration/shimmer_config.c:637-668`), keyed on
 > `ShimBrd_doesDeviceSupportBle()`.
 
-**A Shimmer3R can't be connected to until about 8 s after power-on.** After a
-power-on or a reset the firmware starts BLE advertising, and makes the classic
-side discoverable and connectable, only 3.5 to 3.6 s after the Bluetooth
-module's boot message. On the bench a unit became connectable 7.7 to 8.3 s after
-power-on, about 2.4 s after the firmware had finished booting, so the idle blue
-blink is already running by then. What a host needs to allow for:
+**A Shimmer3R can't be connected to over BLE until about 8 s after power-on.**
+The firmware starts BLE advertising only 3.5 to 3.6 s after the Bluetooth
+module's boot message. On the bench a unit became connectable over BLE 7.7 to
+8.3 s after power-on, about 2.4 s after the firmware had finished booting, so
+the idle blue blink is already running by then. Classic doesn't wait: it is
+connectable as soon as the module is set up, and a paired laptop had its link
+open 4.5 to 6.0 s after power-on. What a host needs to allow for:
 
 - **Keep trying.** A host that reconnects after a reset should go on for at
   least 15 s.
-- **Ignore an advert at about 4 s.** The module advertises by itself for a moment
-  while it starts, until the firmware's set-up stops it. A connection attempt
-  made on that advert completes only once advertising starts for good, if the
-  host waits that long.
+- **Ignore a BLE advert at about 4 s.** The module advertises by itself for a
+  moment while it starts, until the firmware's set-up stops it. A connection
+  attempt made on that advert completes only once advertising starts for good,
+  if the host waits that long.
+- **A Classic link holds BLE advertising back.** The unit doesn't advertise over
+  BLE while a host is connected over Classic. The module starts again by itself
+  as soon as that link closes, even if the wait isn't over yet.
+- **The same goes for a restart of the module alone.** The firmware restarts it
+  without a reset when a configuration change turns Bluetooth, or either side of
+  it, back on. BLE advertising then waits in the same way.
 
-The delay avoids a fault inside the IF820. About 3.0 s after its boot message
-the module stops serving a BLE link that is already up, and the link times out.
-With a stream started as soon as the link was up, 9 of 10 power-ons lost it, all
-within 20 ms of the same moment after the boot message (v1.4.16.16). A link made
-after that moment is not affected.
+The wait is for the IF820 to calibrate its oscillator, which it does 2.95 s after
+its boot message; Infineon advise waiting 3 s or more. At that moment the module
+stops serving a BLE link that is already up, and the link can time out. With a
+stream started as soon as the link was up, 9 of 10 power-ons lost it, all within
+20 ms of the same moment after the boot message (v1.4.16.16). A link made after
+that moment is not affected, and neither is a Classic link, whether it is open or
+being set up at the time (19 power-ons).
 
-If the module stops answering or restarts while advertising starts, the unit
+**BLE is off in SD sync mode,** and on a unit with BLE turned off in its EEPROM.
+The firmware stops the module's own advertising each time the module has been set
+up. With BLE turned off, the module also starts advertising by itself whenever a
+Classic link closes, and the firmware stops it 2 s later.
+
+If the module stops answering or restarts while BLE advertising starts, the unit
 restarts itself to set the module up again. It does so at most twice in a row,
 and not during a recording.
 
-**Firmware without the delay can be connected to about 3.5 s sooner, before that
-moment.** With such firmware, wait until about 8 s after power-on before
-connecting over BLE, or expect to lose the first link and connect again.
+**Firmware without the wait, v1.01.032 and earlier, can be connected to over BLE
+about 3.5 s sooner, before that moment.** With such firmware, wait until about 8 s
+after power-on before connecting over BLE, or expect to lose the first link and
+connect again. It also leaves the module's own BLE advertising running in SD sync
+mode, and with BLE turned off once a Classic link has closed.
 
 > `shimmer3r-firmware` `Shimmer_Driver/CYW20820/CYW20820.c`:
 > `BT_ADV_START_DELAY_TICKS`, `BT_advStartTick()` and
@@ -4386,8 +4402,8 @@ them.
   pinned revision, and its times are bench measurements.** It describes a
   `shimmer3r-firmware` change that was in review when written. The
   times come from two units, one with IF820 v1.4.16.16 and one with v1.4.18.18.
-  What the module does 3.0 s after its boot is not known, and whether a classic
-  link is hit at that moment too was not tested. **To do:** once the change is on
+  That Classic and SD sync don't wait was measured on v1.4.16.16 only.
+  **To do:** once the change is on
   `shimmer3r-firmware`'s main branch, move the **Verified against** pin to that
   commit and remove the first part of this entry.
 - **The Shimmer3 classic group size ([§6.3](#63-interleaving)) is not yet in a
