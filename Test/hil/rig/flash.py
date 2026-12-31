@@ -65,9 +65,9 @@ def reset_dfu(cli: Path, usb_serial: str, timeout_s: float = 30) -> str:
 
 def start_from_dfu(cli: Path) -> str:
     """Start the application of the unit sitting in ST's bootloader, writing nothing."""
-    # With nothing written there is no image to take a start address from, so
-    # name it: the application's vector table (FLASH ORIGIN in
-    # STM32U5A5VJTXQ_FLASH.ld).
+    # With nothing written there is no image to take a start address from, so name
+    # it: the bottom of flash, where the boot stage sits on a build that has one, and
+    # the application on one that does not.
     return _run(cli, ["-c", "port=USB1", "-s", APP_START], timeout_s=60)
 
 
@@ -100,8 +100,11 @@ def _enter_dfu(usb_serial: str, timeout_s: float) -> None:
 
 def flash_dfu(cli: Path, image: Path, usb_serial: str, timeout_s: float = 30) -> str:
     _enter_dfu(usb_serial, timeout_s)
-    # -s with no address starts the application from the vector table the image set.
-    return _run(cli, ["-c", "port=USB1", "-w", str(image), "-v", "-s"])
+    # Start at the bottom of flash: the boot stage on a build that has one, else the
+    # application. -s with no address starts wherever the image's last segment or start
+    # record says, which for a combined hex can be slot B: the boot stage is skipped, the
+    # run passes, and the next update answers 11 (DEV-699 review finding N5).
+    return _run(cli, ["-c", "port=USB1", "-w", str(image), "-v", "-s", APP_START])
 
 
 def _recover_from_dfu_leave(cli: Path, usb_serial: str, stlink_serial: str | None,

@@ -382,7 +382,9 @@ interrupted update no longer boots, so it cannot be sent to DFU.
   - After a mass erase the unit starts on firmware defaults, and the next undock
     writes those over the card's `sdlog.cfg`.
   - Erase pages 0-507 instead: Extended Erase (`0x44`) with a list of page
-    numbers. That clears any older image, and the settings stay.
+    numbers. That clears any older image, and the settings stay. Firmware with
+    the boot stage keeps its update records in pages 506 and 507: they go too, as
+    a dock flash is meant to, and the boot stage takes the image as a new one.
   - A NACK after the page list means the list arrived damaged. Nothing was
     erased, so send the same command again. An ACK means only that the erase was
     attempted: a failed one is ACKed too, so read the image back.

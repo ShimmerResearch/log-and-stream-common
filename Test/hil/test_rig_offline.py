@@ -601,6 +601,14 @@ class DfuTargetsOnlyThisUnit(unittest.TestCase):
         self.assertEqual(len(runs), 1)
         self.assertIn("port=USB1", runs[0])
 
+    def test_starts_at_the_bottom_of_flash_not_where_the_image_says(self):
+        # a combined hex's last segment is slot B: a bare -s could start it and skip the
+        # boot stage (DEV-699 review finding N5)
+        with dfu_bench([[], ["A"]]) as (d, runs):
+            flash.flash_dfu(Path("cli"), Path("img.hex"), "SER1")
+        args = runs[0]
+        self.assertEqual(args[args.index("-s") + 1], "0x08000000")
+
 
 
 class DfuLeaveMissed(unittest.TestCase):
