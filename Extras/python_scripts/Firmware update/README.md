@@ -165,7 +165,7 @@ There are 35, and 34 apply to each option: `wrong_slot` is option 1 only, `busy`
 
 - `reply_times_classic.json` in the run's folder has the typical and longest reply time per command. A host's timeout must be longer than the longest.
 - Firmware from before the boot stage does answer the capability command, with `FF 0F` and its settings bytes: it drops `E2 DB` and reads the last byte, `10`, as GET_CONFIG_SETUP_BYTES. A host must read that as "no Bluetooth update", the same as silence. `no_ota_firmware` accepts either.
-- `bt_no_reply` in `summary.json` counts commands with no reply during whole updates; `bt_reopens` counts how often the PC's Bluetooth port had to be opened again. The second is a Windows matter, not the unit's.
+- `bt_no_reply` in `summary.json` counts commands with no reply during whole updates; `bt_reopens` counts how often the PC's Bluetooth port had to be opened again. The port cannot be opened while the unit restarts, so most of these come from the cases that restart it (rollback, reset part-way through a download). A host must keep trying.
 - `repeat_updates` runs ten updates; `bt_repeats` under `timeouts` in the bench file changes that.
 
 ## Two checks with an operator
