@@ -4402,7 +4402,8 @@ them.
   pinned revision, and its times are bench measurements.** It describes a
   `shimmer3r-firmware` change that was in review when written. The
   times come from two units, one with IF820 v1.4.16.16 and one with v1.4.18.18.
-  That Classic and SD sync don't wait was measured on v1.4.16.16 only.
+  That Classic doesn't wait was measured on v1.4.16.16 only; that BLE stays off in
+  SD sync was measured on both.
   **To do:** once the change is on
   `shimmer3r-firmware`'s main branch, move the **Verified against** pin to that
   commit and remove the first part of this entry.
