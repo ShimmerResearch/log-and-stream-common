@@ -180,8 +180,8 @@ uint8_t ShimSens_shouldStopStreaming(void)
       || (shimmerStatus.btstreamCmd == BT_STREAM_CMD_STATE_STOP));
 }
 
-/* Starts an SD log: its auto-stop, the logging flags, its data file and, when
- * enabled, SD sync. */
+/* Starts an SD log: its auto-stop, the logging flags and its data file. SD sync
+ * starts later, once the sensors are running. */
 static void ShimSens_startSdLog(void)
 {
   /* Auto-stop first: the blink-timer interrupt checks it as soon as sdLogging
@@ -193,8 +193,6 @@ static void ShimSens_startSdLog(void)
   sensing.isFileCreated = 0;
   sensing.newSdFileTsFlag = NEW_SD_FILE_TS_PENDING_UPDATE;
   shimmerStatus.sdlogCmd = SD_LOG_CMD_STATE_IDLE;
-
-  gConfigBytes *configBytesPtr = ShimConfig_getStoredConfig();
 
 #if TEST_LOG_WITH_USB && defined(SHIMMER3R)
   /* A log started while a stream is already running skips the hand-over
@@ -209,12 +207,6 @@ static void ShimSens_startSdLog(void)
 #endif
 
   ShimSdDataFile_fileInit();
-
-  if (shimmerStatus.sdSyncEnabled)
-  {
-    ShimSdSync_start(configBytesPtr->masterEnable,
-        ShimConfig_experimentLengthEstimatedInSecGet());
-  }
 }
 
 void ShimSens_startSensing(void)
@@ -342,6 +334,18 @@ void ShimSens_startSensing(void)
   {
     ShimSens_startSdLog();
   }
+
+  /* SD sync last, once the sensors are running. Its schedule counts seconds
+   * from here, and the radio start it asks for waits for the main loop, which
+   * is held until this function returns: over a second when ExG is on. Started
+   * before the sensors, the schedule had the centre connect while its module
+   * was still booting, and the first window was lost (DEV-1920). */
+  if (sdLogPendingStart && shimmerStatus.sdSyncEnabled)
+  {
+    ShimSdSync_start(ShimConfig_getStoredConfig()->masterEnable,
+        ShimConfig_experimentLengthEstimatedInSecGet());
+  }
+
   //If the conditions are met, start streaming to BT.
   if (streamPendingStart)
   {
