@@ -330,7 +330,10 @@ the centre:
 
 > **The centre waits for its module before it connects.** The first connect of a
 > cycle is due three ticks after the radio start, and the module takes about
-> 2.6 s of that on Shimmer3R. If it is not ready by then, the centre checks
+> 2.6 s of that on Shimmer3R. On a Shimmer3 with an RN4678 v1.23 a recording's
+> first radio start took 3.2 s, longer than the three ticks, because it also
+> changes the module's baud rate; later starts took 2.1 s (bench, 1 Jan 2027;
+> RN42 not measured). If the module is not ready by then, the centre checks
 > again on the next three ticks, as it does after each restart inside a cycle.
 > Once it is ready the connect follows four ticks later. If it never is, the
 > radio is restarted.
@@ -339,7 +342,9 @@ the centre:
 > v1.01.029 on Shimmer3R and v1.01.012 on Shimmer3, it also started the sync
 > schedule before the sensors (§6.2.1). ExG takes over a second to start, which
 > held the radio start up (§6.3). On Shimmer3R the connect then went to a module
-> that was still booting, and the first window was lost (DEV-1920).
+> that was still booting, and the first window was lost (DEV-1920). On Shimmer3
+> the missing check alone was enough: that 3.2 s start lost the first window
+> with or without ExG's wait.
 
 > **Bluetooth is stopped and restarted for every node.** That is what makes a
 > full round take so long — 12 seconds of allowance plus a radio restart per
