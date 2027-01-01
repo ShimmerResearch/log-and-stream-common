@@ -37,6 +37,9 @@ firmware's only use of it is to phase its LEDs with the centre's (§7).
 >   and connect steps on Shimmer3 (DEV-1486) were read from the DEV-1486
 >   branches: `Shimmer_Driver/RN4X/RN4X.c` in `shimmer3-firmware`, and
 >   `ShimBt_dmaConversionDone` and `ShimBt_stopCommon` here.
+>   §6.1's wait for the module and §6.2.1's start after the sensors were read
+>   from DEV-1920's changes to `ShimSdSync_handleSyncTimerTriggerCenter` and
+>   `ShimSens_startSensing`.
 > - **Where a host reads the offset (§7) and single-touch start (§4.2):**
 >   `log-and-stream-common` @ `e689112` — `ShimSdDataFile_writeToBuff` in
 >   `SDCard/shimmer_sd_data_file.c`, `ShimSdHead_config2SdHead` in
@@ -319,10 +322,24 @@ the centre:
 
 1. Skips nodes whose success bit is already set.
 2. Starts Bluetooth and attempts a connection, allowing
-   `SYNC_T_EACHNODE_C` = 12 seconds.
+   `SYNC_T_EACHNODE_C` = 12 seconds. It connects only once the module is ready
+   (`btIsInitialised`, below).
 3. On success or timeout, **stops Bluetooth** (`btStopCb(0)`) before moving to
    the next node.
 4. Waits `SYNC_CD` = 2 seconds before the next attempt.
+
+> **The centre waits for its module before it connects.** The first connect of a
+> cycle is due three ticks after the radio start, and the module takes about
+> 2.6 s of that on Shimmer3R. If it is not ready by then, the centre checks
+> again on the next three ticks, as it does after each restart inside a cycle.
+> Once it is ready the connect follows four ticks later. If it never is, the
+> radio is restarted.
+>
+> Earlier firmware made no such check before a cycle's first connect. From
+> v1.01.029 on Shimmer3R and v1.01.012 on Shimmer3, it also started the sync
+> schedule before the sensors (§6.2.1). ExG takes over a second to start, which
+> held the radio start up (§6.3). On Shimmer3R the connect then went to a module
+> that was still booting, and the first window was lost (DEV-1920).
 
 > **Bluetooth is stopped and restarted for every node.** That is what makes a
 > full round take so long — 12 seconds of allowance plus a radio restart per
@@ -351,10 +368,11 @@ below the limit, so a node in active conversation keeps its window open.
 ### 6.2.1 When each unit's radio comes on
 
 Every unit counts its sync cycle from the moment it starts logging, not from a
-time it shares with the others. `ShimSens_startSdLog()`
-(`Sensing/shimmer_sensing.c`) calls `ShimSdSync_start()`, and that zeroes
-`syncCnt` (`ShimSdSync_resetSyncVariablesDuringSyncStart()`). When a log starts
-on leaving the dock, the cycle starts at the undock. From there:
+time it shares with the others. `ShimSens_startSensing()`
+(`Sensing/shimmer_sensing.c`) calls `ShimSdSync_start()` last, once the log's
+file is open and the sensors are running, and that zeroes `syncCnt`
+(`ShimSdSync_resetSyncVariablesDuringSyncStart()`). When a log starts on leaving
+the dock, the cycle starts at the undock. From there:
 
 | Unit | Radio on |
 |---|---|
@@ -426,13 +444,15 @@ The radio is not handled the same way in both directions:
 
 > **The queued start waits only for the main loop.** It sits behind any
 > higher-priority task, such as an SD write, which normally means milliseconds.
-> That is small beside the one-second tick and the module's own bring-up of over
-> two seconds. It is not free, though: after a restart, the centre checks
-> `btIsInitialised` on the next three ticks and restarts the radio again if it
-> is still not up. A main loop held for a large part of a second would show up
-> there first. On S3 each set-up step now waits for the main loop the same way,
-> one pass per step, so a slow main loop lengthens the set-up too.
-> `TASK_BT_CMD_STEP` sits above the data path to keep that short.
+> That is small beside the one-second tick and the module's own bring-up of
+> over two seconds. It is not free, though: anything that holds the main loop
+> for about half a second leaves the first connect of a cycle with no time to
+> spare, so the centre checks the module before it (§6.1). After a restart, the
+> centre checks `btIsInitialised` on the next three ticks and restarts the
+> radio again if it is still not up. A main loop held for a large part of a
+> second would show up there first. On S3 each set-up step now waits for the
+> main loop the same way, one pass per step, so a slow main loop lengthens the
+> set-up too. `TASK_BT_CMD_STEP` sits above the data path to keep that short.
 
 ## 7. What a host must do
 

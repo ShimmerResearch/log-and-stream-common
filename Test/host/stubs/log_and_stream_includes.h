@@ -107,6 +107,16 @@
 char *ShimBt_macIdStrPtrGet(void);
 
 #if defined(SHIMMER3R)
+/* The Shimmer3R firmware's Shimmer_Driver/CYW20820/CYW20820.h and its
+ * Core/Inc/rtc.h, for SDSync/shimmer_sd_sync.c. Defined by the suite that links
+ * it. */
+uint8_t BT_connect(uint8_t *addr);
+uint8_t BT_disconnect(void);
+void RTC_setupAndStartSdSyncAlarm(void);
+void RTC_stopSdSyncAlarm(void);
+#endif
+
+#if defined(SHIMMER3R)
 /* The Shimmer3R firmware's Shimmer_Driver/hal_pressure.h, and the HAL delay
  * (stm32u5xx.h stub) - SDCard/shimmer_sd_cfg_file.c calls both */
 uint8_t isBmp581InUse(void);

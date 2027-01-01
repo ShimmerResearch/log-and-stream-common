@@ -83,8 +83,10 @@ SD_WRBUF_COUNTS := 1 2 4 32
 # guard and short-write recovery exist only there. test_events drives the event
 # file through a fake FatFs, whose types the stubs give as Shimmer3R's.
 # test_sd_file_transfer is Shimmer3R-only too: the module is a stub elsewhere.
+# test_sd_sync drives the centre's schedule, which both platforms share; the rest
+# of that file needs TI's compiler on Shimmer3.
 SINGLE_PLATFORM_SUITES := test_crc test_sd_data_file test_events \
-                          test_sd_file_transfer
+                          test_sd_file_transfer test_sd_sync
 
 # Suites built twice, once per platform. See the note above.
 DUAL_PLATFORM_SUITES := test_rtc test_battery test_boards test_bt_reply \
@@ -143,6 +145,13 @@ SRC_test_sd_file_transfer := test_sd_file_transfer.c \
 # includes those two real headers ahead of each file.
 DEFS_test_sd_file_transfer := -include $(REPO)/Comms/shimmer_bt_reply.h \
                         -include $(REPO)/Comms/shimmer_bt_uart.h
+# The sync module takes its command and response IDs from that same header. Its
+# tick arithmetic mixes an int and a uint32_t, both never negative.
+DEFS_test_sd_sync    := -include $(REPO)/Comms/shimmer_bt_uart.h \
+                        -Wno-sign-compare
+SRC_test_sd_sync     := test_sd_sync.c $(REPO)/SDSync/shimmer_sd_sync.c \
+                        $(REPO)/CRC/shimmer_crc.c $(REPO)/CRC/shimmer_swCrc.c \
+                        $(REPO)/Platform/platform_api.c
 SRC_test_sd_data_file := test_sd_data_file.c \
                         $(REPO)/SDCard/shimmer_sd_data_file.c \
                         $(REPO)/SDCard/shimmer_sd_power.c \

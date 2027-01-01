@@ -215,6 +215,9 @@ void ShimSdSync_resetSyncVariablesCenter(void)
   nodeSucc = 0;
   syncCurrNode = 0;
   syncCurrNodeDone = 0;
+  /* No connect is being timed yet. Left over from the last cycle, this could
+   * end a node's turn before its first connect (DEV-1920). */
+  syncCurrNodeExpire = 0;
   currNodeSucc = 0;
 }
 
@@ -759,7 +762,16 @@ void ShimSdSync_handleSyncTimerTriggerCenter(void)
           syncCurrNode++;
           if (!cReboot)
           {
-            if (syncCurrNode == 1)
+            /* The radio start waits for the main loop, so if that was held for
+             * long, the module can still be booting at a cycle's first connect.
+             * A connect sent then gets no reply, and on Shimmer3R it also
+             * blocks the module's set-up until the next radio restart
+             * (DEV-1920). Wait for the module as after a restart, below. */
+            if ((syncCurrNode == 1) && !shimmerStatus.btIsInitialised)
+            {
+              cReboot = 2;
+            }
+            else if (syncCurrNode == 1)
             {
               while (nodeSucc & ShimSdSync_nodeShift(syncNodeCnt))
               {
